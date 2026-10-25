@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const PASSWORD_MIN_LENGTH = 12;
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_SAVE_INTERVAL_MS = 60 * 1000;
 
 function accountPath() {
   return process.env.AUTH_ACCOUNT_FILE || path.join(
@@ -76,6 +77,7 @@ function createAuthStore(options = {}) {
   const sessionsFile = options.sessionsFile || path.join(path.dirname(file), 'auth-sessions.json');
   const defaultUsername = options.username || process.env.FG_ADMIN_USERNAME || 'admin';
   const sessions = new Map();
+  let lastSessionsSaveAt = 0;
 
   // Sessions survive server restarts (desktop app quits kill the in-memory
   // store, otherwise every relaunch invalidates the client's saved token).
@@ -91,14 +93,16 @@ function createAuthStore(options = {}) {
     }
   } catch (_) {}
 
-  const saveSessions = () => {
+  const saveSessions = (force = true) => {
     try {
       const now = Date.now();
+      if (!force && now - lastSessionsSaveAt < SESSION_SAVE_INTERVAL_MS) return;
       const data = [...sessions.entries()].filter(([, expiresAt]) => expiresAt > now);
       fs.mkdirSync(path.dirname(sessionsFile), { recursive: true });
       const temp = `${sessionsFile}.${process.pid}.tmp`;
       fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600 });
       fs.renameSync(temp, sessionsFile);
+      lastSessionsSaveAt = now;
       try { fs.chmodSync(sessionsFile, 0o600); } catch (_) {}
     } catch (_) {}
   };
@@ -134,8 +138,12 @@ function createAuthStore(options = {}) {
     verifySession(token) {
       if (!readAccount(file)) return false;
       purgeSessions();
+      const now = Date.now();
       const expiresAt = sessions.get(token);
-      return !!expiresAt && expiresAt > Date.now();
+      if (!expiresAt || expiresAt <= now) return false;
+      sessions.set(token, now + SESSION_TTL_MS);
+      saveSessions(false);
+      return true;
     },
     revokeSession(token) { sessions.delete(token); saveSessions(); },
     // Keep bootstrap explicit: no generated or logged password is ever used.

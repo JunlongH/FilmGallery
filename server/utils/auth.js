@@ -1,6 +1,7 @@
 'use strict';
 
 const { isLoopback } = require('./network');
+const { SESSION_TTL_MS } = require('./auth-account');
 
 function tokenFromRequest(req) {
   const header = req.get('authorization') || '';
@@ -10,6 +11,12 @@ function tokenFromRequest(req) {
   const cookieMatch = /(?:^|;\s*)fg_session=([^;]+)/.exec(cookie);
   if (!cookieMatch) return null;
   try { return decodeURIComponent(cookieMatch[1]); } catch (_) { return null; }
+}
+
+function sessionCookie(req, token, maxAge) {
+  const forwardedProto = req.get ? req.get('x-forwarded-proto') : req.headers && req.headers['x-forwarded-proto'];
+  const secure = process.env.FG_COOKIE_SECURE === '1' || req.secure || forwardedProto === 'https';
+  return `fg_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=${secure ? 'None' : 'Lax'}; Max-Age=${Math.floor(maxAge / 1000)}${secure ? '; Secure' : ''}`;
 }
 
 function isPublicAuthPath(req) {
@@ -35,10 +42,13 @@ function createAuthMiddleware({ accountStore, allowPublicRoutes = true, allowLoo
     }
     if (validSession) {
       req.auth = { token };
+      if (!/^Bearer\s+/i.test(req.get('authorization') || '')) {
+        res.setHeader('Set-Cookie', sessionCookie(req, token, SESSION_TTL_MS));
+      }
       return next();
     }
     return res.status(401).json({ ok: false, error: 'Authentication required' });
   };
 }
 
-module.exports = { createAuthMiddleware, tokenFromRequest };
+module.exports = { createAuthMiddleware, sessionCookie, tokenFromRequest };

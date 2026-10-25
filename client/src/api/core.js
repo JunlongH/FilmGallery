@@ -14,7 +14,7 @@ export const API_BASE = (typeof window !== 'undefined' && window.__electron?.API
 // Account login session token (remote mode)
 // ============================================================================
 // When the desktop client connects to a REMOTE server (non-loopback), the
-// The server returns a short-lived bearer session after username/password login.
+// The server returns a persistent bearer session after username/password login.
 // It is persisted locally for convenience and cleared on a 401 response.
 
 let _authToken = (() => {

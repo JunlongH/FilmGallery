@@ -66,6 +66,7 @@ test('password, username, logout, change, restart, corrupt account and uploads g
     assert.equal(login({ username: 'other', password: localRequest.body.password }).statusCode, 401);
     const first = login(localRequest.body);
     assert.equal(first.statusCode, 200);
+    assert.match(first.headers['set-cookie'], /Max-Age=2592000/);
     assert.equal(store.verifySession(first.body.token), true);
     const auth = createAuthMiddleware({ accountStore: store, allowPublicRoutes: false, allowLoopback: false });
     for (const requestPath of ['/api/health', '/uploads/photo.jpg']) {
@@ -77,6 +78,22 @@ test('password, username, logout, change, restart, corrupt account and uploads g
       assert.equal(denied.statusCode, 401);
       assert.equal(denied.headers['cache-control'], 'no-store');
     }
+    const cookieReq = {
+      path: '/api/health',
+      get: name => name === 'cookie' ? `fg_session=${first.body.token}` : ''
+    };
+    const cookieRes = fakeResponse();
+    let cookiePassed = false;
+    auth(cookieReq, cookieRes, () => { cookiePassed = true; });
+    assert.equal(cookiePassed, true);
+    assert.match(cookieRes.headers['set-cookie'], /Max-Age=2592000/);
+    const bearerReq = {
+      path: '/api/health',
+      get: name => name === 'authorization' ? `Bearer ${first.body.token}` : ''
+    };
+    const bearerRes = fakeResponse();
+    auth(bearerReq, bearerRes, () => {});
+    assert.equal(bearerRes.headers['set-cookie'], undefined);
     assert.equal(invoke(routes.get('POST /logout'), { auth: { token: first.body.token } }).statusCode, 200);
     assert.equal(store.verifySession(first.body.token), false);
     const second = login(localRequest.body).body.token;
@@ -84,7 +101,7 @@ test('password, username, logout, change, restart, corrupt account and uploads g
     assert.equal(store.verifySession(second), false);
     assert.equal(login(localRequest.body).statusCode, 401);
     const third = login({ username: 'alice', password: 'another correct password' }).body.token;
-    assert.equal(createAuthStore({ file }).verifySession(third), false);
+    assert.equal(createAuthStore({ file }).verifySession(third), true);
     fs.writeFileSync(file, JSON.stringify({ username: 'alice', version: 1, salt: '', hash: '' }));
     assert.throws(() => store.isConfigured(), /Invalid auth account file/);
     assert.throws(() => store.verifyCredentials('alice', 'another correct password'), /Invalid auth account file/);

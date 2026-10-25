@@ -3,6 +3,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { validatePassword } = require('../utils/auth-account');
+const { sessionCookie } = require('../utils/auth');
 
 function isLoopback(value) {
   return value === 'localhost' || value === '127.0.0.1' || value === '::1';
@@ -54,12 +55,6 @@ function createAuthSettingsRouter({ accountStore }) {
     legacyHeaders: false,
     message: { ok: false, error: 'Too many login attempts, please try again later.' }
   });
-
-  const sessionCookie = (req, token, maxAge) => {
-    const forwardedProto = req.get ? req.get('x-forwarded-proto') : req.headers && req.headers['x-forwarded-proto'];
-    const secure = process.env.FG_COOKIE_SECURE === '1' || req.secure || forwardedProto === 'https';
-    return `fg_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=${secure ? 'None' : 'Lax'}; Max-Age=${Math.floor(maxAge / 1000)}${secure ? '; Secure' : ''}`;
-  };
 
   router.post('/login', loginLimiter, (req, res) => {
     let valid = false;
