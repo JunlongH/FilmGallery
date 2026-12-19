@@ -241,6 +241,11 @@ jobs:
           npm ci --prefix server --legacy-peer-deps --ignore-scripts
           npm rebuild --prefix server sqlite3
           npm run build --workspace @filmgallery/libraw-native
+          release=packages/@filmgallery/libraw-native/build/Release
+          if [ -f "$release/raw_native.node" ]; then
+            mv "$release/raw_native.node" "$release/libraw_native.node"
+          fi
+          test -s "$release/libraw_native.node"
           node <<'JS'
           const fs = require('node:fs');
           for (const name of ['shared', 'libraw-native']) {
@@ -251,6 +256,9 @@ jobs:
             const files = name === 'shared' ? ['.'] : ['package.json', 'lib', 'build/Release/libraw_native.node'];
             for (const file of files) fs.cpSync(source + '/' + file, dest + '/' + file, { recursive: true });
           }
+          const load = require('node:module').createRequire(process.cwd() + '/server/server.js');
+          if (!load('@filmgallery/libraw-native').isAvailable()) throw Error('LibRaw build failed');
+          console.log(load('sqlite3').VERSION, load('sharp').versions.vips);
           JS
       - name: Package full desktop app
         run: npx electron-builder --mac dmg --"$ARCH" --publish never
