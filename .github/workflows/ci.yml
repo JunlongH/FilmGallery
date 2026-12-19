@@ -21,7 +21,9 @@ concurrency:
 
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      SHARP_IGNORE_GLOBAL_LIBVIPS: '1'
     steps:
       - uses: actions/checkout@v4
 
@@ -128,7 +130,7 @@ jobs:
 
   desktop-interaction:
     name: Desktop (setup and login interaction)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: client
