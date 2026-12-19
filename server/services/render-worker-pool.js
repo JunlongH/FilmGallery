@@ -38,9 +38,11 @@ const { renderBuffer } = require('../../packages/shared');
 const WORKER_PATH = path.join(__dirname, 'render-worker.js');
 const DEFAULT_POOL_SIZE = Math.max(1, (os.cpus() || []).length - 1);
 const DEFAULT_THRESHOLD = 2_000_000; // px; <this → main thread
+const DEFAULT_QUEUE_BYTES = 256 * 1024 * 1024;
 
 const poolSize = Number(process.env.FG_RENDER_WORKERS) || DEFAULT_POOL_SIZE;
 const threshold = Number(process.env.FG_RENDER_WORKER_THRESHOLD) || DEFAULT_THRESHOLD;
+const queueByteLimit = Number(process.env.FG_RENDER_QUEUE_BYTES) || DEFAULT_QUEUE_BYTES;
 
 /**
  * Ensure a buffer is backed by its own ArrayBuffer (not the Node pool).
@@ -67,6 +69,31 @@ function isolateBuffer(src) {
 /** @type {{ worker: Worker, busy: boolean, queue: [{ msg, resolve, reject }] }[]} */
 let workers = null;
 let nextMessageId = 1;
+let queuedBytes = 0;
+
+function capacityError(bytes) {
+  const oversized = bytes > queueByteLimit;
+  const err = new Error(oversized
+    ? `render image exceeds the ${queueByteLimit} byte worker limit`
+    : 'render worker queue is saturated');
+  err.status = oversized ? 413 : 503;
+  err.code = oversized ? 'RENDER_IMAGE_TOO_LARGE' : 'RENDER_QUEUE_SATURATED';
+  err.details = oversized
+    ? { maxBytes: queueByteLimit, imageBytes: bytes }
+    : { retryable: true, retryAfterMs: 1000 };
+  return err;
+}
+
+function releaseBytes(bytes) {
+  queuedBytes = Math.max(0, queuedBytes - bytes);
+}
+
+function reserveBytes(bytes) {
+  if (bytes > queueByteLimit || queuedBytes + bytes > queueByteLimit) {
+    throw capacityError(bytes);
+  }
+  queuedBytes += bytes;
+}
 
 function ensurePool() {
   if (workers) return;
@@ -79,7 +106,20 @@ function ensurePool() {
 
 function spawnWorker() {
   const worker = new Worker(WORKER_PATH);
-  const entry = { worker, busy: false, queue: [] };
+  const entry = { worker, busy: false, queue: [], retired: false };
+
+  const retire = (err) => {
+    if (entry.retired) return;
+    entry.retired = true;
+    for (const pending of entry.queue) {
+      releaseBytes(pending.bytes);
+      pending.reject(err);
+    }
+    entry.queue = [];
+    entry.busy = false;
+    const idx = workers && workers.indexOf(entry);
+    if (idx >= 0) workers[idx] = spawnWorker();
+  };
 
   worker.on('message', (msg) => {
     const head = entry.queue[0];
@@ -89,6 +129,7 @@ function spawnWorker() {
     }
     entry.queue.shift();
     entry.busy = entry.queue.length > 0;
+    releaseBytes(head.bytes);
     if (entry.busy) dispatch(entry);
     if (msg.type === 'done') head.resolve(msg);
     else head.reject(new Error(msg.message || 'render worker error'));
@@ -96,11 +137,12 @@ function spawnWorker() {
 
   worker.on('error', (err) => {
     console.error('[RENDER-WORKERS] Worker error, restarting:', err.message);
-    for (const pending of entry.queue) pending.reject(err);
-    entry.queue = [];
-    entry.busy = false;
-    const idx = workers.indexOf(entry);
-    if (idx >= 0) workers[idx] = spawnWorker();
+    retire(err);
+  });
+
+  worker.on('exit', (code) => {
+    if (entry.retired || !workers || !workers.includes(entry)) return;
+    retire(new Error(`render worker exited unexpectedly (code ${code})`));
   });
 
   return entry;
@@ -114,17 +156,25 @@ function dispatch(entry) {
   // isolateBuffer() guarantees a non-pool-backed ArrayBuffer (Node 22+
   // structured clone rejects pool transfers with DataCloneError).
   const transferList = [head.msg.buffer.buffer];
-  entry.worker.postMessage(head.msg, transferList);
+  try {
+    entry.worker.postMessage(head.msg, transferList);
+  } catch (err) {
+    entry.queue.shift();
+    entry.busy = entry.queue.length > 0;
+    releaseBytes(head.bytes);
+    head.reject(err);
+    if (entry.busy) dispatch(entry);
+  }
 }
 
-function enqueue(msg) {
+function enqueue(msg, bytes) {
   // Pick the worker with the shortest queue (least-loaded).
   let target = workers[0];
   for (const entry of workers) {
     if (entry.queue.length < target.queue.length) target = entry;
   }
   return new Promise((resolve, reject) => {
-    target.queue.push({ msg, resolve, reject });
+    target.queue.push({ msg, resolve, reject, bytes });
     if (!target.busy) dispatch(target);
   });
 }
@@ -152,12 +202,21 @@ async function processImage(buffer, meta) {
     return renderBuffer(buffer, meta);
   }
 
-  ensurePool();
+  const inputBytes = buffer.byteLength;
+  reserveBytes(inputBytes);
   const id = nextMessageId++;
-  // Isolate so transferList can take .buffer safely (see isolateBuffer).
-  const isolated = isolateBuffer(buffer);
+  let isolated;
+  try {
+    ensurePool();
+    // Reserve capacity before copying pool-backed buffers. This bounds the
+    // memory added by queued/transferred jobs, not just worker queue depth.
+    isolated = isolateBuffer(buffer);
+  } catch (err) {
+    releaseBytes(inputBytes);
+    throw err;
+  }
   const msg = { id, type: 'render', buffer: isolated, ...meta };
-  const result = await enqueue(msg);
+  const result = await enqueue(msg, inputBytes);
   return {
     jpeg8: Buffer.from(result.jpeg8),
     ...(result.tiff16 && { tiff16: Buffer.from(result.tiff16) }),
@@ -169,8 +228,18 @@ async function processImage(buffer, meta) {
  */
 async function terminate() {
   if (!workers) return;
-  await Promise.all(workers.map((entry) => entry.worker.terminate()));
+  const current = workers;
   workers = null;
+  for (const entry of current) {
+    entry.retired = true;
+    for (const pending of entry.queue) {
+      releaseBytes(pending.bytes);
+      pending.reject(new Error('render worker pool terminated'));
+    }
+    entry.queue = [];
+  }
+  queuedBytes = 0;
+  await Promise.all(current.map((entry) => entry.worker.terminate()));
 }
 
 module.exports = {
@@ -179,4 +248,10 @@ module.exports = {
   // Exposed for tests / observability.
   _getPoolSize: () => (workers ? workers.length : 0),
   _threshold: threshold,
+  _queueByteLimit: queueByteLimit,
+  _queuedBytes: () => queuedBytes,
+  _simulateWorkerExit: async () => {
+    const entry = workers && workers[0];
+    if (entry) await entry.worker.terminate();
+  },
 };

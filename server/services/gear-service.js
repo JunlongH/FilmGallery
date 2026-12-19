@@ -1,4 +1,4 @@
-const { runAsync, allAsync, getAsync } = require('../utils/db-helpers');
+const { runAsync, allAsync, getAsync, withTransaction } = require('../utils/db-helpers');
 
 // ============================================================================
 // FIXED LENS CAMERA UTILITIES
@@ -151,7 +151,7 @@ async function addOrUpdateGear(rollId, type, newValue) {
     return { added: false, removed: [] };
   }
 
-  try {
+  return withTransaction(async () => {
     // Get all existing gear of this type for this roll
     const existing = await allAsync(
       'SELECT value FROM roll_gear WHERE roll_id = ? AND type = ?',
@@ -201,27 +201,15 @@ async function addOrUpdateGear(rollId, type, newValue) {
 
     // Add new value if needed
     if (needsInsert) {
-      try {
-        await runAsync(
-          'INSERT INTO roll_gear (roll_id, type, value) VALUES (?, ?, ?)',
-          [rollId, type, trimmedValue]
-        );
-        return { added: true, removed };
-      } catch (err) {
-        // If INSERT fails due to UNIQUE constraint, it means another process added it
-        if (err.code === 'SQLITE_CONSTRAINT') {
-          return { added: false, removed };
-        }
-        throw err;
-      }
+      const inserted = await runAsync(
+        'INSERT INTO roll_gear (roll_id, type, value) VALUES (?, ?, ?) ON CONFLICT(roll_id, type, value) DO NOTHING',
+        [rollId, type, trimmedValue]
+      );
+      return { added: inserted.changes > 0, removed };
     }
     
     return { added: false, removed };
-
-  } catch (error) {
-    console.error('[gear-service] addOrUpdateGear failed:', error);
-    throw error;
-  }
+  });
 }
 
 /**

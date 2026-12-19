@@ -1,5 +1,7 @@
 # FilmGallery Docker NAS Server v1.0.0
 
+此页记录历史版本。Z4Pro 镜像的目录、安装和升级步骤见 [当前部署指南](DEPLOYMENT.md)。
+
 > ⚠️ **外网访问提示**
 > 
 > FilmGallery 默认仅支持**内网访问**。如需从外网（如手机4G/5G网络）访问 NAS，你需要：

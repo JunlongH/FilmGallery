@@ -1,4 +1,7 @@
-import React, { useEffect, useRef, useState, useMemo, lazy, Suspense } from 'react';
+import { getStrictSourcePath } from '@filmgallery/shared/sourcePathResolver';
+import { getDownloadFilename } from '@filmgallery/shared/downloadFilename';
+import { refreshPhotoVisibility } from '../lib/photoVisibility';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, lazy, Suspense } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Heart, BookMarked, Trash2 } from 'lucide-react';
 import { buildUploadUrl, updatePositiveFromNegative, getSingleDownloadUrl, updatePhoto, deletePhoto, getAlbums, addAlbumPhotos } from '../api';
@@ -7,22 +10,38 @@ import FilmLab from './FilmLab/FilmLab';
 import ErrorBoundary from './ErrorBoundary';
 import ModalDialog from './ModalDialog';
 import PhotoDetailsSidebar from './PhotoDetailsSidebar.jsx';
+import ViewerViewport from './ViewerViewport';
+import ViewerPhotoInfo from './ViewerPhotoInfo';
+import { agentUi } from './AIPanel/agentUi.mjs';
 import { useAIPanel } from './AIPanel/AIPanelContext';
 import { authFetch } from '../api/core';
+import { albumAdditionCounts, refreshAlbumMembership } from '../lib/albumMembership';
 
 const DigitalDevelop = lazy(() => import('./digital/DigitalDevelop'));
+const emptyImages = [];
 
-export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUpdate, viewMode = 'positive', roll, batchRenderCallback }) {
+export default function ImageViewer({ images: sourceImages = emptyImages, index = 0, onClose, onPhotoUpdate, onPhotoDeleted, viewMode = 'positive', roll, batchRenderCallback, preserveIdentity = false }) {
+  const [deletedIds, setDeletedIds] = useState(() => new Set());
+  const images = useMemo(() => deletedIds.size ? sourceImages.filter(photo => !deletedIds.has(photo.id)) : sourceImages, [sourceImages, deletedIds]);
   const [i, setI] = useState(index);
-  const [scale, setScale] = useState(1);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const openedPhoto = useRef(images[index]?.id ?? index);
+  const [previousImages, setPreviousImages] = useState(images);
+  if (previousImages !== images) {
+    const id = previousImages[i]?.id;
+    const found = id == null ? -1 : images.findIndex(photo => photo.id === id);
+    const next = found >= 0 ? found : Math.max(0, Math.min(i, images.length - 1));
+    setPreviousImages(images);
+    if (next !== i) setI(next);
+  }
+  const viewportRef = useRef(null);
   const [showInverter, setShowInverter] = useState(false);
   const [showDigitalDevelop, setShowDigitalDevelop] = useState(false);
   const [dialog, setDialog] = useState({ isOpen: false, type: 'alert', title: '', message: '', onConfirm: null });
-  const dragging = useRef(false);
-  const lastPos = useRef({ x: 0, y: 0 });
   const containerRef = useRef();
   const [showDetails, setShowDetails] = useState(false);
+  const [infoPhotoId, setInfoPhotoId] = useState(null);
+  const [nativeSaveDialogs, setNativeSaveDialogs] = useState(0);
+  const [libraryChanged, setLibraryChanged] = useState(false);
   const { isOpen: isAIPanelOpen, panelWidth: aiPanelWidth, pushOverlayContext, popOverlayContext, updateOverlayContext } = useAIPanel();
   const queryClient = useQueryClient();
 
@@ -31,6 +50,8 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
   const [albumOptions, setAlbumOptions] = useState(null);
   const [albumMsg, setAlbumMsg] = useState('');
   const [favOverride, setFavOverride] = useState(null);
+  const pendingFavorites = useRef(new Set());
+  const pendingDeletes = useRef(new Set());
   const imgRef = useRef(null);
   const favToggleRef = useRef(() => {});
   const deletePhotoRef = useRef(() => {});
@@ -45,49 +66,90 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
   const isDigital = img?.source_type === 'digital';
   const currentRating = favOverride && favOverride.id === img?.id ? favOverride.rating : (Number(img?.rating) || 0);
   const isFavorite = currentRating !== 0;
+  const showInfo = infoPhotoId != null && infoPhotoId === img?.id;
+  const viewerBusy = showInverter || showDetails || showInfo || showAlbumPicker || dialog.isOpen || showDigitalDevelop || showSourceSelector || nativeSaveDialogs > 0;
+  const goPrevious = useCallback(() => setI(k => Math.max(0, k - 1)), []);
+  const goNext = useCallback(() => setI(k => Math.min(images.length - 1, k + 1)), [images.length]);
+  const openInfo = useCallback(() => setInfoPhotoId(img?.id ?? null), [img?.id]);
+
+  useLayoutEffect(() => {
+    function invalidateLibrary() {
+      setLibraryChanged(true);
+      setInfoPhotoId(null);
+    }
+    window.addEventListener('fg-auth-token-changed', invalidateLibrary);
+    window.addEventListener('fg-server-changing', invalidateLibrary);
+    return () => {
+      window.removeEventListener('fg-auth-token-changed', invalidateLibrary);
+      window.removeEventListener('fg-server-changing', invalidateLibrary);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (infoPhotoId !== null && img?.id !== infoPhotoId) setInfoPhotoId(null);
+  }, [img?.id, infoPhotoId]);
+
+  useLayoutEffect(() => {
+    const owner = containerRef.current;
+    if (!owner || img?.id == null || viewerBusy || batchRenderCallback || libraryChanged) return;
+    const actions = {};
+    if (i > 0) actions.viewer_previous = goPrevious;
+    if (i < images.length - 1) actions.viewer_next = goNext;
+    actions.viewer_info = openInfo;
+    return agentUi.register('viewer', { active: 'viewer_photo', owner, actions });
+  }, [img, images, i, viewMode, viewerBusy, batchRenderCallback, libraryChanged, goPrevious, goNext, openInfo]);
 
   imgRef.current = img;
   favToggleRef.current = toggleDigitalFavorite;
   deletePhotoRef.current = handleDeleteDigitalPhoto;
-  uiBusyRef.current = showDetails || showAlbumPicker || dialog.isOpen || showDigitalDevelop || showSourceSelector;
+  uiBusyRef.current = viewerBusy;
 
-  // 检查各源类型是否可用 (wrapped in useMemo to avoid dependency issues)
-  const availableSources = useMemo(() => {
-    if (!img) return { original: false, negative: false, positive: false };
-    return {
-      original: !!(img.original_rel_path || img.negative_rel_path || img.full_rel_path),
-      negative: !!(img.negative_rel_path || img.full_rel_path),
-      positive: !!(img.positive_rel_path)
-    };
-  }, [img]);
+  const availableSources = useMemo(() => ({
+    original: !!getStrictSourcePath(img, 'original').path,
+    negative: !!(img?.negative_rel_path || (img?.full_rel_path && img.full_rel_path !== img.positive_rel_path)),
+    positive: !!getStrictSourcePath(img, 'positive').path,
+  }), [img]);
 
   useEffect(() => {
-    setI(index);
-    setScale(1);
-    setOffset({ x: 0, y: 0 });
-  }, [index, images]);
+    if (!preserveIdentity) setI(index);
+  }, [index, preserveIdentity]);
+
+  const closeViewer = () => preserveIdentity ? onClose?.(imgRef.current?.id) : onClose?.();
+
+  useEffect(() => {
+    if (images.length === 0 || i < 0) onClose?.();
+  }, [images.length, i, onClose]);
 
   useEffect(() => {
     setFavOverride(null);
-  }, [img?.id]);
+  }, [img?.id, img?.rating]);
 
   useEffect(() => {
     function onKey(e) {
       const t = e.target;
       const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
-      if (e.key === 'Escape') { if (!typing && !uiBusyRef.current) onClose(); return; }
-      if (e.key === '+' || e.key === '=') setScale(s => Math.min(4, +(s + 0.25).toFixed(2)));
-      if (e.key === '-') setScale(s => Math.max(0.25, +(s - 0.25).toFixed(2)));
-      if (e.key === 'ArrowLeft') setI(k => Math.max(0, k - 1));
-      if (e.key === 'ArrowRight') setI(k => Math.min(images.length - 1, k + 1));
-      if (!typing && !uiBusyRef.current && !e.ctrlKey && !e.metaKey && !e.altKey && imgRef.current?.source_type === 'digital') {
-        if (e.key === 'f' || e.key === 'F') { e.preventDefault(); favToggleRef.current(); }
-        if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deletePhotoRef.current(); }
+      const dialog = t?.closest?.('dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]');
+      if (typing || uiBusyRef.current || (dialog && dialog !== containerRef.current) ||
+          e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      switch (e.key) {
+        case 'Escape': closeViewer(); break;
+        case '+': case '=': viewportRef.current?.zoomBy(0.25); break;
+        case '-': viewportRef.current?.zoomBy(-0.25); break;
+        case 'ArrowLeft': goPrevious(); break;
+        case 'ArrowRight': goNext(); break;
+        default: {
+          if (imgRef.current?.source_type === 'digital' && !e.repeat) {
+            if (e.key === 'f' || e.key === 'F') { e.preventDefault(); favToggleRef.current(); }
+            if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deletePhotoRef.current(); }
+          }
+          return;
+        }
       }
+      e.preventDefault();
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [images, onClose]);
+  }, [goPrevious, goNext, onClose, preserveIdentity]);
 
   // AI 上下文：ImageViewer 打开/关闭时 push/pop
   useEffect(() => {
@@ -115,11 +177,6 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
     });
   }, [i, img, showInverter, updateOverlayContext]);
 
-  useEffect(() => {
-    // reset offset when image index changes
-    setOffset({ x: 0, y: 0 });
-    setScale(1);
-  }, [i]);
   
   // Auto-open FilmLab in Batch Mode
   // Moved up here to avoid conditional hook call (before early return)
@@ -153,41 +210,11 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
     }
     return addCacheKey(buildUploadUrl(rawCandidate), img.updated_at);
   }, [img, viewMode]);
+  const thumbPath = viewMode === 'negative'
+    ? img?.negative_thumb_rel_path || (!img?.positive_rel_path && !img?.positive_thumb_rel_path ? img?.thumb_rel_path : null)
+    : img?.positive_thumb_rel_path || img?.thumb_rel_path;
+  const previewUrl = thumbPath ? addCacheKey(buildUploadUrl(`/uploads/${thumbPath}`), img.updated_at) : '';
 
-  function onWheel(e) {
-    e.preventDefault();
-    const delta = e.deltaY;
-    setScale(s => {
-      const next = delta > 0 ? s - 0.15 : s + 0.15;
-      return Math.min(4, Math.max(0.25, +next.toFixed(2)));
-    });
-  }
-
-  function startDrag(e) {
-    dragging.current = true;
-    const p = getClientPos(e);
-    lastPos.current = p;
-  }
-
-  function onMove(e) {
-    if (!dragging.current) return;
-    const p = getClientPos(e);
-    const dx = p.x - lastPos.current.x;
-    const dy = p.y - lastPos.current.y;
-    lastPos.current = p;
-    setOffset(o => ({ x: o.x + dx, y: o.y + dy }));
-  }
-
-  function endDrag() { dragging.current = false; }
-
-  function getClientPos(e) {
-    if (e.touches && e.touches[0]) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
-    return { x: e.clientX, y: e.clientY };
-  }
-
-  function zoomIn() { setScale(s => Math.min(4, +(s + 0.25).toFixed(2))); }
-  function zoomOut() { setScale(s => Math.max(0.25, +(s - 0.25).toFixed(2))); }
-  function reset() { setScale(1); setOffset({ x: 0, y: 0 }); }
 
   const showAlert = (title, message) => {
     setDialog({ isOpen: true, type: 'alert', title, message, onConfirm: () => setDialog(prev => ({ ...prev, isOpen: false })) });
@@ -209,60 +236,6 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
 
   if (!images || images.length === 0) return null;
   if (!img) return null;
-
-  /**
-   * 严格源路径选择 - 不允许跨类型回退
-   * 
-   * 核心原则：
-   * 1. positive 模式必须使用 positive_rel_path，无则返回 null
-   * 2. negative/original 模式可在同类型内回退
-   * 3. 绝不允许 positive 模式加载 negative 文件（这是 bug 根源）
-   * 
-   * @returns {{ path: string|null, valid: boolean, warning: string|null }}
-   */
-  const getSourcePathForFilmLab = () => {
-    switch (filmLabSourceType) {
-      case 'positive':
-        // 【严格】正片模式必须有正片文件，不允许回退
-        if (img.positive_rel_path) {
-          return { path: img.positive_rel_path, valid: true, warning: null };
-        }
-        // 无正片文件时返回 null，UI 应阻止此操作
-        console.warn('[ImageViewer] Positive mode but no positive_rel_path available for photo:', img.id);
-        return { 
-          path: null, 
-          valid: false, 
-          warning: '此照片没有正片文件，请先使用负片模式生成正片' 
-        };
-        
-      case 'negative':
-        // 负片模式：可回退到 original 或 legacy full_rel_path
-        if (img.negative_rel_path) {
-          return { path: img.negative_rel_path, valid: true, warning: null };
-        }
-        if (img.original_rel_path) {
-          return { path: img.original_rel_path, valid: true, warning: '使用原始文件作为负片源' };
-        }
-        if (img.full_rel_path) {
-          return { path: img.full_rel_path, valid: true, warning: '使用旧版文件路径' };
-        }
-        return { path: null, valid: false, warning: '无可用的负片/原始文件' };
-        
-      case 'original':
-      default:
-        // 原始模式：可回退到 negative 或 legacy full_rel_path
-        if (img.original_rel_path) {
-          return { path: img.original_rel_path, valid: true, warning: null };
-        }
-        if (img.negative_rel_path) {
-          return { path: img.negative_rel_path, valid: true, warning: '使用负片文件作为源' };
-        }
-        if (img.full_rel_path) {
-          return { path: img.full_rel_path, valid: true, warning: '使用旧版文件路径' };
-        }
-        return { path: null, valid: false, warning: '无可用的源文件' };
-    }
-  };
 
   // 获取第一个可用的源类型
   const getFirstAvailableSourceType = () => {
@@ -303,28 +276,31 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
       ? addCacheKey(buildUploadUrl(`/uploads/${img.positive_rel_path}`), img.updated_at)
       : imgUrl;
     return (
-      <Suspense fallback={null}>
-        <ErrorBoundary name="DigitalDevelop">
-          <DigitalDevelop
-            photoId={img.id}
-            imageUrl={sourcePath}
-            onClose={() => setShowDigitalDevelop(false)}
-            onSaved={() => {
-              setShowDigitalDevelop(false);
-              if (onPhotoUpdate) onPhotoUpdate();
-            }}
-          />
-        </ErrorBoundary>
-      </Suspense>
+      <>
+        <span hidden data-agent-ui-block="" />
+        <Suspense fallback={null}>
+          <ErrorBoundary name="DigitalDevelop">
+            <DigitalDevelop
+              photoId={img.id}
+              imageUrl={sourcePath}
+              onClose={() => setShowDigitalDevelop(false)}
+              onSaved={() => {
+                setShowDigitalDevelop(false);
+                if (onPhotoUpdate) onPhotoUpdate();
+              }}
+            />
+          </ErrorBoundary>
+        </Suspense>
+      </>
     );
   }
 
   if (showInverter) {
     // 使用选定的源类型（获取严格匹配的源路径）
-    const sourceResult = getSourcePathForFilmLab();
+    const sourceResult = getStrictSourcePath(img, filmLabSourceType);
     
     // 如果源类型无效（正片模式但无正片文件），显示警告并阻止
-    if (!sourceResult.valid) {
+    if (!sourceResult.path) {
       return (
         <>
           <ModalDialog 
@@ -370,7 +346,7 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
           onFinishBatchParams={batchRenderCallback ? (params) => {
               batchRenderCallback(params);
               setShowInverter(false);
-              onClose();
+              closeViewer();
           } : null}
           // PhotoSwitcher 相关 props
           photos={images}
@@ -382,43 +358,27 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
               setI(newIndex);
             }
           }}
-          onSave={(blob) => { 
-              // Directly save without confirmation if user clicked Save in FilmLab
-              // Or keep confirmation if preferred. User asked to fix "save not working".
-              // The issue might be that the confirmation dialog was hidden (fixed in previous step).
-              // But let's make sure the logic is sound.
-              
-              // We need to pass the blob to the update function.
-              // The previous code was:
-              /*
-              showConfirm('Save Positive', 'Overwrite existing positive with this edit?', async () => {
-                  try {
-                      await updatePositiveFromNegative(img.id, blob);
-                      if (onPhotoUpdate) onPhotoUpdate();
-                      setShowInverter(false);
-                      setIsNegativeMode(false);
-                  } catch (e) {
-                      console.error(e);
-                      showAlert('Error', 'Failed to save positive');
+          onSave={(blob, isCurrent) => new Promise((resolve, reject) => {
+            const closeDialog = () => setDialog(prev => ({ ...prev, isOpen: false }));
+            setDialog({
+              isOpen: true, type: 'confirm', title: '保存正片',
+              message: '将本次调整保存到这张照片的正片？',
+              onCancel: () => { closeDialog(); resolve(false); },
+              onConfirm: async () => {
+                closeDialog();
+                if (!isCurrent()) { resolve(false); return; }
+                try {
+                  const result = await updatePositiveFromNegative(img.id, blob);
+                  if (result?.error) throw new Error(result.error);
+                  if (isCurrent()) {
+                    setShowInverter(false);
+                    onPhotoUpdate?.();
                   }
-              });
-              */
-             
-              // Since we fixed the z-index, the confirmation should appear. 
-              // However, let's double check if `updatePositiveFromNegative` is correct.
-              
-               showConfirm('Save Positive', 'Overwrite existing positive with this edit?', async () => {
-                   try {
-                       const res = await updatePositiveFromNegative(img.id, blob);
-                       if (res.error) throw new Error(res.error);
-                       if (onPhotoUpdate) onPhotoUpdate();
-                       setShowInverter(false);
-                   } catch (e) {
-                       console.error(e);
-                       showAlert('Error', 'Failed to save positive: ' + (e.message || e));
-                   }
-               });
-          }} 
+                  resolve(true);
+                } catch (error) { reject(error); }
+              },
+            });
+          })}
         />
         </ErrorBoundary>
       </>
@@ -426,16 +386,18 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
   }
 
   async function toggleDigitalFavorite() {
-    if (!img || img.source_type !== 'digital') return;
+    if (!img || img.source_type !== 'digital' || pendingFavorites.current.has(img.id)) return;
+    pendingFavorites.current.add(img.id);
     const next = isFavorite ? 0 : 1;
     try {
       await updatePhoto(img.id, { rating: next });
-      setFavOverride({ id: img.id, rating: next });
-      queryClient.invalidateQueries({ queryKey: ['photos'] });
-      queryClient.invalidateQueries({ queryKey: ['favorites'] });
-      if (onPhotoUpdate) onPhotoUpdate();
+      if (imgRef.current?.id === img.id) setFavOverride({ id: img.id, rating: next });
+      refreshPhotoVisibility(queryClient, true);
+      onPhotoUpdate?.({ id: img.id, rating: next });
     } catch (e) {
-      showAlert('错误', '收藏失败: ' + (e.message || e));
+      if (imgRef.current?.id === img.id) showAlert('错误', '收藏失败: ' + (e.message || e));
+    } finally {
+      pendingFavorites.current.delete(img.id);
     }
   }
 
@@ -454,33 +416,32 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
   async function handleAddToAlbum(album) {
     if (!img) return;
     try {
-      await addAlbumPhotos(album.id, [img.id]);
-      setAlbumMsg(`已加入「${album.title}」`);
-      queryClient.invalidateQueries({ queryKey: ['albums'] });
-      queryClient.invalidateQueries({ queryKey: ['album', album.id] });
-      queryClient.invalidateQueries({ queryKey: ['album-photos', album.id] });
+      const ids = [img.id];
+      const result = await addAlbumPhotos(album.id, ids);
+      refreshAlbumMembership(queryClient, album.id, ids);
+      if (imgRef.current?.id !== img.id) return;
+      const { unavailable, present } = albumAdditionCounts(result, ids);
+      setAlbumMsg(unavailable ? '这张照片已不可用' : present ? `照片已在「${album.title}」中` : `已加入「${album.title}」`);
     } catch (e) {
-      setAlbumMsg('加入失败: ' + (e.message || e));
+      if (imgRef.current?.id === img.id) setAlbumMsg('加入失败: ' + (e.message || e));
     }
   }
 
   function handleDeleteDigitalPhoto() {
-    if (!img || img.source_type !== 'digital') return;
+    if (!img || img.source_type !== 'digital' || pendingDeletes.current.has(img.id)) return;
     showConfirm('删除照片', '将从图库中移除该照片（磁盘文件保留）。确定删除吗？', async () => {
+      if (imgRef.current?.id !== img.id || pendingDeletes.current.has(img.id)) return;
+      pendingDeletes.current.add(img.id);
       try {
         await deletePhoto(img.id);
-        queryClient.invalidateQueries({ queryKey: ['photos'] });
-        queryClient.invalidateQueries({ queryKey: ['favorites'] });
-        queryClient.invalidateQueries({ queryKey: ['albums'] });
-        if (images.length > 1) {
-          setI(i < images.length - 1 ? i + 1 : i - 1);
-          if (onPhotoUpdate) onPhotoUpdate();
-        } else {
-          if (onPhotoUpdate) onPhotoUpdate();
-          onClose();
-        }
+        setDeletedIds(previous => new Set(previous).add(img.id));
+        if (onPhotoDeleted) onPhotoDeleted(img.id);
+        else refreshPhotoVisibility(queryClient);
+        if (!onPhotoDeleted) onPhotoUpdate?.();
       } catch (e) {
-        showAlert('错误', '删除失败: ' + (e.message || e));
+        if (imgRef.current?.id === img.id) showAlert('错误', '删除失败: ' + (e.message || e));
+      } finally {
+        pendingDeletes.current.delete(img.id);
       }
     });
   }
@@ -502,11 +463,20 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
       const blob = await response.blob();
       console.log('[DOWNLOAD] Received blob size:', blob.size, 'bytes');
       
-      const defaultName = img.filename ? img.filename.split('/').pop() : `photo_${img.id}.jpg`;
+      const defaultName = getDownloadFilename(response.headers.get('content-disposition'),
+        img.original_filename || img.filename || `photo_${img.id}`, blob.type);
       
       if (window.__electron) {
         // Electron: 使用系统保存对话框
-        const saveRes = await window.__electron.filmLabSaveAs({ blob, defaultName });
+        const bytes = await blob.arrayBuffer();
+        setNativeSaveDialogs(count => count + 1);
+        let saveRes;
+        try {
+          saveRes = await window.__electron.filmLabSaveAs({ bytes, defaultName });
+        } finally {
+          setNativeSaveDialogs(count => count - 1);
+        }
+        if (saveRes?.canceled) return;
         
         if (saveRes && saveRes.error) {
           throw new Error(saveRes.error);
@@ -534,11 +504,8 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
   return (
     <div
       className="iv-overlay"
-      style={{ right: isAIPanelOpen ? aiPanelWidth : 0 }}
-      onMouseUp={endDrag}
-      onMouseLeave={endDrag}
-      onTouchEnd={endDrag}
-      onTouchCancel={endDrag}
+      data-agent-ui-viewer=""
+      style={{ right: isAIPanelOpen ? aiPanelWidth : 0, '--iv-right': (isAIPanelOpen ? aiPanelWidth : 0) + 'px' }}
       ref={containerRef}
       role="dialog"
       aria-modal="true"
@@ -567,19 +534,20 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
               </button>
             </>
           )}
+          <button className="iv-btn" onClick={openInfo} data-testid="viewer-info" disabled={img.id == null}>照片信息</button>
           <button className="iv-btn" onClick={() => setShowDetails(true)} title="Edit Meta">Edit Meta</button>
           <button className="iv-btn" onClick={handleFilmLabClick} title={img?.source_type === 'digital' ? 'Develop' : 'Film Lab (Invert/Color)'}>{img?.source_type === 'digital' ? 'Develop' : 'Film Lab'}</button>
           <button className="iv-btn" onClick={handleDownload} title="Save to Disk">Download</button>
-          <button className="iv-btn" onClick={zoomOut}>−</button>
-          <button className="iv-btn" onClick={reset}>Reset</button>
-          <button className="iv-btn" onClick={zoomIn}>+</button>
-          <button className="iv-btn iv-close" onClick={onClose}>Close</button>
+          <button className="iv-btn" onClick={() => viewportRef.current?.zoomBy(-0.25)}>−</button>
+          <button className="iv-btn" onClick={() => viewportRef.current?.reset()}>Reset</button>
+          <button className="iv-btn" onClick={() => viewportRef.current?.zoomBy(0.25)}>+</button>
+          <button className="iv-btn iv-close" onClick={closeViewer}>Close</button>
         </div>
       </div>
       
       {/* 源图像类型选择器弹窗 */}
       {showSourceSelector && (
-        <div style={{
+        <div data-agent-ui-block="" style={{
           position: 'fixed',
           top: 0, left: 0, right: 0, bottom: 0,
           backgroundColor: 'rgba(0, 0, 0, 0.7)',
@@ -668,7 +636,7 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
 
       {/* 相册选择器弹窗（数码） */}
       {showAlbumPicker && (
-        <div style={{
+        <div data-agent-ui-block="" style={{
           position: 'fixed',
           top: 0, left: 0, right: 0, bottom: 0,
           backgroundColor: 'rgba(0, 0, 0, 0.7)',
@@ -718,40 +686,28 @@ export default function ImageViewer({ images = [], index = 0, onClose, onPhotoUp
         </div>
       )}
 
-      <div
-        className="iv-canvas"
-        onWheel={onWheel}
-        onMouseDown={startDrag}
-        onMouseMove={onMove}
-        onTouchStart={startDrag}
-        onTouchMove={onMove}
-        style={{ cursor: scale > 1 ? 'grab' : 'auto' }}
-      >
-        <img
-          src={imgUrl}
-          alt={img.caption || ''}
-          className="iv-image"
-          style={{
-            transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
-            transition: dragging.current ? 'none' : 'transform 0.12s ease-out'
-          }}
-          draggable={false}
-        />
-      </div>
+      <ViewerViewport key={JSON.stringify([img.id ?? i, viewMode])}
+        ref={viewportRef} src={imgUrl} previewSrc={previewUrl}
+        eager={!previewUrl && openedPhoto.current === (img.id ?? i)}
+        alt={img.caption || ''} disabled={uiBusyRef.current} />
 
       <div className="iv-footer">
-        <button className="iv-btn" onClick={()=>setI(k => Math.max(0, k - 1))} disabled={i===0}>Prev</button>
+        <button className="iv-btn" onClick={goPrevious} disabled={i===0}>Prev</button>
         <div className="iv-small">{i+1} / {images.length}</div>
-        <button className="iv-btn" onClick={()=>setI(k => Math.min(images.length-1, k + 1))} disabled={i===images.length-1}>Next</button>
+        <button className="iv-btn" onClick={goNext} disabled={i===images.length-1}>Next</button>
       </div>
 
+      {showInfo && <ViewerPhotoInfo photo={img} onClose={() => setInfoPhotoId(null)} />}
       {showDetails && (
         <PhotoDetailsSidebar
           key={`photo-details-${img.id}`}
           photo={img}
           roll={roll}
-          onClose={() => setShowDetails(false)}
-          onSaved={() => { setShowDetails(false); onPhotoUpdate && onPhotoUpdate(); }}
+          onClose={() => { if (imgRef.current?.id === img.id) setShowDetails(false); }}
+          onSaved={() => {
+            if (imgRef.current?.id === img.id) setShowDetails(false);
+            onPhotoUpdate?.();
+          }}
         />
       )}
     </div>

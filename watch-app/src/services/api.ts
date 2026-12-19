@@ -20,6 +20,9 @@ class ApiService {
   private baseURL: string = DEFAULT_URL;
   private filmsCache: Film[] | null = null;
   private filmsCacheAt: number = 0;
+  private filmsGeneration = 0;
+
+  private clearFilmsCache(): void { this.filmsGeneration++; this.filmsCache = null; this.filmsCacheAt = 0; }
 
   private unwrapList<T>(data: any): T[] {
     if (Array.isArray(data)) return data as T[];
@@ -36,6 +39,7 @@ class ApiService {
     try {
       const url = await AsyncStorage.getItem(SERVER_URL_KEY);
       if (url) {
+        if (this.baseURL !== url) this.clearFilmsCache();
         this.baseURL = url;
         this.client.setBaseUrl(url);
         return url;
@@ -49,6 +53,7 @@ class ApiService {
   async saveServerURL(url: string): Promise<void> {
     try {
       await AsyncStorage.setItem(SERVER_URL_KEY, url);
+      if (this.baseURL !== url) this.clearFilmsCache();
       this.baseURL = url;
       this.client.setBaseUrl(url);
     } catch (error) {
@@ -66,10 +71,12 @@ class ApiService {
   async login(username: string, password: string): Promise<void> {
     const result: any = await this.client.http.post('/api/auth/login', { username, password });
     if (!result?.token) throw new Error('Server returned no session token');
+    this.clearFilmsCache();
     await this.saveAuthToken(result.token);
   }
 
   async logout(): Promise<void> {
+    this.clearFilmsCache();
     try { await this.client.http.post('/api/auth/logout', {}); } finally { await this.clearAuthToken(); }
   }
 
@@ -123,10 +130,11 @@ class ApiService {
     if (!force && this.filmsCache && now - this.filmsCacheAt < 5 * 60 * 1000) {
       return this.filmsCache;
     }
+    const generation = this.filmsGeneration;
     const data = await this.client.films.list();
     const films = this.unwrapList<Film>(data);
-    this.filmsCache = films;
-    this.filmsCacheAt = now;
+    if (generation !== this.filmsGeneration) throw new Error('Server or account changed; reload film list');
+    this.filmsCache = films; this.filmsCacheAt = now;
     return films;
   }
 
@@ -146,6 +154,10 @@ class ApiService {
     return this.unwrapItem<FilmItem>(data);
   }
 
+  async appendShotLog(id: number, entry: ShotLog & { _id: string }): Promise<void> {
+    await this.client.films.items.appendShotLog(id, entry);
+  }
+
   async updateFilmItemShotLogs(
     id: number,
     shotLogs: ShotLog[]
@@ -157,7 +169,7 @@ class ApiService {
   }
 
   async getPhotosByRoll(rollId: number): Promise<Photo[]> {
-    return (await this.client.http.get('/api/photos', { roll_id: rollId })) as Photo[];
+    return (await this.client.rolls.getPhotos(rollId)) as Photo[];
   }
 
   async getRolls(): Promise<Roll[]> {

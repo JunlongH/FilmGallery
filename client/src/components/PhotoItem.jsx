@@ -79,17 +79,13 @@ function NoteEditModal({ initialValue, onSave, onClose }) {
   );
 }
 
-function PhotoItem({ p, index, onSelect, onSetCover, onDeletePhoto, onUpdatePhoto, filmName, onEditTags, viewMode = 'positive', multiSelect=false, selected=false, onToggleSelect, deleteLabel = 'Delete', draggable, onDragStart, onDragOver, onDrop, onDragEnd, dragOver }) {
+function PhotoItem({ p, index, onSelect, onSetCover, onDeletePhoto, onUpdatePhoto, filmName, onEditTags, viewMode = 'positive', multiSelect=false, selected=false, onToggleSelect, deleteLabel = 'Delete', draggable, onDragStart, onDragOver, onDrop, onDragEnd, dragOver, thumbnailRef }) {
   const navigate = useNavigate();
-  const [liked, setLiked] = React.useState(p.rating === 1);
+  const liked = Boolean(Number(p.rating));
   const [editingNote, setEditingNote] = React.useState(false); // Add state for editing note
   const tags = Array.isArray(p.tags) ? p.tags : [];
   const [dialog, setDialog] = React.useState({ isOpen: false, type: 'alert', title: '', message: '', onConfirm: null });
 
-  // rating 外部变更时同步（如批量操作后）
-  React.useEffect(() => {
-    setLiked(p.rating === 1);
-  }, [p.rating]);
 
   // 缩略图/全尺寸 URL：纯派生数据，useMemo 计算（原 useState+useEffect 会多一轮渲染）
   // 缓存键基于 updated_at：文件未变命中浏览器 immutable 缓存，更新后自动换 URL
@@ -178,7 +174,6 @@ function PhotoItem({ p, index, onSelect, onSetCover, onDeletePhoto, onUpdatePhot
   const toggleLike = (e) => {
     e.stopPropagation();
     const newVal = liked ? 0 : 1;
-    setLiked(!liked);
     onUpdatePhoto(p.id, { rating: newVal });
   };
 
@@ -210,6 +205,8 @@ function PhotoItem({ p, index, onSelect, onSetCover, onDeletePhoto, onUpdatePhot
 
   return (
     <div
+      ref={thumbnailRef}
+      tabIndex={thumbnailRef ? -1 : undefined}
       className={`photo-item ${selected ? 'selected' : ''} ${dragOver ? 'ring-2 ring-blue-500 z-10' : ''}`}
       onClick={handleRootClick}
       style={multiSelect ? { outline: selected ? '2px solid var(--color-primary)' : '1px solid var(--color-border)', position:'relative', cursor:'pointer' } : {}}
@@ -221,7 +218,7 @@ function PhotoItem({ p, index, onSelect, onSetCover, onDeletePhoto, onUpdatePhot
     >
       {multiSelect && (
         <div style={{ position:'absolute', top:6, left:6, zIndex:10 }}>
-          <input type="checkbox" checked={selected} onChange={(e)=>{ e.stopPropagation(); onToggleSelect && onToggleSelect(p); }} />
+          <input type="checkbox" checked={selected} onClick={e => e.stopPropagation()} onChange={() => onToggleSelect?.(p)} />
         </div>
       )}
       <ModalDialog 
@@ -287,9 +284,9 @@ function PhotoItem({ p, index, onSelect, onSetCover, onDeletePhoto, onUpdatePhot
           <LazyImage
             alt={p.caption || ''}
             src={thumbUrl || fullUrl}
-            aspectRatio="1"
+            aspectRatio="auto"
             className="w-full h-full"
-            objectFit="cover"
+            objectFit="contain"
             fadeInDuration={0.3}
           />
         ) : (

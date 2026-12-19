@@ -3,8 +3,11 @@ import { View, StyleSheet, ActivityIndicator, TouchableOpacity, Text } from 'rea
 import { WebView } from 'react-native-webview';
 import { useTheme } from 'react-native-paper';
 import { getLeafletHtml } from './leafletHtml';
-import { ApiContext } from '../../context/ApiContext';
+import { useT } from '../../i18n';
+import { ApiContext, type MapProvider } from '../../context/ApiContext';
 import { wgs84ToGcj02, gcj02ToWgs84 } from '@filmgallery/shared/coordTransform';
+import { getAuthRevision, subscribeAuthChanges } from '../../api/client';
+import { loadMapThumbnail } from './loadMapThumbnail';
 
 const MAP_READY_TIMEOUT_MS = 15000;
 
@@ -18,6 +21,8 @@ interface CenterOnPayload {
 }
 
 interface LeafletMapProps {
+  tileProvider?: MapProvider;
+  onSwitchTiles?: () => void;
   photos?: any[];
   region?: any;
   onMarkerPress?: (photo: any) => void;
@@ -32,6 +37,8 @@ interface LeafletMapProps {
 }
 
 const LeafletMap = ({
+  tileProvider,
+  onSwitchTiles,
   photos = [],
   region,
   onMarkerPress,
@@ -42,11 +49,25 @@ const LeafletMap = ({
   centerOn = null,
 }: LeafletMapProps) => {
   const theme = useTheme();
+  const t = useT();
   const webViewRef = useRef<any>(null);
   const [isMapReady, setIsMapReady] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [tilesUnavailable, setTilesUnavailable] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const { mapProvider, darkMode }: any = useContext(ApiContext);
+  const { mapProvider: preferredProvider, baseUrl, backupUrl } = useContext(ApiContext);
+  const revision = React.useSyncExternalStore(subscribeAuthChanges, getAuthRevision);
+  const thumbnailUrls = React.useMemo(() => new Map(photos.map(photo => [photo.id, photo.thumbnailUrls])), [photos]);
+  const markerData = React.useMemo(() => photos.map(({ id, latitude, longitude, thumbnailUrls: urls }) =>
+    ({ id, latitude, longitude, hasThumbnail: !!urls?.length })), [photos]);
+  const mapProvider = tileProvider ?? preferredProvider;
+  const darkMode = theme.dark;
+  const requests = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    requests.current = controller;
+    return () => controller.abort();
+  }, [baseUrl, backupUrl, revision, reloadNonce, markerData, mapProvider, darkMode]);
 
   // For pick mode, convert WGS-84 initialLatLng to GCJ-02 for display on
   // AMap tiles (coordTransform returns { lat, lng } objects, not arrays).
@@ -90,15 +111,19 @@ const LeafletMap = ({
     if (mode === 'view' && isMapReady && webViewRef.current) {
       const message = JSON.stringify({
         type: 'UPDATE_PHOTOS',
-        payload: photos
+        payload: markerData
       });
       webViewRef.current.postMessage(message);
     }
-  }, [photos, isMapReady, mode]);
+  }, [markerData, isMapReady, mode]);
 
   // Update region if changed externally (view mode only)
   useEffect(() => {
     if (mode === 'view' && isMapReady && webViewRef.current && region) {
+       if (region.bounds) {
+         webViewRef.current.postMessage(JSON.stringify({ type: 'FIT_BOUNDS', payload: region.bounds }));
+         return;
+       }
        const zoom = Math.round(Math.log2(360 / (region.longitudeDelta || 0.05))) + 1;
        const message = JSON.stringify({
          type: 'CENTER_MAP',
@@ -140,13 +165,20 @@ const LeafletMap = ({
         setIsMapReady(true);
         if (onMapReady) onMapReady();
 
-        // Initial load of photos (view mode only)
-        if (mode === 'view' && photos.length > 0 && webViewRef.current) {
-             webViewRef.current.postMessage(JSON.stringify({
-                type: 'UPDATE_PHOTOS',
-                payload: photos
-              }));
-        }
+      } else if (data.type === 'GET_THUMBNAIL' && mode === 'view') {
+        const id = data.payload?.id;
+        const urls = thumbnailUrls.get(id);
+        const target = webViewRef.current;
+        const signal = requests.current?.signal;
+        if (!signal || signal.aborted) return;
+        const reply = (image: string | null) => {
+          if (!signal.aborted && target === webViewRef.current && revision === getAuthRevision()) {
+            target?.postMessage(JSON.stringify({ type: 'THUMBNAIL', payload: { id, image } }));
+          }
+        };
+        void loadMapThumbnail(urls ?? [], baseUrl, backupUrl, signal).then(reply, () => reply(null));
+      } else if (data.type === 'TILES_UNAVAILABLE') {
+        setTilesUnavailable(data.payload === true);
       } else if (data.type === 'MARKER_PRESS') {
         if (onMarkerPress) onMarkerPress(data.payload);
       } else if (data.type === 'MAP_PICK') {
@@ -171,13 +203,15 @@ const LeafletMap = ({
   return (
     <View style={styles.container}>
       <WebView
-        key={reloadNonce}
+        key={JSON.stringify([revision, reloadNonce, mapProvider, darkMode])}
         ref={webViewRef}
+        applicationNameForUserAgent="FilmGalleryMobile/4.1 (+https://filmgallery.cloud)"
         originWhitelist={['*']}
         source={{ html: htmlContent }}
         style={styles.webview}
         javaScriptEnabled={true}
         domStorageEnabled={true}
+        onLoadStart={() => { setIsMapReady(false); setTilesUnavailable(false); }}
         onMessage={handleMessage}
         onError={() => setLoadFailed(true)}
         androidLayerType="hardware"
@@ -185,6 +219,20 @@ const LeafletMap = ({
         cacheEnabled={true}
         startInLoadingState={true}
       />
+      {isMapReady && tilesUnavailable && (
+        <View style={[styles.tileNotice, { backgroundColor: theme.colors.surface, borderColor: theme.colors.outlineVariant }]}>
+          <Text accessibilityLiveRegion="polite" style={[styles.tileMessage, { color: theme.colors.onSurface }]}>{t('map.tilesUnavailable')}</Text>
+          <View style={styles.tileActions}>
+            <TouchableOpacity accessibilityRole="button" style={styles.tileButton} onPress={() => {
+              setTilesUnavailable(false);
+              webViewRef.current?.postMessage(JSON.stringify({ type: 'RETRY_TILES' }));
+            }}><Text style={{ color: theme.colors.primary }}>{t('common.retry')}</Text></TouchableOpacity>
+            {onSwitchTiles && <TouchableOpacity accessibilityRole="button" style={styles.tileButton} onPress={onSwitchTiles}>
+              <Text style={{ color: theme.colors.primary }}>{t('map.changeTiles', { provider: t(mapProvider === 'osm' ? 'settings.amap' : 'settings.osm') })}</Text>
+            </TouchableOpacity>}
+          </View>
+        </View>
+      )}
       {!isMapReady && !loadFailed && (
         <View style={[styles.loadingOverlay, { backgroundColor: theme.colors.surfaceVariant }]}>
           <ActivityIndicator size="large" color={theme.colors.primary} />
@@ -193,7 +241,7 @@ const LeafletMap = ({
       {!isMapReady && loadFailed && (
         <View style={[styles.loadingOverlay, { backgroundColor: theme.colors.surfaceVariant }]}>
           <Text style={{ color: theme.colors.onSurfaceVariant, marginBottom: 12 }}>
-            Map failed to load
+            {t('common.mapLoadFailed')}
           </Text>
           <TouchableOpacity
             onPress={() => {
@@ -208,7 +256,7 @@ const LeafletMap = ({
               backgroundColor: theme.colors.primary,
             }}
           >
-            <Text style={{ color: theme.colors.onPrimary }}>Retry</Text>
+            <Text style={{ color: theme.colors.onPrimary }}>{t('common.retry')}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -217,6 +265,10 @@ const LeafletMap = ({
 };
 
 const styles = StyleSheet.create({
+  tileNotice: { position: 'absolute', left: 8, top: 27, right: 66, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 10, paddingTop: 6 },
+  tileMessage: { fontSize: 13, lineHeight: 18 },
+  tileActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  tileButton: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 5 },
   container: {
     flex: 1,
     backgroundColor: '#fff',

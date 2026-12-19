@@ -18,6 +18,7 @@ jest.mock('../../utils/db-helpers', () => ({
   runAsync: jest.fn(),
   allAsync: jest.fn(),
   getAsync: jest.fn(),
+  withTransaction: jest.fn(fn => fn()),
 }));
 
 const dbHelpers = require('../../utils/db-helpers');
@@ -37,43 +38,21 @@ describe('recomputeRollSequence — 2C.1.3 window-function contract', () => {
     expect(dbHelpers.runAsync).not.toHaveBeenCalled();
   });
 
-  test('non-empty table → BEGIN → window UPDATE → COMMIT', async () => {
+  test('non-empty table runs a window update in a transaction', async () => {
     dbHelpers.getAsync.mockResolvedValueOnce({ count: 42 });
     dbHelpers.runAsync.mockResolvedValue();
-
-    const result = await recomputeRollSequence();
-
-    expect(result).toEqual({ count: 42 });
-    expect(dbHelpers.runAsync).toHaveBeenCalledTimes(3);
-    expect(dbHelpers.runAsync.mock.calls[0][0]).toBe('BEGIN');
-    expect(dbHelpers.runAsync.mock.calls[1][0]).toMatch(/ROW_NUMBER\(\)\s+OVER/);
-    expect(dbHelpers.runAsync.mock.calls[1][0]).toMatch(/PARTITION BY|ORDER BY/);
-    expect(dbHelpers.runAsync.mock.calls[2][0]).toBe('COMMIT');
+    expect(await recomputeRollSequence()).toEqual({ count: 42 });
+    expect(dbHelpers.withTransaction).toHaveBeenCalledTimes(1);
+    expect(dbHelpers.runAsync).toHaveBeenCalledTimes(1);
+    expect(dbHelpers.runAsync.mock.calls[0][0]).toMatch(/ROW_NUMBER\(\)\s+OVER/);
   });
 
-  test('UPDATE failure → ROLLBACK + re-throw', async () => {
+  test('update failure propagates', async () => {
     dbHelpers.getAsync.mockResolvedValueOnce({ count: 5 });
-    dbHelpers.runAsync
-      .mockResolvedValueOnce() // BEGIN
-      .mockRejectedValueOnce(new Error('disk I/O')); // UPDATE fails
-    dbHelpers.runAsync.mockResolvedValue(); // ROLLBACK
-
+    dbHelpers.runAsync.mockRejectedValueOnce(new Error('disk I/O'));
     await expect(recomputeRollSequence()).rejects.toThrow('disk I/O');
-
-    // Last run call must be ROLLBACK (best-effort recovery).
-    const lastCall = dbHelpers.runAsync.mock.calls.at(-1);
-    expect(lastCall[0]).toBe('ROLLBACK');
   });
 
-  test('ROLLBACK itself failing is swallowed (primary error still propagates)', async () => {
-    dbHelpers.getAsync.mockResolvedValueOnce({ count: 5 });
-    dbHelpers.runAsync
-      .mockResolvedValueOnce() // BEGIN
-      .mockRejectedValueOnce(new Error('primary')) // UPDATE fails
-      .mockRejectedValueOnce(new Error('rollback failed')); // ROLLBACK fails too
-
-    await expect(recomputeRollSequence()).rejects.toThrow('primary');
-  });
 });
 
 describe('roll-service public surface (2C.1.3)', () => {

@@ -3,7 +3,8 @@
 // This is intentionally small and dependency-free. We'll extend it later for curves and 3D LUTs.
 
 // 从共享模块导入 LUT 打包函数和着色器构建器，确保与 GPU 导出路径一致
-import { packLUT3DForWebGL, buildFragmentShader, VERTEX_SHADER, SHADER_VERSION as SHARED_SHADER_VERSION } from '@filmgallery/shared';
+import { packLUT3DForWebGL, buildFragmentShader, VERTEX_SHADER, VERTEX_SHADER_GL2, SHADER_VERSION as SHARED_SHADER_VERSION } from '@filmgallery/shared';
+import { sizePreviewCanvas } from './utils';
 
 // Debug flag - set to true during development for detailed logging
 // Treeshaken by bundler in production builds via process.env.NODE_ENV guard below.
@@ -104,16 +105,14 @@ export function processImageWebGL(canvas, image, params = {}) {
     preserveDrawingBuffer: true,
     premultipliedAlpha: false,
     alpha: true,
-    desynchronized: false,
-    colorSpace: 'srgb'  // 明确指定颜色空间
+    desynchronized: false
   });
   
   // 回退到 webgl
   if (!gl) {
     gl = canvas.getContext('webgl', { 
       preserveDrawingBuffer: true,
-      premultipliedAlpha: false,
-      colorSpace: 'srgb'
+      premultipliedAlpha: false
     }) || canvas.getContext('experimental-webgl', {
       preserveDrawingBuffer: true,
       premultipliedAlpha: false
@@ -164,6 +163,8 @@ export function processImageWebGL(canvas, image, params = {}) {
   // Get or create cache for this canvas
   let cache = processImageWebGL._cache.get(canvas);
   if (!cache) {
+    if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+    if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb';
     cache = {};
     processImageWebGL._cache.set(canvas, cache);
     if (process.env.NODE_ENV !== 'production' && DEBUG_WEBGL) console.log('[FilmLabWebGL] Created new cache for canvas');
@@ -219,8 +220,7 @@ export function processImageWebGL(canvas, image, params = {}) {
   const outH = Math.max(1, Math.round(rotH * cropH));
   
   // Set canvas size
-  canvas.width = outW;
-  canvas.height = outH;
+  sizePreviewCanvas(canvas, outW, outH);
   gl.viewport(0, 0, canvas.width, canvas.height);
   
   // Helper to map UV from Rotated+Cropped Space (0..1) to Source Space (0..1)
@@ -268,7 +268,8 @@ export function processImageWebGL(canvas, image, params = {}) {
   };
 
   // Vertex shader — from shared shader library (single source of truth)
-  const vsSource = VERTEX_SHADER;
+  const isGL2 = typeof WebGL2RenderingContext !== 'undefined' && (gl instanceof WebGL2RenderingContext);
+  const vsSource = isGL2 ? VERTEX_SHADER_GL2 : VERTEX_SHADER;
 
   // Fragment shader — from shared shader library (single source of truth)
   // All GLSL code (HSL, Split Tone, Film Curve, Tonemap, Inversion, Base Density,
@@ -277,7 +278,6 @@ export function processImageWebGL(canvas, image, params = {}) {
   // isGL2 与 precision 按实际上下文传递：移动端 mediump 会导致 LUT 寻址/密度域精度崩塌
   // useNativeLUT3D=false：客户端使用 packed-2D LUT 路径（避免实现 texImage3D 上传），
   // 服务端 gpu-renderer 保持默认 true 以利用原生 sampler3D 性能
-  const isGL2 = typeof WebGL2RenderingContext !== 'undefined' && (gl instanceof WebGL2RenderingContext);
   const fsSource = buildFragmentShader({ isGL2, precision: 'highp', useNativeLUT3D: false });
 
   // Shader version from shared library — auto-invalidates cache when shader code changes
@@ -322,7 +322,7 @@ export function processImageWebGL(canvas, image, params = {}) {
   const tr = computedUVs ? computedUVs.uvTR : [1, 0];
   
   // P2-20: Dirty-flag vertex buffer — only re-upload when rotation/crop changes
-  const uvKey = JSON.stringify({ rotation: params.rotate, crop: params.cropRect });
+  const uvKey = JSON.stringify([srcW, srcH, rotateDeg, cropX, cropY, cropW, cropH]);
   if (!cache.buffer) {
     cache.buffer = gl.createBuffer();
   }
@@ -358,7 +358,9 @@ export function processImageWebGL(canvas, image, params = {}) {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, cache.imageTex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    // Convert tagged DOM images to the same encoded sRGB values as the 2D
+    // canvas and CPU paths. Numeric LUT textures below retain their raw values.
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -596,11 +598,15 @@ export function processImageWebGL(canvas, image, params = {}) {
     const dataF = params.lut3.data;
     const intensity = params.lut3.intensity ?? 1.0;
 
-    // P4: LUT 纹理脏标记缓存 —— 仅当 lut3 引用/size/intensity 变化时才重新打包+上传
+    // Only grid changes need a new texture. Intensity is a shader uniform.
     // （33³ LUT ≈ 143KB，旧实现每帧全量重传）
-    const lutChanged = cache.lut3Ref !== dataF || cache.lut3Size !== size || cache.lut3Intensity !== intensity;
+    const lutChanged = cache.lut3Ref !== dataF || cache.lut3Size !== size;
 
     if (lutChanged) {
+      if (!Number.isInteger(size) || size < 2 || size * size > gl.getParameter(gl.MAX_TEXTURE_SIZE) ||
+          dataF.length !== size ** 3 * 3) {
+        throw new Error('gpu_lut_dimensions_unsupported');
+      }
       // 使用共享模块的打包函数
       const buf = packLUT3DForWebGL(dataF, size);
       const w = size;
@@ -657,12 +663,11 @@ export function processImageWebGL(canvas, image, params = {}) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       // 使用 RGBA8 而不是 RGBA，避免 sRGB 自动转换（LUT数据应该是线性的）
-      const internalFormat = gl.RGBA8 || gl.RGBA;
+      const internalFormat = isGL2 ? gl.RGBA8 : gl.RGBA;
       gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
 
       cache.lut3Ref = dataF;
       cache.lut3Size = size;
-      cache.lut3Intensity = intensity;
     } else {
       // LUT 未变化：仅重新绑定已上传的纹理
       gl.activeTexture(gl.TEXTURE5);

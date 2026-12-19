@@ -17,15 +17,39 @@ export const API_BASE = (typeof window !== 'undefined' && window.__electron?.API
 // The server returns a persistent bearer session after username/password login.
 // It is persisted locally for convenience and cleared on a 401 response.
 
+const authStorageKey = (base) => `__fg_auth_token:${encodeURIComponent(base.replace(/\/+$/, ''))}`;
+const authSessionKey = (base) => `__fg_auth_session:${encodeURIComponent(base.replace(/\/+$/, ''))}`;
+const createSessionId = () => {
+  try { return window.crypto.randomUUID(); } catch {}
+  try { const bytes = new Uint8Array(16); window.crypto.getRandomValues(bytes); return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join(''); } catch {}
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+};
+let _authBase = getApiBase().replace(/\/+$/, '');
+
 let _authToken = (() => {
-  try { return localStorage.getItem('__fg_auth_token') || null; }
+  try {
+    // Legacy sessions did not record their server and cannot be migrated safely.
+    localStorage.removeItem('__fg_auth_token');
+    return localStorage.getItem(authStorageKey(getApiBase())) || null;
+  }
   catch { return null; }
+})();
+let _authSessionId = (() => {
+  if (!_authToken) return null;
+  try {
+    const key = authSessionKey(getApiBase());
+    const saved = localStorage.getItem(key);
+    if (saved) return saved;
+    const created = createSessionId();
+    localStorage.setItem(key, created);
+    return created;
+  } catch { return createSessionId(); }
 })();
 
 // Keep the Electron main process in sync so subresource requests (<img> etc.)
 // to the API origin can carry the bearer session. No-op in plain browsers.
 const syncMainAuthToken = (token) => {
-  try { window.__electron?.setAuthToken?.(token || null); } catch { /* no bridge */ }
+  try { window.__electron?.setAuthToken?.(token || null, getApiBase()); } catch { /* no bridge */ }
 };
 syncMainAuthToken(_authToken);
 
@@ -40,14 +64,22 @@ if (typeof window !== 'undefined' && !window.__fgAuthFetchInstalled) {
     let requestUrl = '';
     try {
       requestUrl = new URL(typeof input === 'string' ? input : input.url, window.location.href).href;
-      const apiOrigin = new URL(getApiBase(), window.location.href).origin;
+      const apiUrl = new URL(getApiBase(), window.location.href);
+      const apiOrigin = apiUrl.origin;
       const target = new URL(requestUrl);
+      const prefix = apiUrl.pathname.replace(/\/+$/, '');
       const isApiRequest = target.origin === apiOrigin &&
-        (target.pathname.startsWith('/api/') || target.pathname.startsWith('/uploads/'));
+        (target.pathname.startsWith(`${prefix}/api/`) || target.pathname.startsWith(`${prefix}/uploads/`));
       if (!isApiRequest) return nativeFetch(input, init);
       const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined));
-      if (_authToken) headers.set('Authorization', `Bearer ${_authToken}`);
-      return nativeFetch(input, { ...init, credentials: init.credentials || 'include', headers });
+      const session = getAuthToken();
+      if (session) headers.set('Authorization', `Bearer ${session}`);
+      return nativeFetch(input, { ...init, credentials: init.credentials || 'include', headers }).then(response => {
+        if (response.status === 401 && session && session === getAuthToken() && getApiBase().replace(/\/+$/, '') === apiUrl.href.replace(/\/+$/, '')) {
+          _onUnauthorized?.();
+        }
+        return response;
+      });
     } catch {
       return nativeFetch(input, init);
     }
@@ -56,15 +88,30 @@ if (typeof window !== 'undefined' && !window.__fgAuthFetchInstalled) {
 }
 
 export function setAuthToken(token) {
+  const previousToken = _authToken;
+  const previousBase = _authBase;
+  _authBase = getApiBase().replace(/\/+$/, '');
   _authToken = token || null;
   try {
-    if (token) localStorage.setItem('__fg_auth_token', token);
-    else localStorage.removeItem('__fg_auth_token');
+    const key = authStorageKey(getApiBase());
+    if (token) localStorage.setItem(key, token);
+    else localStorage.removeItem(key);
   } catch { /* sandboxed storage */ }
+  if (_authToken) {
+    if (_authToken !== previousToken || _authBase !== previousBase || !_authSessionId) _authSessionId = createSessionId();
+    try { localStorage.setItem(authSessionKey(getApiBase()), _authSessionId); } catch { /* sandboxed storage */ }
+  } else {
+    _authSessionId = null;
+    try { localStorage.removeItem(authSessionKey(getApiBase())); } catch { /* sandboxed storage */ }
+  }
   syncMainAuthToken(token);
+  if ((previousToken !== _authToken || previousBase !== _authBase) && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('fg-auth-token-changed'));
+  }
 }
 
-export function getAuthToken() { return _authToken; }
+export function getAuthToken() { return _authBase === getApiBase().replace(/\/+$/, '') ? _authToken : null; }
+export function getAuthSessionId() { return _authBase === getApiBase().replace(/\/+$/, '') ? _authSessionId : null; }
 export function clearAuthToken() { setAuthToken(null); }
 
 export function setOnUnauthorized(fn) {
@@ -72,21 +119,24 @@ export function setOnUnauthorized(fn) {
 }
 
 function withAuthHeaders(headers = {}) {
-  if (!_authToken) return headers;
-  return { ...headers, Authorization: `Bearer ${_authToken}` };
+  const token = getAuthToken();
+  if (!token) return headers;
+  return { ...headers, Authorization: `Bearer ${token}` };
 }
 
 export async function authFetch(input, opts = {}) {
   const absolute = /^[a-z][a-z\d+.-]*:/i.test(input) || input.startsWith('//');
   const url = absolute ? input : `${getApiBase()}${input}`;
+  const apiUrl = new URL(getApiBase(), window.location.href);
+  const target = new URL(url, window.location.href);
+  const prefix = apiUrl.pathname.replace(/\/+$/, '');
+  const belongsToApi = target.origin === apiUrl.origin &&
+    (target.pathname.startsWith(`${prefix}/api/`) || target.pathname.startsWith(`${prefix}/uploads/`));
   const response = await fetch(url, {
     credentials: 'include',
     ...opts,
-    headers: withAuthHeaders(opts.headers || {}),
+    headers: belongsToApi ? withAuthHeaders(opts.headers || {}) : (opts.headers || {}),
   });
-  if (response.status === 401 && _onUnauthorized) {
-    try { _onUnauthorized(response); } catch { /* swallow */ }
-  }
   return response;
 }
 
@@ -188,7 +238,7 @@ export function buildUploadUrl(pathOrUrl) {
  */
 export async function jsonFetch(url, opts = {}) {
   const apiBase = getApiBase();
-  const authedOpts = _authToken
+  const authedOpts = getAuthToken()
     ? { ...opts, headers: withAuthHeaders(opts.headers) }
     : opts;
   const r = await fetch(`${apiBase}${url}`, { credentials: 'include', ...authedOpts });
@@ -196,10 +246,6 @@ export async function jsonFetch(url, opts = {}) {
   let parsed;
   try { parsed = JSON.parse(text); } catch { parsed = undefined; }
   if (!r.ok) {
-    // Phase 2B: fire onUnauthorized for 401 so the UI can prompt login
-    if (r.status === 401 && _onUnauthorized) {
-      try { _onUnauthorized(r); } catch { /* swallow */ }
-    }
     const serverMsg = parsed && (parsed.error || parsed.message);
     const msg = (typeof serverMsg === 'string' && serverMsg) || `HTTP ${r.status} ${r.statusText || ''}`.trim();
     const err = new Error(msg || `HTTP ${r.status}`);
@@ -238,9 +284,6 @@ export async function postForBlob(url, data, options = {}) {
     credentials: 'include'
   });
   if (!r.ok) {
-    if (r.status === 401 && _onUnauthorized) {
-      try { _onUnauthorized(r); } catch { /* swallow */ }
-    }
     const text = await r.text();
     let parsed;
     try { parsed = JSON.parse(text); } catch { parsed = undefined; }
@@ -292,7 +335,7 @@ export function uploadWithProgress(url, formData, onProgress, options = {}) {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${apiBase}${url}`);
     xhr.withCredentials = true;
-    if (_authToken) xhr.setRequestHeader('Authorization', `Bearer ${_authToken}`);
+    if (getAuthToken()) xhr.setRequestHeader('Authorization', `Bearer ${getAuthToken()}`);
     xhr.timeout = timeout;
     
     xhr.onload = () => {
@@ -300,9 +343,16 @@ export function uploadWithProgress(url, formData, onProgress, options = {}) {
         try { resolve(JSON.parse(xhr.responseText)); } 
         catch(e) { resolve(xhr.responseText); }
       } else {
-        const errorMsg = xhr.statusText || `HTTP ${xhr.status}`;
+        let body;
+        try { body = JSON.parse(xhr.responseText); } catch (_) { /* Non-JSON response. */ }
+        const message = typeof body?.error === 'string' ? body.error : typeof body?.message === 'string' ? body.message : xhr.statusText || `HTTP ${xhr.status}`;
+        const detail = body?.details ?? body?.detail;
+        const extra = detail == null ? '' : typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2);
+        const error = new Error(message + (extra && extra !== message ? `\n\n${extra}` : ''));
+        error.status = xhr.status;
+        error.details = detail;
         console.error('[Upload] Failed:', xhr.status, xhr.responseText);
-        reject(new Error(errorMsg));
+        reject(error);
       }
     };
     

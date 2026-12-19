@@ -7,8 +7,9 @@
  * @module server/services/photo-service
  */
 
-const { runAsync, allAsync, getAsync } = require('../utils/db-helpers');
+const { runAsync, allAsync, getAsync, withTransaction } = require('../utils/db-helpers');
 const PreparedStmt = require('../utils/prepared-statements');
+const { photoForClient } = require('../utils/photo-metadata-sql');
 const { attachTagsToPhotos } = require('./tag-service');
 
 // ============================================================================
@@ -31,10 +32,7 @@ async function listByRoll(rollId, options = {}) {
   const normalized = (rows || []).map(r => {
     const fullPath = r.positive_rel_path || r.full_rel_path || null;
     const thumbPath = r.positive_thumb_rel_path || r.thumb_rel_path || null;
-    return Object.assign({}, r, {
-      full_rel_path: fullPath,
-      thumb_rel_path: thumbPath,
-    });
+    return { ...photoForClient(r), full_rel_path: fullPath, thumb_rel_path: thumbPath };
   });
   
   if (includeTags) {
@@ -126,16 +124,11 @@ async function deletePhotoFromDb(photoId) {
     return { deleted: false, photo: null };
   }
   
-  await runAsync('BEGIN');
-  try {
+  return withTransaction(async () => {
     await runAsync('DELETE FROM photo_tags WHERE photo_id = ?', [photoId]);
     await runAsync('DELETE FROM photos WHERE id = ?', [photoId]);
-    await runAsync('COMMIT');
     return { deleted: true, photo };
-  } catch (e) {
-    try { await runAsync('ROLLBACK'); } catch(_) {}
-    throw e;
-  }
+  });
 }
 
 /**

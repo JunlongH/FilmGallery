@@ -5,15 +5,26 @@
   "main": "index.js",
   "type": "commonjs",
   "exports": {
+    "./agentUiCatalog": { "default": "./agentUiCatalog.json" },
+    "./filmLabWhiteBalancePair": {
+      "require": "./filmLabWhiteBalancePair.js",
+      "import": "./filmLabWhiteBalancePair.mjs",
+      "default": "./filmLabWhiteBalancePair.js"
+    },
     ".": {
       "require": "./index.js",
-      "default": "./index.js",
-      "import": "./index.mjs"
+      "import": "./index.mjs",
+      "default": "./index.js"
+    },
+    "./digitalDevelop": {
+      "require": "./digitalDevelop.js",
+      "import": "./digitalDevelop.mjs",
+      "default": "./digitalDevelop.js"
     },
     "./filmlab-core": {
-      "require": "./filmlab-core.js",
-      "import": "./filmlab-core.mjs",
-      "default": "./filmlab-core.js"
+      "require": "./render/index.js",
+      "import": "./render/index.mjs",
+      "default": "./render/index.js"
     },
     "./constants": {
       "require": "./filmLabConstants.js",
@@ -28,14 +39,14 @@
     "./coordTransform": {
       "types": "./coordTransform.d.ts",
       "require": "./coordTransform.js",
-      "default": "./coordTransform.js",
-      "import": "./coordTransform.mjs"
+      "import": "./coordTransform.mjs",
+      "default": "./coordTransform.js"
     },
     "./portDiscovery": {
       "types": "./portDiscovery.d.ts",
       "require": "./portDiscovery.js",
-      "default": "./portDiscovery.js",
-      "import": "./portDiscovery.mjs"
+      "import": "./portDiscovery.mjs",
+      "default": "./portDiscovery.js"
     },
     "./serverCapabilities": {
       "require": "./serverCapabilities.js",
@@ -55,20 +66,32 @@
     "./geocode": {
       "types": "./geocode.d.ts",
       "require": "./geocode.js",
-      "default": "./geocode.js",
-      "import": "./geocode.mjs"
+      "import": "./geocode.mjs",
+      "default": "./geocode.js"
     },
     "./geocoding": {
       "types": "./geocoding.d.ts",
       "require": "./geocoding.js",
-      "default": "./geocoding.js",
-      "import": "./geocoding.mjs"
+      "import": "./geocoding.mjs",
+      "default": "./geocoding.js"
+    },
+    "./downloadFilename": {
+      "types": "./downloadFilename.d.ts",
+      "require": "./downloadFilename.js",
+      "import": "./downloadFilename.mjs",
+      "default": "./downloadFilename.js"
+    },
+    "./albumPhotoOrder": {
+      "types": "./albumPhotoOrder.d.ts",
+      "require": "./albumPhotoOrder.js",
+      "import": "./albumPhotoOrder.mjs",
+      "default": "./albumPhotoOrder.js"
     },
     "./mapUtils": {
       "types": "./mapUtils.d.ts",
       "require": "./mapUtils.js",
-      "default": "./mapUtils.js",
-      "import": "./mapUtils.mjs"
+      "import": "./mapUtils.mjs",
+      "default": "./mapUtils.js"
     }
   },
   "private": true

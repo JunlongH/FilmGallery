@@ -6,10 +6,11 @@ const { recomputeRollSequence } = rollService; // Keep for backward compat
 const { addOrUpdateGear, formatFixedLensDescription, getFixedLensInfo, cleanupFixedLensGear } = require('../services/gear-service');
 const fs = require('fs');
 const path = require('path');
+const { isPathConfined } = require('../utils/path-security');
 
 const { uploadTmp, uploadDefault } = require('../config/multer');
 const { uploadsDir, tmpUploadDir, localTmpDir, rollsDir } = require('../config/paths');
-const { runAsync, allAsync, getAsync } = require('../utils/db-helpers');
+const { runAsync, allAsync, getAsync, withTransaction } = require('../utils/db-helpers');
 const { attachTagsToPhotos } = require('../services/tag-service');
 const { linkFilmItemToRoll } = require('../services/film/film-item-service');
 const PreparedStmt = require('../utils/prepared-statements');
@@ -30,15 +31,32 @@ const photoUploadService = require('../services/photo-upload-service');
 //   - rollFileService: File staging, publishing, cleanup
 //   - photoUploadService: Photo processing, metadata resolution
 //
-// Atomic workflow:
-//   1. Parse request, create roll record (in transaction)
-//   2. Process all images in local temp directory
-//   3. If all succeed, publish files to final location
-//   4. Insert photo records, commit transaction
-//   5. On any failure, rollback DB and cleanup files
-// ============================================================================
-
+// Stage image processing privately, then publish the complete folder immediately before commit.
 const cpUpload = uploadTmp.array('files', 200);
+
+function parseUploadField(value, fallback, field) {
+  if (value == null || value === '') return fallback;
+  try {
+    return typeof value === 'string' ? JSON.parse(value) : value;
+  } catch {
+    throw Object.assign(new Error(`Invalid JSON in ${field}`), { status: 400 });
+  }
+}
+
+async function rollDestinationExists(id) {
+  try {
+    await fs.promises.lstat(path.join(rollsDir, String(id)));
+    return true;
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function sameUpload(first, second) {
+  return ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(key => first[key] === second[key]);
+}
+
 router.post('/', (req, res, next) => {
   cpUpload(req, res, async (err) => { 
     if (err) {
@@ -78,13 +96,15 @@ router.post('/', (req, res, next) => {
       let filmId = filmIdRaw;
       let filmIso = null;
       const notes = body.notes || null;
-      const tmpFiles = body.tmpFiles ? (typeof body.tmpFiles === 'string' ? JSON.parse(body.tmpFiles) : body.tmpFiles) : null;
-      const coverIndex = body.coverIndex ? Number(body.coverIndex) : null;
+      const tmpFiles = parseUploadField(body.tmpFiles, [], 'tmpFiles');
+      if (!Array.isArray(tmpFiles)) return res.status(400).json({ error: 'tmpFiles must be an array' });
+      const coverIndex = body.coverIndex == null ? null : Number(body.coverIndex);
       const uploadTypeGlobal = body.uploadType || null; // 'positive' | 'negative' | 'original'
       const isNegativeGlobal = uploadTypeGlobal === 'negative' || body.isNegative === 'true' || body.isNegative === true;
       // Fix: Support explicit isOriginal flag (from checkbox) independent of uploadType
       const isOriginalGlobal = uploadTypeGlobal === 'original' || body.isOriginal === 'true' || body.isOriginal === true;
-      const fileMetadata = body.fileMetadata ? (typeof body.fileMetadata === 'string' ? JSON.parse(body.fileMetadata) : body.fileMetadata) : {};
+      const fileMetadata = parseUploadField(body.fileMetadata, {}, 'fileMetadata');
+      if (!fileMetadata || typeof fileMetadata !== 'object') return res.status(400).json({ error: 'Invalid fileMetadata' });
       console.log('[CREATE ROLL] uploadType:', uploadTypeGlobal, 'isNegativeGlobal:', isNegativeGlobal, 'isOriginalGlobal:', isOriginalGlobal);
 
       if (start_date && end_date) {
@@ -164,17 +184,17 @@ router.post('/', (req, res, next) => {
       // ==============================
       // ATOMIC CREATE (DB + FILES)
       // ==============================
-      let rollId = null;
-      let folderName = null;
-      let rollFolderPath = null;
-      const createdPaths = []; // absolute paths created under uploads/rolls
-
       let stmtToFinalize = null;
+      let stagingDir = null;
+      const preuploads = [];
+      function checkConnection() {
+        if (req.aborted || res.destroyed) throw Object.assign(new Error('Roll import disconnected'), { status: 499 });
+      }
       try {
         // Collect incoming files from Multer and any tmpFiles provided
         const incoming = [];
         const reqFilesCount = (req.files && req.files.length) ? req.files.length : 0;
-        const tmpFilesCount = (tmpFiles && Array.isArray(tmpFiles)) ? tmpFiles.length : 0;
+        const tmpFilesCount = tmpFiles.length;
         console.log(`[CREATE ROLL] Received files: req.files=${reqFilesCount}, tmpFiles=${tmpFilesCount}`);
 
         if (req.files && req.files.length) {
@@ -193,26 +213,36 @@ router.post('/', (req, res, next) => {
           }));
         }
 
-        // IMPORTANT: tmpFiles are also stored in localTmpDir now (NOT uploads/tmp)
-        if (tmpFiles && Array.isArray(tmpFiles)) {
-          for (const t of tmpFiles) {
-            const tmpName = t.tmpName || t.filename;
-            const tmpPath = path.join(localTmpDir, tmpName);
-            if (!tmpName || !fs.existsSync(tmpPath)) continue;
-            const fileIsNegative = t.isNegative !== undefined ? t.isNegative : isNegativeGlobal;
-            const fileIsOriginal = (t.isOriginal !== undefined ? t.isOriginal : isOriginalGlobal) || t.uploadType === 'original';
-            
-            const isRaw = imageProcessor.isRawFile(tmpName) || imageProcessor.isRawFile(t.originalName);
-            
-            incoming.push({ 
-              tmpPath, 
-              originalName: tmpName, 
-              tmpName, 
-              isNegative: fileIsNegative,
-              isOriginal: fileIsOriginal,
-              isRaw
-            });
+        for (const t of tmpFiles) {
+          const tmpName = typeof t === 'string' ? t : t?.tmpName || t?.filename;
+          if (typeof tmpName !== 'string' || !tmpName || tmpName === '.' || tmpName === '..' || /[\\/]/.test(tmpName)) {
+            throw Object.assign(new Error('Invalid temporary filename'), { status: 400 });
           }
+          const tmpPath = path.join(localTmpDir, tmpName);
+          if (!isPathConfined(localTmpDir, tmpPath)) {
+            throw Object.assign(new Error('Invalid temporary filename'), { status: 400 });
+          }
+          let tmpStat;
+          try { tmpStat = await fs.promises.lstat(tmpPath, { bigint: true }); } catch (err) {
+            if (err.code === 'ENOENT') throw Object.assign(new Error(`Temporary upload missing: ${tmpName}`), { status: 400 });
+            throw err;
+          }
+          if (!tmpStat.isFile()) throw Object.assign(new Error('Invalid temporary file'), { status: 400 });
+          const fileIsNegative = t.isNegative !== undefined ? t.isNegative : isNegativeGlobal;
+          const fileIsOriginal = (t.isOriginal !== undefined ? t.isOriginal : isOriginalGlobal) || t.uploadType === 'original';
+
+          const isRaw = imageProcessor.isRawFile(tmpName) || imageProcessor.isRawFile(t.originalName);
+
+          const input = {
+            tmpPath,
+            originalName: typeof t.originalName === 'string' && t.originalName ? path.basename(t.originalName) : tmpName,
+            tmpName,
+            isNegative: fileIsNegative,
+            isOriginal: fileIsOriginal,
+            isRaw
+          };
+          incoming.push(input);
+          preuploads.push({ tmpPath, tmpStat });
         }
 
         if (!incoming.length) {
@@ -220,80 +250,20 @@ router.post('/', (req, res, next) => {
           return res.status(400).json({ ok: false, error: 'No files uploaded. Please select at least one image.' });
         }
 
-        // Group files by base name to handle pairs (main + thumb)
+        checkConnection();
+        stagingDir = await fs.promises.mkdtemp(path.join(rollsDir, '.roll-stage-'));
+        const stagingWorkDir = path.join(stagingDir, '.work');
+        await fs.promises.mkdir(stagingWorkDir);
+        const reusablePaths = new Set(preuploads.map(upload => upload.tmpPath));
         const groups = photoUploadService.groupFilesByBaseName(incoming);
         const sortedGroups = photoUploadService.sortGroups(groups);
-
-        // Begin transaction AFTER validation so we can fully rollback.
-        await runAsync('BEGIN');
-        const rollInsertRes = await runAsync(sql, [
-          title, start_date, end_date, camera, finalLensText, photographer, 
-          filmId, film_type, notes, film_item_id, 
-          camera_equip_id, finalLensEquipId, flash_equip_id,
-          scanner_equip_id, scan_resolution, scan_software,
-          scan_lab, scan_date, scan_cost, scan_notes,
-          rollFormat, film_back_equip_id
-        ]);
-        rollId = rollInsertRes?.lastID;
-        if (!rollId) throw new Error('Failed to create roll');
-
-        // If a film_item_id is provided, link it to this roll.
-        if (film_item_id) {
-          // Determine target status based on current film item state
-          // If already sent_to_lab, move to developed (scans uploaded)
-          // Otherwise move to shot (just finished shooting)
-          let targetStatus = 'shot';
-          try {
-            const filmItem = await getAsync('SELECT status FROM film_items WHERE id = ?', [film_item_id]);
-            if (filmItem && filmItem.status === 'sent_to_lab') {
-              targetStatus = 'developed';
-            }
-          } catch (e) {
-            console.warn('[CREATE ROLL] Failed to check film item status, defaulting to shot:', e.message);
-          }
-          
-          await linkFilmItemToRoll({
-            filmItemId: film_item_id,
-            rollId,
-            loadedCamera: camera,
-            targetStatus,
-          });
-        }
-
-        folderName = String(rollId);
-        rollFolderPath = path.join(rollsDir, folderName);
-        await runAsync('UPDATE rolls SET folderName = ? WHERE id = ?', [folderName, rollId]);
-
-        const inserted = [];
         let frameCounter = 0;
-
-        // Initialize location cache for this batch
-        const locationCache = new photoUploadService.LocationCache();
-
-        // Prepare statement for insertion
-        let stmt = null;
-        stmt = db.prepare(`INSERT INTO photos (
-          roll_id, frame_number, filename,
-          full_rel_path, thumb_rel_path, negative_rel_path,
-          original_rel_path, positive_rel_path, positive_thumb_rel_path, negative_thumb_rel_path,
-          is_negative_source, caption, taken_at, date_taken, time_taken,
-          location_id, detail_location, country, city,
-          camera, lens, photographer, aperture, shutter_speed, iso, focal_length,
-          latitude, longitude,
-          scanner_equip_id, scan_resolution, scan_software, scan_date, scan_bit_depth,
-          source_make, source_model, source_software, source_lens
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-        stmtToFinalize = stmt;
-        
-        const runInsert = (params) => new Promise((resolve, reject) => {
-            stmt.run(params, function(err) {
-                if (err) reject(err);
-                else resolve(this.lastID);
-            });
-        });
-
+        const deferredLocations = {
+          ensureLocationId: async (country, city) => ({ country, city })
+        };
         // Prepare roll defaults for photo processing
         const rollDefaults = {
+          start_date, end_date,
           camera,
           lens,
           photographer,
@@ -310,13 +280,14 @@ router.post('/', (req, res, next) => {
           scan_date
         };
 
-        // Stage operations first (no writes to OneDrive/rolls until all processing succeeded)
+        // Collect private staging operations for all frames before publication.
         const stagedOps = [];
         const stagedTempArtifacts = [];
         const stagedPhotos = [];
 
         // Process each file group using photo upload service
         for (const group of sortedGroups) {
+          checkConnection();
           const f = group.main || group.thumb;
           if (!f) continue;
 
@@ -328,146 +299,254 @@ router.post('/', (req, res, next) => {
             const result = await photoUploadService.processFileForRoll({
               file: f,
               thumbFile,
-              rollId,
-              folderName,
+              rollId: 'stage',
+              folderName: path.basename(stagingDir),
               frameNumber,
-              localTmpDir,
+              localTmpDir: stagingWorkDir,
               fileMetadata,
               rollDefaults,
-              locationCache,
+              locationCache: deferredLocations,
               scannerDefaults
             });
 
-            stagedOps.push(...result.stagedOps);
+            for (const op of result.stagedOps) {
+              // Preuploads remain available for retry until the database commits.
+              stagedOps.push(reusablePaths.has(op.src) ? { ...op, type: 'copy' } : op);
+            }
             stagedTempArtifacts.push(...result.stagedTempArtifacts);
             stagedPhotos.push(result.photoData);
           } catch (procErr) {
             console.error(`[CREATE ROLL] Processing failed for ${f.originalName}:`, procErr);
             const err = new Error(`Failed to process image ${f.originalName}: ${procErr.message}`);
             err.originalError = procErr;
+            err.status = procErr.status;
             err.fileInfo = { name: f.originalName };
             throw err;
           }
         }
 
-        // Ensure roll directories exist only after ALL processing succeeded
-        await rollFileService.ensureRollDirectories(rollFolderPath);
+        checkConnection();
+        await rollFileService.ensureRollDirectories(stagingDir);
 
-        // Publish filesystem changes (moves/copies into uploads/rolls)
-        console.log(`[CREATE ROLL] Publishing ${stagedOps.length} file operations...`);
-        try {
-          const publishedPaths = await rollFileService.publishStagedOperations(stagedOps);
-          createdPaths.push(...publishedPaths);
-        } catch (publishErr) {
-          console.error('[CREATE ROLL] File publish failed:', publishErr);
-          if (publishErr.createdPaths) {
-            createdPaths.push(...publishErr.createdPaths);
+        await rollFileService.publishStagedOperations(stagedOps);
+        for (const { tmpPath, tmpStat } of preuploads) {
+          if (!sameUpload(tmpStat, await fs.promises.lstat(tmpPath, { bigint: true }))) {
+            throw Object.assign(new Error('Temporary upload changed during import'), { status: 409 });
           }
-          throw publishErr;
         }
+        await rollFileService.cleanupTempArtifacts(stagedTempArtifacts.filter(file => !reusablePaths.has(file)));
+        await fs.promises.rm(stagingWorkDir, { recursive: true, force: true });
 
-        // Cleanup staged temp artifacts after publish
-        await rollFileService.cleanupTempArtifacts(stagedTempArtifacts);
 
-        // Insert DB records (atomic: any failure -> rollback)
-        for (const p of stagedPhotos) {
-          await runInsert([
-            rollId,
-            p.frameNumber,
-            p.finalName,
-            p.fullRelPath,
-            p.thumbRelPath,
-            p.negativeRelPath,
-            p.originalRelPath,
-            p.positiveRelPath,
-            p.positiveThumbRelPath,
-            p.negativeThumbRelPath,
-            p.isNegativeSource,
-            p.caption,
-            p.takenAt,
-            p.dateTaken,
-            null, // time_taken unused here
-            p.locationId,
-            p.detailLoc,
-            p.countryForPhoto,
-            p.cityForPhoto,
-            p.cameraForPhoto,
-            p.lensForPhoto,
-            p.photographerForPhoto,
-            p.apertureForPhoto,
-            p.shutterForPhoto,
-            p.isoForPhoto,
-            p.focalLengthForPhoto,
-            p.latitudeForPhoto,
-            p.longitudeForPhoto,
-            // Scanner info
-            p.scannerEquipId,
-            p.scanResolution,
-            p.scanSoftware,
-            p.scanDate,
-            p.scanBitDepth,
-            p.sourceMake,
-            p.sourceModel,
-            p.sourceSoftware,
-            p.sourceLens
+        // Hold the writer only for record insertion and final publication.
+        const receipt = await withTransaction(async () => {
+          checkConnection();
+          const rollInsertRes = await runAsync(sql, [
+            title, start_date, end_date, camera, finalLensText, photographer,
+            filmId, film_type, notes, film_item_id,
+            camera_equip_id, finalLensEquipId, flash_equip_id,
+            scanner_equip_id, scan_resolution, scan_software,
+            scan_lab, scan_date, scan_cost, scan_notes,
+            rollFormat, film_back_equip_id
           ]);
-          inserted.push({
-            filename: p.finalName,
-            fullRelPath: p.fullRelPath,
-            thumbRelPath: p.thumbRelPath,
-            negativeRelPath: p.negativeRelPath,
-            positiveRelPath: p.positiveRelPath,
-          });
-        }
+          let rollId = rollInsertRes?.lastID;
+          if (!rollId) throw new Error('Failed to create roll');
 
-        // Seed roll_gear with initial values using intelligent deduplication
-        try {
-          if (camera) await addOrUpdateGear(rollId, 'camera', camera).catch(e => console.error('Add camera failed', e));
-          if (lens) await addOrUpdateGear(rollId, 'lens', lens).catch(e => console.error('Add lens failed', e));
-          if (photographer) await addOrUpdateGear(rollId, 'photographer', photographer).catch(e => console.error('Add photographer failed', e));
-        } catch(e){ console.error('Seed roll_gear failed', e.message); }
-
-        // Set cover (within transaction)
-        let coverToSet = null;
-        if (filmId) {
-          const frow = await getAsync('SELECT thumbPath FROM films WHERE id = ?', [filmId]).catch(() => null);
-          if (frow && frow.thumbPath) coverToSet = frow.thumbPath;
-        }
-
-        if (!coverToSet && inserted.length) {
-          const idx = (Number.isFinite(coverIndex) && coverIndex >= 0 && coverIndex < inserted.length) ? coverIndex : 0;
-          const p = inserted[idx];
-          const pathForCover = p.positiveRelPath || p.fullRelPath || p.thumbRelPath || p.negativeRelPath;
-          if (p && pathForCover) coverToSet = `/uploads/${pathForCover}`.replace(/\\/g, '/');
-        }
-
-        if (coverToSet) {
-          await runAsync('UPDATE rolls SET coverPath = ? WHERE id = ?', [coverToSet, rollId]);
-        }
-
-        const filesForClient = inserted.map(p => ({
-          filename: p.filename,
-          url: p.fullRelPath ? `/uploads/${p.fullRelPath}` : null,
-          fullRelPath: p.fullRelPath,
-          thumbRelPath: p.thumbRelPath
-        }));
-
-        // Attach roll_locations after photo insert completes
-        try {
-          const rollLocationIds = locationCache.getRollLocationIds();
-          for (const locId of rollLocationIds) {
-            await runAsync('INSERT OR IGNORE INTO roll_locations (roll_id, location_id) VALUES (?, ?)', [rollId, locId]);
+          // A crash can leave a fully published directory before SQLite commits. Preserve it.
+          let availableId = rollId;
+          while (await rollDestinationExists(availableId)) availableId++;
+          if (availableId !== rollId) {
+            await runAsync('UPDATE rolls SET id = ? WHERE id = ?', [availableId, rollId]);
+            rollId = availableId;
           }
-        } catch (locErr) {
-          console.error('[CREATE ROLL] Failed to upsert roll_locations', locErr.message || locErr);
+
+          // If a film_item_id is provided, link it to this roll.
+          if (film_item_id) {
+            // Determine target status based on current film item state
+            // If already sent_to_lab, move to developed (scans uploaded)
+            // Otherwise move to shot (just finished shooting)
+            let targetStatus = 'shot';
+            try {
+              const filmItem = await getAsync('SELECT status FROM film_items WHERE id = ?', [film_item_id]);
+              if (filmItem && filmItem.status === 'sent_to_lab') {
+                targetStatus = 'developed';
+              }
+            } catch (e) {
+              console.warn('[CREATE ROLL] Failed to check film item status, defaulting to shot:', e.message);
+            }
+
+            await linkFilmItemToRoll({
+              filmItemId: film_item_id,
+              rollId,
+              loadedCamera: camera,
+              targetStatus,
+            });
+          }
+
+          const development = {};
+          for (const field of ['develop_lab', 'develop_process', 'develop_cost', 'develop_date', 'develop_note']) {
+            if (body[field] != null && body[field] !== '') development[field] = body[field];
+          }
+          if (Object.keys(development).length) await rollService.updateRoll(rollId, development);
+
+          const folderName = String(rollId);
+          const rollFolderPath = path.join(rollsDir, folderName);
+          await runAsync('UPDATE rolls SET folderName = ? WHERE id = ?', [folderName, rollId]);
+
+          const inserted = [];
+          // Initialize location cache for this batch
+          const locationCache = new photoUploadService.LocationCache();
+
+          // Prepare statement for insertion
+          let stmt = null;
+          stmt = db.prepare(`INSERT INTO photos (
+            roll_id, frame_number, filename,
+            full_rel_path, thumb_rel_path, negative_rel_path,
+            original_rel_path, positive_rel_path, positive_thumb_rel_path, negative_thumb_rel_path,
+            is_negative_source, caption, taken_at, date_taken, time_taken,
+            location_id, detail_location, country, city,
+            camera, lens, photographer, aperture, shutter_speed, iso, focal_length,
+            latitude, longitude,
+            scanner_equip_id, scan_resolution, scan_software, scan_date, scan_bit_depth,
+            source_make, source_model, source_software, source_lens, source_type, capture_offset, capture_subseconds
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'film',?,?)`);
+          stmtToFinalize = stmt;
+
+          const runInsert = (params) => new Promise((resolve, reject) => {
+              stmt.run(params, function(err) {
+                  if (err) reject(err);
+                  else resolve(this.lastID);
+              });
+          });
+
+          // Rename only within the private directory, then publish it atomically.
+          const renameStaged = async (dir) => {
+            for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
+              const oldPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) await renameStaged(oldPath);
+              else if (entry.name.startsWith('stage_')) {
+                await fs.promises.rename(oldPath, path.join(dir, `${rollId}_${entry.name.slice(6)}`));
+              }
+            }
+          };
+          await renameStaged(stagingDir);
+          for (const photo of stagedPhotos) {
+            for (const key of ['finalName', 'fullRelPath', 'thumbRelPath', 'negativeRelPath', 'originalRelPath', 'positiveRelPath', 'positiveThumbRelPath', 'negativeThumbRelPath']) {
+              if (photo[key]) photo[key] = photo[key].replace(`rolls/${path.basename(stagingDir)}/`, `rolls/${rollId}/`).replace(/(^|\/)stage_/g, `$1${rollId}_`);
+            }
+            if (photo.locationId && typeof photo.locationId === 'object') {
+              photo.locationId = await locationCache.ensureLocationId(photo.locationId.country, photo.locationId.city);
+            }
+          }
+          // Insert DB records (atomic: any failure -> rollback)
+          for (const p of stagedPhotos) {
+            await runInsert([
+              rollId,
+              p.frameNumber,
+              p.finalName,
+              p.fullRelPath,
+              p.thumbRelPath,
+              p.negativeRelPath,
+              p.originalRelPath,
+              p.positiveRelPath,
+              p.positiveThumbRelPath,
+              p.negativeThumbRelPath,
+              p.isNegativeSource,
+              p.caption,
+              p.takenAt,
+              p.dateTaken,
+              p.timeTaken,
+              p.locationId,
+              p.detailLoc,
+              p.countryForPhoto,
+              p.cityForPhoto,
+              p.cameraForPhoto,
+              p.lensForPhoto,
+              p.photographerForPhoto,
+              p.apertureForPhoto,
+              p.shutterForPhoto,
+              p.isoForPhoto,
+              p.focalLengthForPhoto,
+              p.latitudeForPhoto,
+              p.longitudeForPhoto,
+              // Scanner info
+              p.scannerEquipId,
+              p.scanResolution,
+              p.scanSoftware,
+              p.scanDate,
+              p.scanBitDepth,
+              p.sourceMake,
+              p.sourceModel,
+              p.sourceSoftware,
+              p.sourceLens,
+              p.captureOffset,
+              p.captureSubseconds
+            ]);
+            inserted.push({
+              filename: p.finalName,
+              fullRelPath: p.fullRelPath,
+              thumbRelPath: p.thumbRelPath,
+              negativeRelPath: p.negativeRelPath,
+              positiveRelPath: p.positiveRelPath,
+            });
+          }
+
+          // Seed roll_gear with initial values using intelligent deduplication
+          try {
+            if (camera) await addOrUpdateGear(rollId, 'camera', camera).catch(e => console.error('Add camera failed', e));
+            if (lens) await addOrUpdateGear(rollId, 'lens', lens).catch(e => console.error('Add lens failed', e));
+            if (photographer) await addOrUpdateGear(rollId, 'photographer', photographer).catch(e => console.error('Add photographer failed', e));
+          } catch(e){ console.error('Seed roll_gear failed', e.message); }
+
+          // Set cover (within transaction)
+          let coverToSet = null;
+          if (filmId) {
+            const frow = await getAsync('SELECT thumbPath FROM films WHERE id = ?', [filmId]).catch(() => null);
+            if (frow && frow.thumbPath) coverToSet = frow.thumbPath;
+          }
+
+          if (!coverToSet && inserted.length) {
+            const idx = (Number.isFinite(coverIndex) && coverIndex >= 0 && coverIndex < inserted.length) ? coverIndex : 0;
+            const p = inserted[idx];
+            const pathForCover = p.positiveRelPath || p.fullRelPath || p.thumbRelPath || p.negativeRelPath;
+            if (p && pathForCover) coverToSet = `/uploads/${pathForCover}`.replace(/\\/g, '/');
+          }
+
+          if (coverToSet) {
+            await runAsync('UPDATE rolls SET coverPath = ? WHERE id = ?', [coverToSet, rollId]);
+          }
+
+          const filesForClient = inserted.map(p => ({
+            filename: p.filename,
+            url: p.fullRelPath ? `/uploads/${p.fullRelPath}` : null,
+            fullRelPath: p.fullRelPath,
+            thumbRelPath: p.thumbRelPath
+          }));
+
+          if (default_location_id) {
+            await runAsync('INSERT OR IGNORE INTO roll_locations (roll_id,location_id) VALUES (?,?)', [rollId, default_location_id]);
+          }
+
+          const row = film_item_id
+            ? await rollService.getRollById(rollId)
+            : await getAsync('SELECT * FROM rolls WHERE id = ?', [rollId]);
+          checkConnection();
+          // POSIX rename can replace an existing empty directory. Reserve the name
+          // exclusively first. On Windows, rename itself refuses an existing directory.
+          if (process.platform !== 'win32') await fs.promises.mkdir(rollFolderPath);
+          await fs.promises.rename(stagingDir, rollFolderPath);
+          stagingDir = null;
+          return { ok: true, roll: row, files: filesForClient };
+        });
+
+        for (const { tmpPath, tmpStat } of preuploads) {
+          try {
+            if (sameUpload(tmpStat, await fs.promises.lstat(tmpPath, { bigint: true }))) await fs.promises.unlink(tmpPath);
+          } catch (err) {
+            if (err.code !== 'ENOENT') console.warn('[CREATE ROLL] Temporary upload cleanup failed:', err.message);
+          }
         }
-
-        console.log(`[CREATE ROLL] Complete. Roll ${rollId} created with ${inserted.length}/${sortedGroups.length} photos`);
-
-        await runAsync('COMMIT');
-
-        const row = await getAsync('SELECT * FROM rolls WHERE id = ?', [rollId]);
-        res.status(201).json({ ok: true, roll: row, files: filesForClient });
+        res.status(201).json(receipt);
 
         // Recompute display sequence after creation (best-effort)
         try { await recomputeRollSequence(); } catch (e) { console.error('recompute sequence failed', e); }
@@ -486,10 +565,9 @@ router.post('/', (req, res, next) => {
           console.error('Failed operation:', err.operation);
         }
         
-        try { await runAsync('ROLLBACK'); } catch (_) {}
 
-        // Cleanup created roll folder/files (best-effort)
-        await rollFileService.rollbackCreatedFiles({ rollFolderPath, createdPaths });
+        // Only the private staging directory is safe to remove recursively.
+        if (stagingDir) await fs.promises.rm(stagingDir, { recursive: true, force: true });
 
         return next(err);
       } finally {
@@ -508,6 +586,8 @@ router.post('/', (req, res, next) => {
       console.error('Error:', err);
       console.error('Stack:', err.stack);
       next(err);
+    } finally {
+      await Promise.allSettled((req.files || []).map(file => fs.promises.unlink(file.path)));
     }
   });
 });
@@ -581,7 +661,10 @@ router.delete('/:id/preset', async (req, res, next) => {
 // PUT /api/rolls/:id
 router.put('/:id', async (req, res, next) => {
   const id = req.params.id;
-  let { locations, camera_equip_id, lens_equip_id, camera, lens, photographer, ...restFields } = req.body;
+  let { locations, manual_location_ids, expected_manual_location_ids, camera_equip_id, lens_equip_id, camera, lens, photographer, ...restFields } = req.body;
+  if (manual_location_ids !== undefined && (!Array.isArray(manual_location_ids) || manual_location_ids.some(id => !Number.isSafeInteger(id) || id <= 0))) {
+    return res.status(400).json({ error: 'Invalid manual location ids' });
+  }
   
   // Validate date range
   const { start_date, end_date } = restFields;
@@ -626,37 +709,41 @@ router.put('/:id', async (req, res, next) => {
   
   // Check if there's anything to update
   const hasFieldUpdates = Object.values(updateData).some(v => v !== undefined);
-  if (!hasFieldUpdates && !Array.isArray(locations)) {
+  if (!hasFieldUpdates && !Array.isArray(locations) && !manual_location_ids) {
     return res.json({ ok: true, message: 'No fields to update' });
   }
   
   try {
-    // Update roll fields
-    if (hasFieldUpdates) {
-      await rollService.updateRoll(id, updateData);
-      
-      // Update gear with intelligent deduplication
-      if (camera !== undefined) {
-        await addOrUpdateGear(id, 'camera', camera).catch(e => console.error('Update camera failed', e));
-      }
-      if (lens !== undefined) {
-        const fixedInfo = await getFixedLensInfo(camera_equip_id);
-        if (fixedInfo.isFixedLens && fixedInfo.lensDescription) {
-          await cleanupFixedLensGear(id, fixedInfo.lensDescription).catch(e => console.error('Cleanup fixed lens gear failed', e));
-        } else {
-          await addOrUpdateGear(id, 'lens', lens).catch(e => console.error('Update lens failed', e));
+    await withTransaction(async () => {
+      // Update roll fields
+      if (hasFieldUpdates) {
+        await rollService.updateRoll(id, updateData);
+
+        // Update gear with intelligent deduplication
+        if (camera !== undefined) {
+          await addOrUpdateGear(id, 'camera', camera).catch(e => console.error('Update camera failed', e));
+        }
+        if (lens !== undefined) {
+          const fixedInfo = await getFixedLensInfo(camera_equip_id);
+          if (fixedInfo.isFixedLens && fixedInfo.lensDescription) {
+            await cleanupFixedLensGear(id, fixedInfo.lensDescription).catch(e => console.error('Cleanup fixed lens gear failed', e));
+          } else {
+            await addOrUpdateGear(id, 'lens', lens).catch(e => console.error('Update lens failed', e));
+          }
+        }
+        if (photographer !== undefined) {
+          await addOrUpdateGear(id, 'photographer', photographer).catch(e => console.error('Update photographer failed', e));
         }
       }
-      if (photographer !== undefined) {
-        await addOrUpdateGear(id, 'photographer', photographer).catch(e => console.error('Update photographer failed', e));
+
+      // Add locations
+      if (manual_location_ids) {
+        await rollService.setManualRollLocations(id, manual_location_ids, expected_manual_location_ids);
+      } else if (Array.isArray(locations)) {
+        await rollService.addRollLocations(id, locations);
       }
-    }
-    
-    // Add locations
-    if (Array.isArray(locations)) {
-      await rollService.addRollLocations(id, locations);
-    }
-    
+    });
+
     // Recompute display sequence
     await recomputeRollSequence().catch(e => console.error('recompute sequence failed', e));
     
@@ -669,19 +756,11 @@ router.put('/:id', async (req, res, next) => {
 // DELETE /api/rolls/:id
 router.delete('/:id', async (req, res, next) => {
   const id = Number(req.params.id);
-  console.log(`[DELETE] Request to delete roll id: ${id}`);
-
+  if (!/^\d+$/.test(req.params.id) || !Number.isSafeInteger(id) || id < 1) {
+    return res.status(400).json({ error: 'Invalid roll ID' });
+  }
   try {
-    // Delete from database (returns roll and photo data for file cleanup)
-    const { deleted, roll, photos } = await rollService.deleteRollFromDb(id);
-    
-    // Recompute display sequence
-    await recomputeRollSequence().catch(e => console.error('recompute sequence failed', e));
-
-    // Remove roll folder and files (best-effort, DB already committed)
-    rollFileService.deleteRollFiles({ roll, photos, rollId: id });
-
-    res.json({ deleted });
+    res.json(await rollService.deleteRoll(id));
   } catch (err) {
     console.error('[DELETE] Failed to delete roll', err.message || err);
     next(err);
@@ -728,6 +807,10 @@ router.post('/:rollId/photos', uploadDefault.single('image'), async (req, res, n
         isNegative: req.body.isNegative,
         caption: req.body.caption,
         taken_at: req.body.taken_at,
+        date_taken: req.body.date_taken,
+        time_taken: req.body.time_taken,
+        capture_offset: req.body.capture_offset,
+        capture_subseconds: req.body.capture_subseconds,
         rating: req.body.rating,
         camera: req.body.camera,
         lens: req.body.lens,
@@ -797,7 +880,7 @@ router.post('/:id/contact-sheet', async (req, res, next) => {
               positive_rel_path, negative_rel_path, 
               positive_thumb_rel_path, negative_thumb_rel_path
        FROM photos
-       WHERE roll_id = ?
+       WHERE roll_id = ? AND deleted_at IS NULL
        ORDER BY frame_number ASC, id ASC`,
       [rollId]
     );

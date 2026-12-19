@@ -163,27 +163,16 @@ describe('v4 Y.3 — Path confinement before fs.unlink (P0-6/P0-7)', () => {
     const src = readSrc('server/routes/photos.js');
     expect(src).toMatch(/require.*path-security/);
     expect(src).toMatch(/safeUnlink/);
-    // Should have multiple safeUnlink calls (update-positive, ingest-positive x3,
-    // export-positive x2, delete loop, delete legacy)
-    const matches = src.match(/safeUnlink\(/g);
-    expect(matches).not.toBeNull();
-    expect(matches.length).toBeGreaterThanOrEqual(7);
+    expect(src).toContain("require('../services/positive-storage')");
+    expect(readSrc('server/services/positive-storage.js')).toContain('safeUnlink(uploadsDir,');
   });
 
-  test('photos.js delete loop uses safeUnlink (not raw fsPromises.unlink)', () => {
-    const src = readSrc('server/routes/photos.js');
-    const deleteSection = src.substring(src.indexOf('Delete files from disk'));
-    expect(deleteSection).toMatch(/safeUnlink\(uploadsDir,\s*relPath/);
-    // Should NOT have raw fs.promises.unlink in the delete loop
-    expect(deleteSection.substring(0, 200)).not.toMatch(/fs\.promises\.unlink\(filePath\)/);
-  });
-
-  test('photos.js legacy filename path uses safeUnlink', () => {
-    const src = readSrc('server/routes/photos.js');
-    const legacySection = src.substring(src.indexOf('Fallback for legacy filename'));
-    expect(legacySection).toMatch(/safeUnlink\(uploadsDir,\s*legacyRel/);
-    // Should NOT use the old __dirname-based path construction
-    expect(legacySection).not.toMatch(/path\.join\(__dirname/);
+  test('permanent photo cleanup uses the same confined unlink for all managed files', () => {
+    const route = readSrc('server/routes/photos.js');
+    const service = readSrc('server/services/photo-file-cleanup.js');
+    expect(route).toContain("require('../services/photo-file-cleanup')");
+    expect(service).toMatch(/safeUnlink\(uploadsDir,/);
+    expect(service).not.toMatch(/(?:fs|promises)\.unlink(?:Sync)?\(/);
   });
 
   test('safeUnlink returns {deleted:false, reason:"unconfined"} for escaped paths', () => {

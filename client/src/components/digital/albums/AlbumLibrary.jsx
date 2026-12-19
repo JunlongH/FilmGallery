@@ -70,6 +70,8 @@ export default function AlbumLibrary() {
     queryKey: ['albums'],
     queryFn: () => getAlbums(),
     ...getCacheStrategy('digitalAlbums'),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
 
   const [expandedIds, setExpandedIds] = useState(() => new Set());

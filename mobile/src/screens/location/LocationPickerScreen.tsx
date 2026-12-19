@@ -15,13 +15,14 @@
  */
 
 import React, { useState, useEffect, useCallback, useContext, useRef } from 'react';
-import { View, StyleSheet, TouchableOpacity, KeyboardAvoidingView, Platform } from 'react-native';
-import { IconButton, Text, Button, Card, ActivityIndicator, TextInput, useTheme } from 'react-native-paper';
+import { View, ScrollView, Keyboard, StyleSheet, TouchableOpacity, KeyboardAvoidingView, Platform } from 'react-native';
+import { IconButton, Text, Button, ActivityIndicator, TextInput, useTheme } from 'react-native-paper';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
 import LeafletMap from '../../components/map/LeafletMap';
 import { useLocationPicker } from '../../context/LocationPickerContext';
-import { ApiContext } from '../../context/ApiContext';
+import { useT } from '../../i18n';
+import { ApiContext, type MapProvider } from '../../context/ApiContext';
 import { searchAddress, reverseGeocode } from '@filmgallery/shared/geocoding';
 import { isValidLatitude, isValidLongitude } from '@filmgallery/shared/mapUtils';
 import { getCurrentPosition } from '../../services/locationService.native';
@@ -31,11 +32,16 @@ export default function LocationPickerScreen() {
   const navigation = useNavigation();
   const { pending, resolvePick } = useLocationPicker();
   const { mapProvider, amapKey }: any = useContext(ApiContext);
+  const [tileProvider, setTileProvider] = useState<MapProvider>(mapProvider);
   const theme = useTheme();
+  const t = useT();
+  const [editAddress, setEditAddress] = useState(false);
   const insets = useSafeAreaInsets();
   // Guards async GPS work from touching state after unmount (back button
   // during a slow getCurrentPosition). Checked in locateAndCenter.
   const mountedRef = useRef(true);
+  const selection = useRef(0);
+  const searchRequest = useRef(0);
 
   const initial = pending?.initial ?? null;
   const [lat, setLat] = useState<number | null>(initial?.latitude ?? null);
@@ -55,8 +61,14 @@ export default function LocationPickerScreen() {
 
   const handlePick = useCallback(
     async (pickedLat: number, pickedLng: number) => {
+      const request = ++selection.current;
+      ++searchRequest.current;
+      setSearchResults([]);
       setLat(pickedLat);
       setLng(pickedLng);
+      setDetail('');
+      setCountry('');
+      setCity('');
       setReverseGeocoding(true);
       try {
         const result = await reverseGeocode(pickedLat, pickedLng, {
@@ -66,12 +78,14 @@ export default function LocationPickerScreen() {
         // Guard the async tail: if the screen unmounted while geocoding
         // (back button during a slow GPS resolve), drop the result instead
         // of setState-ing on an unmounted component.
-        if (!mountedRef.current) return;
-        if (result.displayName) setDetail(result.displayName);
-        if (result.country) setCountry(result.country);
-        if (result.city) setCity(result.city);
+        if (!mountedRef.current || request !== selection.current) return;
+        setDetail(result.displayName || '');
+        setCountry(result.country || '');
+        setCity(result.city || '');
+      } catch {
+        return;
       } finally {
-        if (mountedRef.current) setReverseGeocoding(false);
+        if (mountedRef.current && request === selection.current) setReverseGeocoding(false);
       }
     },
     [mapProvider, amapKey]
@@ -79,13 +93,14 @@ export default function LocationPickerScreen() {
 
   const handleSearch = async () => {
     if (!searchText.trim()) return;
+    const request = ++searchRequest.current;
     try {
       const results = await searchAddress(searchText, {
         provider: mapProvider,
         amapKey,
         limit: 5,
       });
-      setSearchResults(results);
+      if (mountedRef.current && request === searchRequest.current) setSearchResults(results);
     } catch (e) {
       console.error('LocationPicker search failed:', e);
     }
@@ -94,11 +109,15 @@ export default function LocationPickerScreen() {
   const handleSelectResult = (r: any) => {
     // Use the search result's own metadata directly — no need for a fresh
     // reverseGeocode call that might return different/empty data. (W2)
+    ++selection.current;
+    ++searchRequest.current;
+    setReverseGeocoding(false);
     setLat(r.latitude);
     setLng(r.longitude);
-    if (r.displayName) setDetail(r.displayName);
-    if (r.country) setCountry(r.country);
-    if (r.city) setCity(r.city);
+    setDetail(r.displayName || '');
+    setCountry(r.country || '');
+    setCity(r.city || '');
+    setCenterOn({ lat: r.latitude, lng: r.longitude, zoom: 15, nonce: selection.current });
     setSearchText('');
     setSearchResults([]);
   };
@@ -108,8 +127,10 @@ export default function LocationPickerScreen() {
   // callers (button / auto-locate) can branch. Guards against unmounted
   // setState via mountedRef.
   const locateAndCenter = useCallback(async (): Promise<boolean> => {
+    const request = ++selection.current;
+    setReverseGeocoding(false);
     const pos = await getCurrentPosition();
-    if (!mountedRef.current || !pos) {
+    if (!mountedRef.current || selection.current !== request || !pos) {
       if (!pos) console.warn('LocationPicker: getCurrentPosition returned null (permission denied or GPS off)');
       return false;
     }
@@ -127,7 +148,7 @@ export default function LocationPickerScreen() {
     if (!initial) {
       locateAndCenter();
     }
-    return () => { mountedRef.current = false; };
+    return () => { mountedRef.current = false; ++selection.current; ++searchRequest.current; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -180,13 +201,10 @@ export default function LocationPickerScreen() {
     <View style={[styles.container, { paddingTop: insets.top, backgroundColor: theme.colors.background }]}>
       {/* Header */}
       <View style={styles.header}>
-        <IconButton icon="arrow-left" onPress={handleCancel} />
+        <IconButton accessibilityLabel={t('common.back')} icon="arrow-left" onPress={handleCancel} />
         <Text variant="titleMedium" style={{ flex: 1 }}>
-          选择位置
+          {t('location.select')}
         </Text>
-        <Button mode="text" onPress={handleConfirm} disabled={!canConfirm}>
-          完成
-        </Button>
       </View>
 
       {/* Search bar */}
@@ -194,35 +212,41 @@ export default function LocationPickerScreen() {
         <TextInput
           mode="outlined"
           dense
-          placeholder="搜索地址"
+          placeholder={t('location.search')}
           value={searchText}
-          onChangeText={setSearchText}
+          onChangeText={value => { ++searchRequest.current; setSearchResults([]); setSearchText(value); }}
           onSubmitEditing={handleSearch}
           style={styles.searchInput}
         />
-        <IconButton icon="magnify" onPress={handleSearch} />
-        <IconButton icon="crosshairs-gps" onPress={locateAndCenter} />
+        <IconButton accessibilityLabel={t('location.search')} icon="magnify" onPress={handleSearch} />
+        <IconButton accessibilityLabel={t('location.locate')} icon="crosshairs-gps" onPress={locateAndCenter} />
       </View>
       {searchResults.length > 0 && (
-        <Card style={styles.searchResults}>
+        <ScrollView keyboardShouldPersistTaps="handled" style={[styles.searchResults, { backgroundColor: theme.colors.surface }]}>
           {searchResults.map((r, i) => (
             <TouchableOpacity
               key={i}
-              onPress={() => handleSelectResult(r)}
+              onPress={() => { Keyboard.dismiss(); handleSelectResult(r); }}
               style={[styles.searchItem, { borderBottomColor: theme.colors.outline }]}
             >
               <Text>{r.displayName}</Text>
               <Text variant="bodySmall">
-                📍 {r.latitude.toFixed(5)}, {r.longitude.toFixed(5)}
+                {r.latitude.toFixed(5)}, {r.longitude.toFixed(5)}
               </Text>
             </TouchableOpacity>
           ))}
-        </Card>
+        </ScrollView>
       )}
 
       {/* Map */}
       <View style={{ flex: 1 }}>
         <LeafletMap
+          key={tileProvider}
+          tileProvider={tileProvider}
+          onSwitchTiles={() => {
+            setCenterOn(null);
+            setTileProvider(tileProvider === 'osm' ? 'amap' : 'osm');
+          }}
           mode="pick"
           initialLatLng={mapInitial}
           centerOn={centerOn}
@@ -234,45 +258,25 @@ export default function LocationPickerScreen() {
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <Card style={styles.bottomCard}>
-          <Card.Content>
-            {reverseGeocoding ? (
-              <ActivityIndicator size="small" />
-            ) : (
-              <>
-                <Text variant="labelSmall">
-                  坐标: {lat?.toFixed(5) ?? '-'}, {lng?.toFixed(5) ?? '-'}
-                </Text>
-                <TextInput
-                  mode="outlined"
-                  dense
-                  placeholder="详细位置"
-                  value={detail}
-                  onChangeText={setDetail}
-                  style={styles.detailInput}
-                />
-                <View style={{ flexDirection: 'row', gap: 8 }}>
-                  <TextInput
-                    mode="outlined"
-                    dense
-                    placeholder="国家"
-                    value={country}
-                    onChangeText={setCountry}
-                    style={styles.cityInput}
-                  />
-                  <TextInput
-                    mode="outlined"
-                    dense
-                    placeholder="城市"
-                    value={city}
-                    onChangeText={setCity}
-                    style={styles.cityInput}
-                  />
-                </View>
-              </>
-            )}
-          </Card.Content>
-        </Card>
+        <View style={[styles.bottomCard, { paddingBottom: Math.max(insets.bottom, 12), backgroundColor: theme.colors.surface, borderColor: theme.colors.outlineVariant }]}>
+          <View style={styles.placeRow}>
+            <View style={{ flex: 1 }}>
+              <Text numberOfLines={2} variant="titleSmall">{[detail, city, country].filter(Boolean).join(' · ') || t('location.select')}</Text>
+              {canConfirm && <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{lat?.toFixed(5)}, {lng?.toFixed(5)}</Text>}
+            </View>
+            {reverseGeocoding ? <ActivityIndicator size="small" /> :
+              <IconButton icon={editAddress ? 'chevron-up' : 'pencil-outline'} accessibilityLabel={t('location.edit')}
+                accessibilityState={{ expanded: editAddress }} onPress={() => setEditAddress(value => !value)} />}
+          </View>
+          {editAddress && !reverseGeocoding && <>
+            <TextInput mode="outlined" dense label={t('shot.detailLocation')} value={detail} onChangeText={setDetail} />
+            <View style={styles.placeRow}>
+              <TextInput mode="outlined" dense label={t('shot.country')} value={country} onChangeText={setCountry} style={styles.cityInput} />
+              <TextInput mode="outlined" dense label={t('shot.city')} value={city} onChangeText={setCity} style={styles.cityInput} />
+            </View>
+          </>}
+          <Button mode="contained" onPress={handleConfirm} disabled={!canConfirm}>{t('common.ok')}</Button>
+        </View>
       </KeyboardAvoidingView>
     </View>
   );
@@ -298,16 +302,15 @@ const styles = StyleSheet.create({
   searchResults: {
     marginHorizontal: 8,
     marginBottom: 4,
-    maxHeight: 200,
+    maxHeight: 160,
+    flexGrow: 0,
   },
   searchItem: {
     padding: 12,
     borderBottomWidth: 1,
   },
-  bottomCard: { margin: 8 },
-  detailInput: {
-    marginVertical: 8,
-  },
+  bottomCard: { borderTopWidth: StyleSheet.hairlineWidth, padding: 12, gap: 6 },
+  placeRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   cityInput: {
     flex: 1,
   },

@@ -1,6 +1,8 @@
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { randomUUID } = require('crypto');
+const { getServerMode, SERVER_MODES } = require('../../packages/shared/serverCapabilities');
 
 function isUsableEnvValue(v) {
   if (!v || typeof v !== 'string') return false;
@@ -13,8 +15,8 @@ function isUsableEnvValue(v) {
 function canWriteToDir(dir) {
   try {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const testFile = path.join(dir, '.write-test-' + Date.now());
-    fs.writeFileSync(testFile, '');
+    const testFile = path.join(dir, '.write-test-' + randomUUID());
+    fs.writeFileSync(testFile, '', { flag: 'wx' });
     fs.unlinkSync(testFile);
     return true;
   } catch (_) {
@@ -44,22 +46,28 @@ function getDbPath() {
     dbPath = path.join(__dirname, '../film.db');
   }
 
-  // If DB_PATH points to a file inside a folder that doesn't exist yet
-  try {
-    const dir = path.dirname(dbPath);
-    if (dir && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  } catch (_) {}
-
-  // If the resolved directory is not writable (e.g., inside Program Files),
-  // fall back to a user-writable location
-  try {
-    const dir = path.dirname(dbPath);
-    if (!canWriteToDir(dir)) {
-      const homeDir = path.join(os.homedir(), '.filmgallery');
-      dbPath = path.join(homeDir, 'film.db');
-      if (!fs.existsSync(homeDir)) fs.mkdirSync(homeDir, { recursive: true });
-      console.log('[DB-CONFIG] Resolved path not writable, falling back to:', dbPath);
+  const dir = path.dirname(dbPath);
+  const explicitStorage = isUsableEnvValue(process.env.DB_PATH) || isUsableEnvValue(process.env.DATA_ROOT);
+  const requireConfiguredPath = getServerMode() === SERVER_MODES.NAS && explicitStorage;
+  if (canWriteToDir(dir)) {
+    if (requireConfiguredPath) {
+      const existing = fs.statSync(dbPath, { throwIfNoEntry: false });
+      if (existing) {
+        if (!existing.isFile()) throw new Error(`Configured database is not a file: ${dbPath}`);
+        fs.accessSync(dbPath, fs.constants.R_OK | fs.constants.W_OK);
+      }
     }
+    return dbPath;
+  }
+  if (requireConfiguredPath) {
+    throw new Error(`Configured database directory is not writable: ${dir}`);
+  }
+
+  try {
+    const homeDir = path.join(os.homedir(), '.filmgallery');
+    dbPath = path.join(homeDir, 'film.db');
+    if (!fs.existsSync(homeDir)) fs.mkdirSync(homeDir, { recursive: true });
+    console.log('[DB-CONFIG] Resolved path not writable, falling back to:', dbPath);
   } catch (_) {}
 
   return dbPath;

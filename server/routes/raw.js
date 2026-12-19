@@ -10,11 +10,10 @@ const express = require('express');
 const router = express.Router();
 const path = require('path');
 const fs = require('fs').promises;
-const fsSync = require('fs');
 const multer = require('multer');
 const rawDecoder = require('../services/raw-decoder');
 const { SUPPORTED_EXTENSIONS } = require('../services/raw-decoder');
-const { runAsync, getAsync, allAsync } = require('../utils/db-helpers');
+const { uploadSinglePhoto } = require('../services/photo-upload-service');
 const { uploadsDir, tmpUploadDir } = require('../config/paths');
 
 // 配置 multer 用于 RAW 文件上传
@@ -109,7 +108,7 @@ router.post('/decode', rawUpload.single('file'), async (req, res, next) => {
       await fs.unlink(req.file.path).catch(() => {});
       return res.status(503).json({ 
         success: false, 
-        error: 'RAW decoder is not available. Please install dcraw.' 
+        error: '服务器未能加载 LibRaw 解码器。'
       });
     }
 
@@ -166,25 +165,20 @@ router.post('/preview', rawUpload.single('file'), async (req, res, next) => {
       });
     }
 
-    const result = await rawDecoder.decodePreview(req.file.path);
-
-    // 清理原始文件
-    await fs.unlink(req.file.path).catch(() => {});
-
-    res.json({
-      success: true,
-      result: {
-        tempPath: result.outputPath,
-        previewUrl: `/uploads/tmp/${path.basename(result.outputPath)}`,
-        metadata: result.metadata,
-        processingTimeMs: result.processingInfo.processingTimeMs
-      }
+    const start = Date.now();
+    const decoded = await rawDecoder.decode(req.file.path, {
+      outputFormat: 'jpeg', outputColorSpace: 1, outputBps: 8, halfSize: true, quality: 88,
     });
+    const jpeg = await require('sharp')(decoded).resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
+      .withIccProfile('srgb').jpeg({ quality: 85 }).toBuffer();
+    const metadata = await rawDecoder.extractMetadata(req.file.path);
+    res.json({ success: true, result: {
+      previewUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`, metadata, processingTimeMs: Date.now() - start,
+    } });
   } catch (error) {
-    if (req.file) {
-      await fs.unlink(req.file.path).catch(() => {});
-    }
     next(error);
+  } finally {
+    if (req.file) await fs.unlink(req.file.path).catch(() => {});
   }
 });
 
@@ -241,104 +235,40 @@ router.post('/metadata', rawUpload.single('file'), async (req, res, next) => {
  */
 router.post('/import', rawUpload.single('file'), async (req, res, next) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ success: false, error: 'No file uploaded' });
+    if (!req.file) return res.status(400).json({ success: false, error: 'No file uploaded' });
+    const rollId = String(req.body.rollId ?? '');
+    if (!/^[1-9]\d*$/.test(rollId)) return res.status(400).json({ success: false, error: 'rollId is required' });
+    if (!(await rawDecoder.isAvailable())) return res.status(503).json({ success: false, error: 'RAW decoder is not available' });
+
+    const colorSpaces = ['raw', 'srgb', 'adobe', 'wide', 'prophoto', 'xyz'];
+    const outputColorSpace = colorSpaces.indexOf(req.body.colorSpace || 'srgb');
+    const whiteBalance = req.body.whiteBalance || 'camera';
+    const quality = req.body.quality ?? '3';
+    const namedQuality = { preview: 0, standard: 2, high: 3 };
+    const demosaicQuality = Object.hasOwn(namedQuality, quality) ? namedQuality[quality] : Number(quality);
+    if (outputColorSpace < 0 || !['camera', 'auto', 'daylight'].includes(whiteBalance) ||
+        !Number.isInteger(demosaicQuality) || demosaicQuality < 0 || demosaicQuality > 3) {
+      return res.status(400).json({ success: false, error: 'Invalid RAW decode options' });
     }
-
-    const rollId = parseInt(req.body.rollId);
-    if (!rollId) {
-      await fs.unlink(req.file.path).catch(() => {});
-      return res.status(400).json({ success: false, error: 'rollId is required' });
-    }
-
-    const isAvailable = await rawDecoder.isAvailable();
-    if (!isAvailable) {
-      await fs.unlink(req.file.path).catch(() => {});
-      return res.status(503).json({ 
-        success: false, 
-        error: 'RAW decoder is not available' 
-      });
-    }
-
-    // 验证 roll 存在
-    const roll = await getAsync('SELECT * FROM rolls WHERE id = ?', [rollId]);
-    if (!roll) {
-      await fs.unlink(req.file.path).catch(() => {});
-      return res.status(404).json({ success: false, error: 'Roll not found' });
-    }
-
-    // 解码选项
-    const options = {
-      colorSpace: req.body.colorSpace || 'srgb',
-      whiteBalance: req.body.whiteBalance || 'camera',
-      quality: parseInt(req.body.quality) || 3,
-      outputBits: 16,
-      halfSize: false
-    };
-
-    // 解码 RAW
-    const result = await rawDecoder.decode(req.file.path, options);
-
-    // 生成最终文件名
-    const originalName = path.basename(req.file.originalname, path.extname(req.file.originalname));
-    const timestamp = Date.now();
-    const finalFileName = `${originalName}_${timestamp}.tiff`;
-    const finalPath = path.join(uploadsDir, 'rolls', `roll_${rollId}`, finalFileName);
-
-    // 确保目录存在
-    await fs.mkdir(path.dirname(finalPath), { recursive: true });
-
-    // 移动解码后的文件
-    await fs.rename(result.outputPath, finalPath);
-
-    // 可选：保存原始 RAW 文件
-    let rawPath = null;
-    if (req.body.saveOriginalRaw === 'true' || req.body.saveOriginalRaw === true) {
-      const rawFileName = `${originalName}_${timestamp}_raw${path.extname(req.file.originalname)}`;
-      rawPath = path.join(uploadsDir, 'raw', rawFileName);
-      await fs.mkdir(path.dirname(rawPath), { recursive: true });
-      await fs.copyFile(req.file.path, rawPath);
-    }
-
-    // 清理临时 RAW 文件
-    await fs.unlink(req.file.path).catch(() => {});
-
-    // 获取当前最大 sequence
-    const maxSeq = await getAsync(
-      'SELECT MAX(sequence_in_roll) as max FROM photos WHERE roll_id = ?',
-      [rollId]
-    );
-    const nextSeq = (maxSeq?.max || 0) + 1;
-
-    // 插入数据库
-    const insertResult = await runAsync(
-      `INSERT INTO photos (roll_id, filename, path, sequence_in_roll, created_at, raw_path, raw_metadata)
-       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)`,
-      [
-        rollId,
-        finalFileName,
-        finalPath,
-        nextSeq,
-        rawPath,
-        JSON.stringify(result.metadata)
-      ]
-    );
-
+    const saveOriginal = req.body.saveOriginalRaw === 'true' || req.body.saveOriginalRaw === true;
+    const photo = await uploadSinglePhoto({
+      rollId, file: req.file,
+      rawImport: { saveOriginal, decodeOptions: {
+        outputFormat: 'tiff', outputBps: 16, outputColorSpace, demosaicQuality,
+        useCameraWB: whiteBalance === 'camera', useAutoWB: whiteBalance === 'auto',
+        halfSize: req.body.halfSize === true || req.body.halfSize === 'true',
+      } },
+    });
     res.json({
-      success: true,
-      photoId: insertResult.lastID,
-      filename: finalFileName,
-      path: finalPath,
-      rawPath,
-      metadata: result.metadata,
-      processingTimeMs: result.processingInfo.processingTimeMs
+      success: true, photoId: photo.id, filename: photo.filename, path: path.join(uploadsDir, photo.fullRelPath),
+      rawPath: saveOriginal ? path.join(uploadsDir, photo.originalRelPath) : null,
+      metadata: photo.metadata, processingTimeMs: photo.processingTimeMs,
     });
   } catch (error) {
-    if (req.file) {
-      await fs.unlink(req.file.path).catch(() => {});
-    }
-    console.error('RAW import error:', error);
+    if (error.status === 404) return res.status(404).json({ success: false, error: 'Roll not found' });
     next(error);
+  } finally {
+    if (req.file) await fs.unlink(req.file.path).catch(() => {});
   }
 });
 

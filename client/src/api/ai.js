@@ -9,8 +9,17 @@ export const updateAIConfig  = (patch) => putJson('/api/ai/config', patch);
 export const testAIConnection = ()     => postJson('/api/ai/config/test', {});
 export const getAIModels     = ()      => jsonFetch('/api/ai/config/models');
 
+export function planUiAction({ message, actions, active }, signal) {
+  return jsonFetch('/api/ai/ui-intent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, actions, active }),
+    signal,
+  });
+}
+
 // ─ 对话 ─
-export const getConversations   = ()   => jsonFetch('/api/ai/conversations');
+export const getConversations   = (search = '') => jsonFetch(`/api/ai/conversations${search ? `?search=${encodeURIComponent(search)}` : ''}`);
 export const getConversation    = (id) => jsonFetch(`/api/ai/conversations/${id}`);
 export const deleteConversation = (id) =>
   jsonFetch(`/api/ai/conversations/${id}`, { method: 'DELETE' });

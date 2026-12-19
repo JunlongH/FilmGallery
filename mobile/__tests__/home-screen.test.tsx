@@ -19,6 +19,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 
 const mockNavigate = jest.fn();
 jest.mock('@react-navigation/native', () => ({
+  ...jest.requireActual('@react-navigation/native'),
   useNavigation: () => ({ navigate: mockNavigate, setOptions: jest.fn() }),
   useRoute: () => ({ params: undefined }),
   useFocusEffect: (cb: () => void | (() => void)) => {
@@ -33,6 +34,8 @@ jest.mock('@react-navigation/native', () => ({
 jest.mock('../src/api/client', () => ({
   api: { http: { get: jest.fn(() => Promise.resolve([])) } },
   subscribeApiErrors: () => () => {},
+  getAuthRevision: () => 0,
+  subscribeAuthChanges: () => () => {},
 }));
 
 jest.mock('../src/hooks/useApiQuery', () => ({

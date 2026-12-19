@@ -44,7 +44,9 @@ export default function MapPhotoPreview({ photo, position, onClose }) {
   if (!photo) return null;
 
   const previewUrl = getPreviewUrl(photo);
-  const dateTaken = formatDate(photo.date_taken || photo.taken_at);
+  const dateTaken = formatDate(photo.effective_date_taken ?? photo.date_taken ?? photo.taken_at);
+  const camera = photo.effective_camera !== undefined ? photo.effective_camera : photo.camera;
+  const lens = photo.effective_lens !== undefined ? photo.effective_lens : photo.lens;
 
   // Build location string
   const locationParts = [
@@ -110,14 +112,14 @@ export default function MapPhotoPreview({ photo, position, onClose }) {
           </div>
         )}
 
-        {(photo.camera || photo.lens) && (
+        {(camera || lens) && (
           <div className="map-preview-gear">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
               <circle cx="12" cy="13" r="4"/>
             </svg>
             <span>
-              {[photo.camera, photo.lens].filter(Boolean).join(' • ')}
+              {[camera, lens].filter(Boolean).join(' • ')}
             </span>
           </div>
         )}

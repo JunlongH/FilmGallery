@@ -82,32 +82,24 @@ const MDNS_BROWSE_TIMEOUT = MDNS_CONFIG.BROWSE_TIMEOUT;
 /**
  * Try to discover FilmGallery server on a specific port
  */
-async function probePort(ip: string, port: number): Promise<{ port: number; version: string } | null> {
+async function probeScheme(ip: string, port: number, scheme: string): Promise<{ port: number; version: string; scheme: string } | null> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT);
   try {
-    const url = `http://${ip}:${port}/api/discover`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT);
-    
-    const response = await fetch(url, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: { 'Accept': 'application/json' }
+    const response = await fetch(`${scheme}://${ip}:${port}/api/discover`, {
+      method: 'GET', signal: controller.signal, headers: { Accept: 'application/json' },
     });
-    clearTimeout(timeoutId);
-    
     if (response.ok) {
       const data = await response.json();
-      if (data.app === APP_IDENTIFIER) {
-        return {
-          port: data.port || port,
-          version: data.version || 'unknown'
-        };
-      }
+      if (data.app === APP_IDENTIFIER) return { port, version: data.version || 'unknown', scheme };
     }
-  } catch (e) {
-    // Port not reachable or not FilmGallery, silently ignore
-  }
+  } catch { /* Try the other scheme. */ }
+  finally { clearTimeout(timeoutId); }
   return null;
+}
+
+async function probePort(ip: string, port: number) {
+  return (await probeScheme(ip, port, 'https')) || (await probeScheme(ip, port, 'http'));
 }
 
 /**
@@ -126,7 +118,7 @@ export async function discoverByPortScan(ip: string): Promise<DiscoveryResult | 
     if (results[i]) {
       return {
         port: results[i]!.port,
-        fullUrl: `http://${cleanIp}:${results[i]!.port}`,
+        fullUrl: `${results[i]!.scheme}://${cleanIp}:${results[i]!.port}`,
         version: results[i]!.version,
         method: 'portscan',
         ip: cleanIp
@@ -171,6 +163,7 @@ export function discoverByMdns(timeout: number = MDNS_BROWSE_TIMEOUT): Promise<M
     }
     
     const services: MdnsServiceInfo[] = [];
+    const probes: Promise<void>[] = [];
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let resolved = false;
     
@@ -201,15 +194,12 @@ export function discoverByMdns(timeout: number = MDNS_BROWSE_TIMEOUT): Promise<M
       const port = service.port || parseInt(txt.port, 10) || 4000;
       
       if (ip) {
-        services.push({
-          name: service.name,
-          ip: ip,
-          port: port,
-          fullUrl: `http://${ip}:${port}`,
-          version: txt.version || 'unknown',
-          device: txt.device || service.name,
-          method: 'mdns'
-        });
+        probes.push(probePort(ip, port).then(result => {
+          if (result) services.push({
+            name: service.name, ip, port, fullUrl: `${result.scheme}://${ip}:${port}`,
+            version: result.version, device: txt.device || service.name, method: 'mdns',
+          });
+        }));
       }
     });
     
@@ -221,7 +211,7 @@ export function discoverByMdns(timeout: number = MDNS_BROWSE_TIMEOUT): Promise<M
     timeoutId = setTimeout(() => {
       console.log(`[mDNS] Browse timeout (${timeout}ms), found ${services.length} services`);
       cleanup();
-      resolve(services);
+      Promise.all(probes).then(() => resolve(services));
     }, timeout);
     
     // 开始扫描

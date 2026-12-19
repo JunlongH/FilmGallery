@@ -297,7 +297,7 @@ const PHOTO_TOOLS = {
       type: 'function',
       function: {
         name: 'set_photo_rating',
-        description: '设置单张照片的评分（0-5）。高频低风险操作，自动执行。',
+        description: '设置单张照片的评分（0-5）。高频需要用户确认。',
         parameters: {
           type: 'object',
           properties: {
@@ -345,13 +345,14 @@ const PHOTO_TOOLS = {
   },
 
   delete_photo: {
+    manualOnly: true,
     type: 'write',
     securityLevel: 2,
     schema: {
       type: 'function',
       function: {
         name: 'delete_photo',
-        description: '删除照片记录。注意：此操作会从数据库中移除照片记录，请谨慎使用。',
+        description: '将照片移入回收站，可恢复。',
         parameters: {
           type: 'object',
           properties: {
@@ -363,13 +364,10 @@ const PHOTO_TOOLS = {
       },
     },
     handler: async ({ photo_id, reason }) => {
-      const photo = await getAsync('SELECT id, caption, roll_id, frame_number FROM photos WHERE id = ?', [photo_id]);
+      const photo = await getAsync('SELECT id, caption, roll_id, frame_number FROM photos WHERE id = ? AND deleted_at IS NULL', [photo_id]);
       if (!photo) return sanitizeToolResult(JSON.stringify({ error: 'photo not found' }));
 
-      // 先删标签关联
-      await runAsync('DELETE FROM photo_tags WHERE photo_id = ?', [photo_id]);
-      // 再删照片
-      await runAsync('DELETE FROM photos WHERE id = ?', [photo_id]);
+      await runAsync('UPDATE photos SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL', [photo_id]);
 
       return sanitizeToolResult(JSON.stringify({
         ok: true,

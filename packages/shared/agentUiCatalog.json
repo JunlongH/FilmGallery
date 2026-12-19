@@ -1,0 +1,53 @@
+{
+  "navigation": {
+    "label": "页面导航",
+    "states": {
+      "film_overview": "胶片 · 概览",
+      "film_calendar_page": "胶片 · 日历",
+      "film_favorites": "胶片 · 收藏",
+      "digital_overview": "数码 · 概览",
+      "digital_calendar_page": "数码 · 日历",
+      "digital_favorites": "数码 · 收藏",
+      "digital_library_page": "数码 · 图库"
+    },
+    "actions": {
+      "open_overview": "打开概览",
+      "open_calendar": "打开日历",
+      "open_favorites": "打开收藏",
+      "open_digital_library": "打开数码图库"
+    }
+  },
+  "viewer": {
+    "label": "照片查看器",
+    "overlay": true,
+    "states": { "viewer_photo": "正在查看照片" },
+    "actions": { "viewer_previous": "上一张照片", "viewer_next": "下一张照片", "viewer_info": "查看当前照片的拍摄信息" }
+  },
+  "filmlab": {
+    "label": "FilmLab 配方预览",
+    "overlay": true,
+    "states": { "filmlab_ready": "可以对比配方", "filmlab_comparing": "正在对比配方" },
+    "actions": { "filmlab_compare": "预览当前照片的两种白平衡配方" }
+  },
+  "selection": {
+    "label": "数码图库选区",
+    "states": { "selection_ready": "已选中照片" },
+    "actions": { "review_selected_album": "核对选中的照片并选择要加入的相册" }
+  },
+  "library_search": {
+    "label": "数码图库筛选",
+    "states": { "digital_library": "正在浏览数码图库" },
+    "actions": { "find_unfiled_by_camera": "按指令中的拍摄年份、相机名称查找未加入任何相册的照片并显示结果" }
+  },
+  "calendar": {
+    "label": "胶片日历视图",
+    "states": {
+      "timeline": "时间线（Timeline）",
+      "life_log": "照片日历（Life Log）"
+    },
+    "actions": {
+      "show_timeline": "切到时间线（Timeline）",
+      "show_calendar": "切到照片日历（Life Log）"
+    }
+  }
+}

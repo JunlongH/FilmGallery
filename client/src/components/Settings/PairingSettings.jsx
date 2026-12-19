@@ -4,28 +4,31 @@ import { ShieldCheck, ShieldAlert, Wifi } from 'lucide-react';
 import { getAuthStatus, setupAccount, login, logout } from '../../api/auth';
 import {
   getApiBase, setAuthToken, getAuthToken, clearAuthToken,
-  setOnUnauthorized, isRemoteMode,
+  isRemoteMode,
 } from '../../api/core';
 
-export default function PairingSettings({ manageUnauthorized = true }) {
+export default function PairingSettings() {
   const remote = isRemoteMode();
   const [configured, setConfigured] = useState(null);
+  const [canSetup, setCanSetup] = useState(null);
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [token, setToken] = useState(getAuthToken());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const refreshStatus = async () => {
+    setError('');
+    try {
+      const res = await getAuthStatus();
+      setConfigured(!!res.configured);
+      setCanSetup(typeof res.can_setup === 'boolean' ? res.can_setup : null);
+    } catch (err) { setError(err?.message || '无法获取服务器状态'); }
+  };
+
   useEffect(() => {
-    getAuthStatus().then((res) => setConfigured(!!res.configured)).catch(() => setConfigured(null));
-    if (!manageUnauthorized) return undefined;
-    setOnUnauthorized(() => {
-      clearAuthToken();
-      setToken(null);
-      setError('登录已失效，请重新输入账户密码');
-    });
-    return () => setOnUnauthorized(null);
-  }, [manageUnauthorized]);
+    refreshStatus();
+  }, []);
 
   const submit = async () => {
     if (!username.trim() || password.length < 12) {
@@ -35,7 +38,7 @@ export default function PairingSettings({ manageUnauthorized = true }) {
     setBusy(true);
     setError('');
     try {
-      if (!configured && !remote) {
+      if (!configured && (canSetup === true || (canSetup === null && !remote))) {
         await setupAccount(username.trim(), password);
         setConfigured(true);
       }
@@ -43,7 +46,6 @@ export default function PairingSettings({ manageUnauthorized = true }) {
       setAuthToken(res.token);
       setToken(res.token);
       setPassword('');
-      window.dispatchEvent(new Event('fg-authenticated'));
     } catch (e) {
       clearAuthToken();
       setToken(null);
@@ -59,7 +61,9 @@ export default function PairingSettings({ manageUnauthorized = true }) {
     setToken(null);
   };
 
-  const title = remote ? (token ? '已登录' : '登录远程服务器') : (token ? '已登录' : (configured ? '账户认证已设置' : '设置服务器账户'));
+  const setupAllowed = !configured && (canSetup === true || (canSetup === null && !remote));
+  const needsLocalSetup = configured === false && canSetup === false;
+  const title = token ? '已登录' : needsLocalSetup ? '服务器账户尚未初始化' : setupAllowed ? '设置服务器账户' : '登录服务器';
   return (
     <div className="space-y-6 max-w-3xl animate-fade-in">
       <Card>
@@ -74,10 +78,15 @@ export default function PairingSettings({ manageUnauthorized = true }) {
             </div>
           </div>
 
-          {configured === null ? <div className="flex justify-center py-8"><Spinner /></div> : token ? (
+          {configured === null ? <div className="py-8">{error ? <><p className="text-danger">{error}</p><Button onPress={refreshStatus}>刷新状态</Button></> : <div className="flex justify-center"><Spinner /></div>}</div> : token ? (
             <Button color="danger" variant="flat" size="sm" onPress={disconnect}>退出登录</Button>
-          ) : (
+          ) : needsLocalSetup ? (
             <div className="space-y-4">
+              <p className="text-sm text-zinc-500">请先在服务器本机初始化账户。NAS 用户可在容器终端按部署说明创建账户，或设置 FG_ADMIN_PASSWORD 后重启；完成后刷新状态。</p>
+              <Button onPress={refreshStatus} isDisabled={busy}>刷新状态</Button>
+            </div>
+          ) : (
+            <form className="space-y-4" onSubmit={event => { event.preventDefault(); if (!busy) submit(); }}>
               {error && <div className="p-3 rounded-lg bg-danger-50 text-danger text-sm">{error}</div>}
               <Input label="账户名" labelPlacement="outside" value={username} onValueChange={setUsername} autoComplete="username" />
               <Input
@@ -91,10 +100,10 @@ export default function PairingSettings({ manageUnauthorized = true }) {
                 isInvalid={password.length > 0 && password.length < 12}
                 errorMessage={`密码至少需要 12 个字符（当前已输入 ${password.length} 个）`}
               />
-              <Button color="primary" onPress={submit} isLoading={busy} isDisabled={!username.trim() || password.length < 12}>
-                <Wifi className="w-4 h-4 mr-2" /> {configured ? '登录' : '设置并登录'}
+              <Button color="primary" type="submit" isLoading={busy} isDisabled={!username.trim() || password.length < 12}>
+                <Wifi className="w-4 h-4 mr-2" /> {setupAllowed ? '设置并登录' : '登录'}
               </Button>
-            </div>
+            </form>
           )}
         </CardBody>
       </Card>

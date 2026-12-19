@@ -1,5 +1,8 @@
+import { buildPhotoRows, type PhotoFrame, type RowBreak } from '../../utils/photoRows';
 import type { DigitalPhoto } from '../../components/digital/DigitalPhotoGrid';
+import { getAlbumCaptureDate, orderAlbumPhotosByDate } from '@filmgallery/shared/albumPhotoOrder';
 import { parseLocalDate } from '../../utils/date';
+import { isFavoritePhoto } from '../../utils/photoFavorite';
 
 export type GroupBy = 'month' | 'day';
 
@@ -19,50 +22,43 @@ export interface PhotoRowItem {
   key: string;
   monthKey: string;
   photos: DigitalPhoto[];
+  height: number;
+  widths: number[];
+  frames?: PhotoFrame[];
 }
 
 export type TimelineSectionItem = MonthHeaderItem | PhotoRowItem;
 
 export interface FlattenOptions {
-  now?: Date;
+  width?: number;
+  maxFeaturedHeight?: number;
+  ratios?: ReadonlyMap<string | number, number>;
+  breaks?: ReadonlyMap<string | number, RowBreak>;
+  preparing?: boolean;
+  ordered?: boolean;
   locale?: string;
   unknownLabel?: string;
   groupBy?: GroupBy;
 }
 
-function readDateString(photo: DigitalPhoto): string | null {
-  const ds =
-    photo.date_taken ||
-    (photo as any).dateTaken ||
-    photo.created_at ||
-    (photo as any).createdAt;
-  if (!ds || typeof ds !== 'string') return null;
-  return ds;
-}
-
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
+function captureFields(photo: DigitalPhoto): DigitalPhoto {
+  if (photo.effective_date_taken !== undefined) return photo;
+  const date = photo.date_taken || photo.dateTaken;
+  const stamp = photo.taken_at || photo.takenAt;
+  const normalized = date === photo.date_taken && stamp === photo.taken_at
+    ? photo
+    : { ...photo, date_taken: date, taken_at: stamp };
+  if (getAlbumCaptureDate(normalized) || !date || /^\d{4}-/.test(date)) return normalized;
+  const parsed = parseLocalDate(date);
+  if (!parsed) return normalized;
+  const legacyDay = [parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate()]
+    .map(value => String(value).padStart(2, '0')).join('-');
+  return { ...normalized, effective_date_taken: legacyDay };
 }
 
 export function getPhotoGroupKey(photo: DigitalPhoto, groupBy: GroupBy): string | null {
-  const ds = readDateString(photo);
-  if (!ds) return null;
-  if (groupBy === 'day') {
-    const match = ds.match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (match) return `${match[1]}-${match[2]}-${match[3]}`;
-    const parsed = parseLocalDate(ds);
-    if (parsed) {
-      return `${parsed.getFullYear()}-${pad2(parsed.getMonth() + 1)}-${pad2(parsed.getDate())}`;
-    }
-    return null;
-  }
-  const match = ds.match(/^(\d{4})-(\d{2})/);
-  if (match) return `${match[1]}-${match[2]}`;
-  const parsed = parseLocalDate(ds);
-  if (parsed) {
-    return `${parsed.getFullYear()}-${pad2(parsed.getMonth() + 1)}`;
-  }
-  return null;
+  const day = getAlbumCaptureDate(captureFields(photo));
+  return day && (groupBy === 'day' ? day : day.slice(0, 7));
 }
 
 export function getPhotoMonthKey(photo: DigitalPhoto): string | null {
@@ -122,6 +118,10 @@ export function formatMonthLabel(monthKey: string, locale: string, unknownLabel:
   return formatGroupLabel(monthKey, 'month', locale, unknownLabel);
 }
 
+export function orderTimelinePhotos(photos: DigitalPhoto[]) {
+  return orderAlbumPhotosByDate(photos.map(captureFields));
+}
+
 export function flattenPhotosToTimeline(
   photos: DigitalPhoto[],
   options: FlattenOptions = {},
@@ -131,53 +131,25 @@ export function flattenPhotosToTimeline(
   const groupBy: GroupBy = options.groupBy ?? 'month';
   const headerPrefix = groupBy === 'day' ? DAY_KEY_PREFIX : MONTH_KEY_PREFIX;
   const out: TimelineSectionItem[] = [];
-  const rowCountByGroup: Record<string, number> = {};
-
-  let currentGroupKey = '';
-  let currentRow: DigitalPhoto[] | null = null;
-
-  const pushRow = (groupKey: string, photos: DigitalPhoto[]) => {
-    const idx = rowCountByGroup[groupKey] ?? 0;
-    rowCountByGroup[groupKey] = idx + 1;
-    out.push({
-      type: 'row',
-      key: `${ROW_KEY_PREFIX}${groupKey}-${idx}`,
-      monthKey: groupKey,
-      photos,
-    });
-  };
-
-  for (const photo of photos) {
-    const groupKey = getPhotoGroupKey(photo, groupBy) ?? 'unknown';
-    if (groupKey !== currentGroupKey) {
-      if (currentRow && currentRow.length > 0) {
-        pushRow(currentGroupKey, currentRow);
-      }
-      currentRow = null;
-      currentGroupKey = groupKey;
-      if (!out.some((it) => it.type === 'header' && it.monthKey === groupKey)) {
-        out.push({
-          type: 'header',
-          key: `${headerPrefix}${groupKey}`,
-          monthKey: groupKey,
-          label:
-            groupKey === 'unknown'
-              ? unknownLabel
-              : formatGroupLabel(groupKey, groupBy, locale, unknownLabel),
-        });
-      }
-    }
-    if (!currentRow) currentRow = [];
-    currentRow.push(photo);
-    if (currentRow.length >= 3) {
-      pushRow(currentGroupKey, currentRow);
-      currentRow = null;
-    }
+  const groups = new Map<string, DigitalPhoto[]>();
+  const ordered = options.ordered ? photos : orderTimelinePhotos(photos);
+  for (const photo of ordered) {
+    const key = getPhotoGroupKey(photo, groupBy) ?? 'unknown';
+    const group = groups.get(key);
+    if (group) group.push(photo);
+    else groups.set(key, [photo]);
   }
-
-  if (currentRow && currentRow.length > 0) {
-    pushRow(currentGroupKey, currentRow);
+  const lastPhoto = ordered[ordered.length - 1];
+  for (const [key, group] of groups) {
+    const rows = buildPhotoRows(group, options.width ?? 366,
+      photo => options.ratios?.get(photo.id) ?? 1, photo => options.breaks?.get(photo.id),
+      options.preparing && group[group.length - 1] === lastPhoto,
+      { isFeatured: isFavoritePhoto, maxFeaturedHeight: options.maxFeaturedHeight });
+    if (!rows.length) continue;
+    out.push({ type: 'header', key: headerPrefix + key, monthKey: key,
+      label: formatGroupLabel(key, groupBy, locale, unknownLabel) });
+    rows.forEach((row, index) => out.push({ type: 'row', key: ROW_KEY_PREFIX + key + '-' + index,
+      monthKey: key, photos: row.photos, height: row.height, widths: row.widths, frames: row.frames }));
   }
-
   return out;
 }

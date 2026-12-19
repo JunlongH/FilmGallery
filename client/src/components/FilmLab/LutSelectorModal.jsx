@@ -318,7 +318,7 @@ export default function LutSelectorModal({ onClose, onSelect, currentLutName }) 
   // 使用Portal渲染到body，避免被父容器overflow影响
   return ReactDOM.createPortal(
     <div style={styles.overlay} onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div style={styles.modal}>
+      <div style={styles.modal} role="dialog" aria-modal="true" aria-label="选择 LUT">
         <div style={styles.header}>
           <h2 style={styles.title}>选择 LUT</h2>
           <button style={styles.closeBtn} onClick={onClose}>×</button>

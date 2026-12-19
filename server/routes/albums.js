@@ -1,3 +1,4 @@
+const { photoForClient, METADATA_COLUMNS, METADATA_JOINS } = require('../utils/photo-metadata-sql');
 /**
  * Albums Route — CRUD, nested hierarchy, M2M photos.
  *
@@ -19,8 +20,11 @@
 const express = require('express');
 const router = express.Router();
 const PreparedStmt = require('../utils/prepared-statements');
-const { runAsync, getAsync, allAsync } = require('../utils/db-helpers');
+const { runAsync, getAsync, allAsync, withTransaction } = require('../utils/db-helpers');
 const { attachTagsToPhotos } = require('../services/tag-service');
+const { addMemberships } = require('../services/album-membership');
+
+router.use('/operations', require('./album-operations'));
 
 // ── Cycle detection ─────────────────────────────────────────────────────────
 
@@ -64,7 +68,7 @@ router.get('/', async (req, res, next) => {
       }
       const rows = await allAsync(
         `SELECT a.*,
-                (SELECT thumb_rel_path FROM photos WHERE id = a.cover_photo_id) AS cover_thumb,
+                (SELECT thumb_rel_path FROM photos WHERE id = a.cover_photo_id AND deleted_at IS NULL) AS cover_thumb,
                 (SELECT COUNT(*) FROM album_photos apc
                  JOIN photos pc ON pc.id = apc.photo_id AND pc.deleted_at IS NULL
                  WHERE apc.album_id = a.id) AS photo_count
@@ -117,37 +121,39 @@ router.get('/:id/photos', async (req, res, next) => {
             FROM albums a JOIN sub ON a.parent_id = sub.id
             WHERE sub.depth < 31 AND a.deleted_at IS NULL
          )
-         SELECT DISTINCT p.*,
+         SELECT DISTINCT p.*, ${METADATA_COLUMNS},
                 r.title AS roll_title,
                 ds.label AS session_label, ds.session_date
          FROM sub
          JOIN album_photos ap ON ap.album_id = sub.id
          JOIN photos p ON ap.photo_id = p.id
          LEFT JOIN rolls r ON p.roll_id = r.id
+         ${METADATA_JOINS}
          LEFT JOIN digital_sessions ds
            ON p.session_id = ds.id AND ds.deleted_at IS NULL
          WHERE p.deleted_at IS NULL
-         ORDER BY p.date_taken ASC NULLS LAST, p.id ASC`,
+         ORDER BY effective_date_taken ASC NULLS LAST, effective_time_taken ASC NULLS LAST, p.id ASC`,
         [req.params.id]
       );
     } else if (req.query.sort === 'date_taken') {
       rows = await allAsync(
-        `SELECT p.*, ap.sort_order AS album_sort_order, ap.added_at AS album_added_at,
+        `SELECT p.*, ${METADATA_COLUMNS}, ap.sort_order AS album_sort_order, ap.added_at AS album_added_at,
                 r.title AS roll_title,
                 ds.label AS session_label, ds.session_date
          FROM album_photos ap
          JOIN photos p ON ap.photo_id = p.id
          LEFT JOIN rolls r ON p.roll_id = r.id
+         ${METADATA_JOINS}
          LEFT JOIN digital_sessions ds
            ON p.session_id = ds.id AND ds.deleted_at IS NULL
          WHERE ap.album_id = ? AND p.deleted_at IS NULL
-         ORDER BY p.date_taken ASC NULLS LAST, p.id ASC`,
+         ORDER BY effective_date_taken ASC NULLS LAST, effective_time_taken ASC NULLS LAST, p.id ASC`,
         [req.params.id]
       );
     } else {
       rows = await PreparedStmt.allAsync('albums.photos', [req.params.id]);
     }
-    res.json(await attachTagsToPhotos(rows));
+    res.json(await attachTagsToPhotos(rows.map(photoForClient)));
   } catch (err) {
     next(err);
   }
@@ -275,10 +281,12 @@ router.post('/:id/cover', async (req, res, next) => {
     const albumId = Number(req.params.id);
     const photoId = req.body.photo_id;
     if (!photoId) return res.status(400).json({ error: 'photo_id required' });
-    await runAsync(
-      'UPDATE albums SET cover_photo_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      [photoId, albumId]
+    const updated = await runAsync(
+      `UPDATE albums SET cover_photo_id = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM photos WHERE id = ? AND deleted_at IS NULL)`,
+      [photoId, albumId, photoId]
     );
+    if (!updated.changes) return res.status(404).json({ error: 'Album or photo not found' });
     res.json({ ok: true, albumId, cover_photo_id: photoId });
   } catch (err) {
     next(err);
@@ -294,28 +302,18 @@ router.post('/:id/photos', async (req, res, next) => {
     if (photoIds.length === 0) {
       return res.status(400).json({ error: 'photo_ids array required' });
     }
-    const placeholders = photoIds.map(() => '?').join(',');
-    const countRow = await getAsync(
-      `SELECT COUNT(*) AS cnt FROM photos WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
-      photoIds
-    );
-    const validCount = countRow ? countRow.cnt : 0;
-    await runAsync('BEGIN');
-    let inserted = 0;
-    try {
-      for (const pid of photoIds) {
-        const r = await runAsync(
-          'INSERT OR IGNORE INTO album_photos (album_id, photo_id, sort_order) VALUES (?, ?, 0)',
-          [albumId, pid]
-        );
-        if (r.changes > 0) inserted++;
-      }
-      await runAsync('COMMIT');
-    } catch (e) {
-      await runAsync('ROLLBACK').catch(() => {});
-      throw e;
+    const parsedPhotoIds = photoIds.map(value => {
+      if (typeof value !== 'number' && typeof value !== 'string') return NaN;
+      if (typeof value === 'string' && !/^\d+$/.test(value)) return NaN;
+      return Number(value);
+    });
+    if (parsedPhotoIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+      return res.status(400).json({ error: 'photo_ids must contain positive integer IDs' });
     }
-    res.json({ ok: true, added: inserted, requested: photoIds.length, valid_photos: validCount });
+    const uniquePhotoIds = [...new Set(parsedPhotoIds)];
+
+    const result = await withTransaction(() => addMemberships(albumId, uniquePhotoIds));
+    res.json({ ok: true, requested: photoIds.length, ...result });
   } catch (err) {
     next(err);
   }
@@ -345,19 +343,14 @@ router.put('/:id/photos/sort', async (req, res, next) => {
     if (photoIds.length === 0) {
       return res.status(400).json({ error: 'photo_ids array required' });
     }
-    await runAsync('BEGIN');
-    try {
+    await withTransaction(async () => {
       for (let i = 0; i < photoIds.length; i++) {
         await runAsync(
           'UPDATE album_photos SET sort_order = ? WHERE album_id = ? AND photo_id = ?',
           [i, albumId, photoIds[i]]
         );
       }
-      await runAsync('COMMIT');
-    } catch (e) {
-      await runAsync('ROLLBACK').catch(() => {});
-      throw e;
-    }
+    });
     res.json({ ok: true });
   } catch (err) {
     next(err);

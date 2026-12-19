@@ -7,13 +7,14 @@
 
 const express = require('express');
 const router = express.Router();
+const { asyncHandler } = require('../utils/async-handler');
+const jobs = require('../services/import-job-runner');
 const { isPathAllowed } = require('../utils/path-security');
 const {
   MATCH_STRATEGY,
   MATCH_STATUS,
   CONFLICT_RESOLUTION,
   previewImport,
-  executeImport,
   updateManualMatch,
   getPhotosForRoll
 } = require('../services/import-service');
@@ -24,24 +25,6 @@ function filterAllowedPaths(filePaths) {
   if (!Array.isArray(filePaths)) return [];
   return filePaths.filter(p => typeof p === 'string' && isPathAllowed(p));
 }
-
-// ============================================================================
-// 任务管理
-// ============================================================================
-
-// 活跃任务存储（内存中）
-const activeImportJobs = new Map();
-
-/**
- * 创建任务 ID
- */
-function createJobId() {
-  return `import-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-}
-
-// ============================================================================
-// API 端点
-// ============================================================================
 
 /**
  * POST /api/import/preview
@@ -137,63 +120,19 @@ router.post('/execute', async (req, res, next) => {
     }
 
     // SECURITY: reject any match whose source path is outside the allow-list
+    if (!matches.every(m => m && typeof m.file === 'string')) {
+      return res.status(400).json({ error: 'Invalid import match' });
+    }
     const blockedMatch = matches.find(m => m && m.file && !isPathAllowed(m.file));
     if (blockedMatch) {
       return res.status(403).json({ error: 'A source path is not accessible' });
     }
 
-    // 过滤可导入的匹配项
-    const importable = matches.filter(m => {
-      if (!m.photoId) return false;
-      if (m.status === MATCH_STATUS.CONFLICT) {
-        return conflictResolution === CONFLICT_RESOLUTION.OVERWRITE;
-      }
-      return m.status === MATCH_STATUS.MATCHED;
-    });
-    
-    if (importable.length === 0) {
-      return res.json({
-        success: true,
-        message: 'No files to import',
-        imported: 0,
-        skipped: matches.length,
-        failed: 0
-      });
+    if (!Number.isSafeInteger(Number(rollId)) || Number(rollId) <= 0 ||
+        !matches.every(m => m.photoId == null || (Number.isSafeInteger(Number(m.photoId)) && Number(m.photoId) > 0))) {
+      return res.status(400).json({ error: 'Invalid roll or photo identifier' });
     }
-    
-    // 创建异步任务
-    const jobId = createJobId();
-    const job = {
-      id: jobId,
-      rollId,
-      status: 'processing',
-      total: importable.length,
-      completed: 0,
-      failed: 0,
-      skipped: 0,
-      current: null,
-      results: [],
-      errors: [],
-      createdAt: new Date().toISOString()
-    };
-    
-    activeImportJobs.set(jobId, job);
-    
-    // 异步执行
-    executeImportJob(job, matches, { conflictResolution }).catch(e => {
-      console.error('[Import] Job execution error:', e);
-      const j = activeImportJobs.get(jobId);
-      if (j) {
-        j.status = 'failed';
-        j.error = e.message;
-      }
-    });
-    
-    res.json({
-      jobId,
-      status: 'processing',
-      total: importable.length
-    });
+    res.json(await jobs.create(rollId, matches, conflictResolution));
   } catch (e) {
     console.error('[Import] Execute error:', e);
     next(e);
@@ -201,41 +140,12 @@ router.post('/execute', async (req, res, next) => {
 });
 
 /**
- * 执行导入任务
- */
-async function executeImportJob(job, matches, options) {
-  try {
-    const result = await executeImport(job.rollId, matches, {
-      ...options,
-      onProgress: (current, total, match) => {
-        job.completed = current;
-        job.current = {
-          filename: match.filename,
-          photoId: match.photoId
-        };
-      }
-    });
-    
-    job.status = 'completed';
-    job.completed = result.success;
-    job.failed = result.failed;
-    job.skipped = result.skipped;
-    job.results = result.files;
-    job.errors = result.errors;
-    job.current = null;
-  } catch (e) {
-    job.status = 'failed';
-    job.error = e.message;
-  }
-}
-
-/**
  * GET /api/import/:jobId/progress
  * 查询任务进度
  */
-router.get('/:jobId/progress', (req, res) => {
+router.get('/:jobId/progress', asyncHandler(async (req, res) => {
   const { jobId } = req.params;
-  const job = activeImportJobs.get(jobId);
+  const job = await jobs.get(jobId);
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
@@ -248,46 +158,39 @@ router.get('/:jobId/progress', (req, res) => {
     completed: job.completed,
     failed: job.failed,
     skipped: job.skipped,
-    current: job.current,
-    results: job.status === 'completed' ? job.results : undefined,
+    current: job.current ? { photoId: job.current.photoId, filename: job.current.filename } : null,
+    results: ['completed', 'partial', 'cancelled'].includes(job.status) ? job.results : undefined,
     errors: job.errors.length > 0 ? job.errors : undefined,
     error: job.error
   });
-});
+}));
 
 /**
  * POST /api/import/:jobId/cancel
  * 取消任务（标记为取消，实际复制可能无法中断）
  */
-router.post('/:jobId/cancel', (req, res) => {
+router.post('/:jobId/cancel', asyncHandler(async (req, res) => {
   const { jobId } = req.params;
-  const job = activeImportJobs.get(jobId);
-  
-  if (!job) {
-    return res.status(404).json({ error: 'Job not found' });
-  }
-  
-  if (job.status === 'processing') {
-    job.status = 'cancelled';
-  }
-  
+  const job = await jobs.cancel(jobId);
+  if (!job) return res.status(404).json({ error: 'Job not found' });
   res.json({ ok: true, status: job.status });
-});
+}));
+
+router.post('/:jobId/retry', asyncHandler(async (req, res) => {
+  res.json(await jobs.retry(req.params.jobId));
+}));
 
 /**
  * DELETE /api/import/:jobId
  * 删除任务记录
  */
-router.delete('/:jobId', (req, res) => {
+router.delete('/:jobId', asyncHandler(async (req, res) => {
   const { jobId } = req.params;
   
-  if (activeImportJobs.has(jobId)) {
-    activeImportJobs.delete(jobId);
-    res.json({ ok: true });
-  } else {
-    res.status(404).json({ error: 'Job not found' });
-  }
-});
+  const removed = await jobs.remove(jobId);
+  if (!removed) return res.status(404).json({ error: 'Job not found' });
+  res.json({ ok: true });
+}));
 
 /**
  * GET /api/import/strategies
@@ -316,4 +219,5 @@ router.get('/strategies', (req, res) => {
   });
 });
 
+router.recoverJobs = jobs.recoverJobs;
 module.exports = router;

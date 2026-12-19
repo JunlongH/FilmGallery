@@ -29,7 +29,7 @@ describe('GET /api/photos/facets', () => {
     const app = buildApp((a) => a.use('/api/photos', photosRouter));
     const res = await request(app).get('/api/photos/facets?mode=digital');
     expect(res.status).toBe(200);
-    expect(allAsync).toHaveBeenCalledTimes(3);
+    expect(allAsync).toHaveBeenCalledTimes(4);
     for (const call of allAsync.mock.calls) {
       expect(call[0]).toContain(DIGITAL_CLAUSE);
       expect(call[0]).toContain('p.deleted_at IS NULL');
@@ -40,7 +40,7 @@ describe('GET /api/photos/facets', () => {
     const app = buildApp((a) => a.use('/api/photos', photosRouter));
     const res = await request(app).get('/api/photos/facets?mode=film');
     expect(res.status).toBe(200);
-    expect(allAsync).toHaveBeenCalledTimes(3);
+    expect(allAsync).toHaveBeenCalledTimes(4);
     for (const call of allAsync.mock.calls) {
       expect(call[0]).toContain(FILM_CLAUSE);
     }
@@ -51,7 +51,8 @@ describe('GET /api/photos/facets', () => {
     const res = await request(app).get('/api/photos/facets');
     expect(res.status).toBe(200);
     for (const call of allAsync.mock.calls) {
-      expect(call[0]).not.toContain('source_type');
+      expect(call[0]).not.toContain(`AND ${DIGITAL_CLAUSE}`);
+      expect(call[0]).not.toContain(`AND ${FILM_CLAUSE}`);
       expect(call[0]).toContain('p.deleted_at IS NULL');
     }
   });
@@ -64,7 +65,8 @@ describe('GET /api/photos/facets', () => {
         { year: '2024', month: '11', count: 7 },
       ])
       .mockResolvedValueOnce([{ value: 'ILCE-7M3', count: 30 }])
-      .mockResolvedValueOnce([{ value: 'FE 35mm F1.8', count: 18 }]);
+      .mockResolvedValueOnce([{ value: 'FE 35mm F1.8', count: 18 }])
+      .mockResolvedValueOnce([{ value: 'Roll author', count: 6 }]);
     const app = buildApp((a) => a.use('/api/photos', photosRouter));
     const res = await request(app).get('/api/photos/facets?mode=digital');
     expect(res.status).toBe(200);
@@ -80,6 +82,7 @@ describe('GET /api/photos/facets', () => {
       ],
       cameras: [{ value: 'ILCE-7M3', count: 30 }],
       lenses: [{ value: 'FE 35mm F1.8', count: 18 }],
+      photographers: [{ value: 'Roll author', count: 6 }],
     });
   });
 
@@ -96,11 +99,11 @@ describe('GET /api/photos — sort whitelist', () => {
   const { paginateQuery } = require('../../utils/db-helpers');
   const lastSql = () => paginateQuery.mock.calls[paginateQuery.mock.calls.length - 1][0];
 
-  test('default sort unchanged: date_taken DESC with id tiebreaker', async () => {
+  test('default sort uses resolved capture date and time with id tiebreaker', async () => {
     const app = buildApp((a) => a.use('/api/photos', photosRouter));
     const res = await request(app).get('/api/photos');
     expect(res.status).toBe(200);
-    expect(lastSql()).toContain('ORDER BY p.date_taken DESC NULLS LAST, p.id DESC');
+    expect(lastSql()).toContain('ORDER BY effective_date_taken DESC NULLS LAST, effective_time_taken DESC NULLS LAST, p.id DESC');
   });
 
   test('sort=rating&order=desc is honored', async () => {
@@ -114,7 +117,7 @@ describe('GET /api/photos — sort whitelist', () => {
     const app = buildApp((a) => a.use('/api/photos', photosRouter));
     const res = await request(app).get('/api/photos?sort=date_taken&order=asc');
     expect(res.status).toBe(200);
-    expect(lastSql()).toContain('ORDER BY p.date_taken ASC NULLS LAST, p.id DESC');
+    expect(lastSql()).toContain('ORDER BY effective_date_taken ASC NULLS LAST, effective_time_taken ASC NULLS LAST, p.id DESC');
   });
 
   test('sort=id&order=asc is honored', async () => {
@@ -129,7 +132,7 @@ describe('GET /api/photos — sort whitelist', () => {
     const res = await request(app).get('/api/photos?sort=date_taken;DROP TABLE photos&order=sideways');
     expect(res.status).toBe(200);
     const sql = lastSql();
-    expect(sql).toContain('ORDER BY p.date_taken DESC NULLS LAST, p.id DESC');
+    expect(sql).toContain('ORDER BY effective_date_taken DESC NULLS LAST, effective_time_taken DESC NULLS LAST, p.id DESC');
     expect(sql).not.toContain('DROP');
     expect(sql).not.toContain('sideways');
   });

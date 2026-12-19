@@ -138,7 +138,7 @@ function getStrictSourcePath(photo, sourceType, options = {}) {
       }
       
       // 兼容旧数据
-      if (allowFallbackWithinType && photo.full_rel_path) {
+      if (allowFallbackWithinType && photo.full_rel_path && photo.full_rel_path !== photo.positive_rel_path) {
         return {
           path: photo.full_rel_path,
           actualType: 'full',
@@ -176,7 +176,7 @@ function getStrictSourcePath(photo, sourceType, options = {}) {
       }
       
       // 兼容旧数据
-      if (allowFallbackWithinType && photo.full_rel_path) {
+      if (allowFallbackWithinType && photo.full_rel_path && photo.full_rel_path !== photo.positive_rel_path) {
         return {
           path: photo.full_rel_path,
           actualType: 'full',
@@ -263,19 +263,7 @@ function validateSourceMatch(sourceType, actualPath, photo) {
  * @returns {boolean}
  */
 function canUseSourceType(photo, sourceType) {
-  if (!photo) return false;
-  
-  const normalizedType = (sourceType || '').toLowerCase();
-  
-  switch (normalizedType) {
-    case SOURCE_TYPE.POSITIVE:
-      return Boolean(photo.positive_rel_path);
-    case SOURCE_TYPE.NEGATIVE:
-      return Boolean(photo.negative_rel_path || photo.original_rel_path || photo.full_rel_path);
-    case SOURCE_TYPE.ORIGINAL:
-    default:
-      return Boolean(photo.original_rel_path || photo.negative_rel_path || photo.full_rel_path);
-  }
+  return !!getStrictSourcePath(photo, sourceType).path;
 }
 
 /**
@@ -285,19 +273,8 @@ function canUseSourceType(photo, sourceType) {
  * @returns {string[]} 可用的源类型列表
  */
 function getAvailableSourceTypes(photo) {
-  const available = [];
-  
-  if (!photo) return available;
-  
-  if (photo.positive_rel_path) {
-    available.push(SOURCE_TYPE.POSITIVE);
-  }
-  if (photo.negative_rel_path || photo.original_rel_path || photo.full_rel_path) {
-    available.push(SOURCE_TYPE.NEGATIVE);
-    available.push(SOURCE_TYPE.ORIGINAL);
-  }
-  
-  return available;
+  return [SOURCE_TYPE.POSITIVE, SOURCE_TYPE.NEGATIVE, SOURCE_TYPE.ORIGINAL]
+    .filter(type => canUseSourceType(photo, type));
 }
 
 // ============================================================================

@@ -28,6 +28,7 @@ import { useSidebar } from './SidebarContext';
  */
 export function SidebarItem({ 
   to, 
+  onOpen,
   icon, 
   label, 
   exact = false, 
@@ -55,6 +56,11 @@ export function SidebarItem({
     >
       <Link
         to={to}
+        onClick={onOpen && (event => {
+          if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
+          event.preventDefault();
+          onOpen();
+        })}
         className={`
           flex items-center gap-3 px-3 py-2.5 rounded-xl
           transition-all duration-200 ease-out

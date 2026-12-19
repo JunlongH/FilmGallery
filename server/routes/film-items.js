@@ -146,6 +146,7 @@ router.get('/:id/shot-logs/export', async (req, res, next) => {
     res.setHeader('Content-Disposition', `attachment; filename="shot-logs-${id}.csv"`);
     res.write('date,shot_time,count,lens,focal_length,aperture,shutter_speed,country,city,detail_location,latitude,longitude,iso,caption\r\n');
     for (const entry of logs) {
+      if (!entry || typeof entry !== 'object') continue;
       const date = entry.date || '';
       const shot_time = entry.shot_time || '';
       const count = entry.count || entry.shots || 0;
@@ -158,7 +159,7 @@ router.get('/:id/shot-logs/export', async (req, res, next) => {
       const detail = entry.detail_location || '';
       const latitude = entry.latitude ?? '';
       const longitude = entry.longitude ?? '';
-      const iso = filmIso ?? '';
+      const iso = Number(entry.iso) > 0 ? entry.iso : filmIso ?? '';
       const caption = entry.caption || '';
 
       res.write([
@@ -185,6 +186,35 @@ router.get('/:id/shot-logs/export', async (req, res, next) => {
   }
 });
 
+// Idempotent append with optimistic compare-and-swap. The client supplies a
+// stable id so retrying an uncertain response cannot create another entry.
+router.post('/:id/shot-logs', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const entry = req.body && req.body.entry;
+    if (!entry || typeof entry._id !== 'string' || !entry._id || entry._id.length > 128) {
+      return res.status(400).json({ ok: false, error: 'A stable entry _id is required' });
+    }
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const item = await getFilmItemById(id);
+      if (!item) return res.status(404).json({ ok: false, error: 'Film item not found' });
+      let logs;
+      try { logs = item.shot_logs ? JSON.parse(item.shot_logs) : []; } catch { throw new Error('Existing shot logs are invalid'); }
+      if (!Array.isArray(logs)) throw new Error('Existing shot logs are invalid');
+      const existing = logs.find(log => log?._id === entry._id);
+      if (existing) {
+        if (JSON.stringify(existing) !== JSON.stringify(entry)) return res.status(409).json({ ok: false, error: 'Entry ID already used with different data' });
+        return res.json({ ok: true, item });
+      }
+      try {
+        await updateFilmItem(id, { shot_logs: JSON.stringify([...logs, entry]), shot_logs_expected: item.shot_logs ?? null });
+        return res.json({ ok: true, item: await getFilmItemById(id) });
+      } catch (err) { if (err.status !== 409) throw err; }
+    }
+    return res.status(409).json({ ok: false, error: 'Shot logs are busy; retry with the same entry ID' });
+  } catch (err) { return res.status(err.status || 400).json({ ok: false, error: err.message }); }
+});
+
 // Update film item
 router.put('/:id', async (req, res, next) => {
   const startTime = Date.now();
@@ -199,7 +229,7 @@ router.put('/:id', async (req, res, next) => {
     res.json({ ok: true, item });
   } catch (err) {
     console.error('[film-items] update error', err);
-    res.status(400).json({ ok: false, error: err.message || 'Failed to update film item' });
+    res.status(err.status || 400).json({ ok: false, error: err.message || 'Failed to update film item' });
   }
 });
 

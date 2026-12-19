@@ -15,8 +15,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const { MigrationRunner, hasMigrationRun } = require('./migration-tracker');
-const { runAsync } = require('./db-helpers');
+const { runAsync, allAsync, withTransaction } = require('./db-helpers');
 const { getDbPath } = require('../config/db-config');
 
 const BACKUP_RETENTION = 3;
@@ -32,17 +33,38 @@ const REGISTERED_MIGRATIONS = [
   '20260807_photos_fileinfo_columns',
   '20260807_digital_date_wallclock',
   '20260807_photo_datetime_split',
+  '20261124_photo_capture_metadata',
+  '20261124_film_develop_currency',
+  '20261129_photos_notes',
+  '20261205_album_operations',
 ];
 
-/**
- * Copy ${dbPath} to ${dbPath}.backup-${ISO}, keeping the newest
- * BACKUP_RETENTION copies. Best-effort: logs and continues on failure.
- * Backups are the only rollback path — forward-only migrations have no down().
- *
- * Only triggered when at least one registered migration has NOT run yet,
- * so an already-migrated database doesn't churn the disk on every restart.
- */
+function archiveSnapshot(snapshot, dbPath) {
+  const dataDir = path.dirname(dbPath);
+  const prefix = path.basename(dbPath) + '.backup-';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const archived = path.join(dataDir, prefix + stamp + '-' + randomUUID());
+  fs.renameSync(snapshot, archived);
+  const backups = fs.readdirSync(dataDir)
+    .filter(f => f.startsWith(prefix) && /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?:-[\da-f-]{36})?$/.test(f.slice(prefix.length)))
+    .sort().reverse();
+  for (const old of backups.slice(BACKUP_RETENTION)) {
+    try { fs.unlinkSync(path.join(dataDir, old)); } catch { /* retry on a later rotation */ }
+  }
+  console.log('[MIGRATIONS] Archived database snapshot:', archived);
+}
+
 async function backupDatabaseIfNeeded() {
+  const nas = (process.env.SERVER_MODE || '').toLowerCase() === 'nas';
+  const dbPath = getDbPath();
+  const retained = dbPath + '.pre-migration';
+  if (nas) {
+    const existing = fs.lstatSync(retained, { throwIfNoEntry: false });
+    if (existing) {
+      if (!existing.isFile() || existing.size === 0) throw new Error('Invalid migration snapshot: ' + retained);
+      return retained;
+    }
+  }
   const pending = [];
   for (const name of REGISTERED_MIGRATIONS) {
     if (!(await hasMigrationRun(name))) pending.push(name);
@@ -52,33 +74,29 @@ async function backupDatabaseIfNeeded() {
     return;
   }
 
-  const dbPath = getDbPath();
-  const dataDir = path.dirname(dbPath);
-  const dbBaseName = path.basename(dbPath); // typically film.db, but could be overridden via DB_PATH
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backupPath = path.join(dataDir, `${dbBaseName}.backup-${stamp}`);
+  const pendingPath = path.join(path.dirname(dbPath), `.${path.basename(dbPath)}.snapshot-${randomUUID()}.tmp`);
 
   try {
-    fs.copyFileSync(dbPath, backupPath);
-
-    // Rotate: keep the newest BACKUP_RETENTION *.backup-* files for this DB.
-    const backupPrefix = `${dbBaseName}.backup-`;
-    const backups = fs.readdirSync(dataDir)
-      .filter(f => f.startsWith(backupPrefix))
-      .map(f => ({ f, mtime: fs.statSync(path.join(dataDir, f)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
-
-    for (const old of backups.slice(BACKUP_RETENTION)) {
-      try { fs.unlinkSync(path.join(dataDir, old.f)); } catch { /* ignore */ }
+    await runAsync('VACUUM INTO ?', [pendingPath]);
+    if (nas) {
+      const fd = fs.openSync(pendingPath, 'r+');
+      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      // Publish once; an existing snapshot remains intact across retries.
+      fs.linkSync(pendingPath, retained);
+      if (process.platform === 'linux') {
+        const directory = fs.openSync(path.dirname(retained), 'r');
+        try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+      }
+      return retained;
     }
-    console.log(`[MIGRATIONS] Backup: ${backupPath} (retention ${BACKUP_RETENTION}; pending: ${pending.join(', ')})`);
+    archiveSnapshot(pendingPath, dbPath);
   } catch (e) {
-    // First-time install has no db to back up — that's fine. Other errors
-    // are logged but non-fatal: migrations are idempotent, so even without
-    // a backup the worst case is "redo work", not "corrupt state".
+    if (nas) throw e;
     if (e.code !== 'ENOENT') {
       console.warn(`[MIGRATIONS] Backup skipped: ${e.message}`);
     }
+  } finally {
+    try { fs.unlinkSync(pendingPath); } catch { /* snapshot already published or never created */ }
   }
 }
 
@@ -92,7 +110,7 @@ async function backupDatabaseIfNeeded() {
  */
 async function runAllMigrations() {
   console.log('[MIGRATIONS] Starting unified migration runner...');
-  await backupDatabaseIfNeeded();
+  const retained = await backupDatabaseIfNeeded();
 
   const runner = new MigrationRunner();
 
@@ -166,7 +184,41 @@ async function runAllMigrations() {
     await runPhotoDatetimeSplit();
   });
 
+  runner.add('20261124_photo_capture_metadata', () => withTransaction(async () => {
+    const columns = {
+      copyright: 'TEXT',
+      flash_state: 'INTEGER',
+      capture_offset: 'TEXT',
+      capture_subseconds: 'TEXT',
+      source_artist: 'TEXT',
+      camera_unknown: 'INTEGER NOT NULL DEFAULT 0',
+      lens_unknown: 'INTEGER NOT NULL DEFAULT 0',
+      photographer_unknown: 'INTEGER NOT NULL DEFAULT 0',
+    };
+    const present = new Set((await allAsync('PRAGMA table_info(photos)')).map(row => row.name));
+    for (const [name, type] of Object.entries(columns)) {
+      if (!present.has(name)) await runAsync(`ALTER TABLE photos ADD COLUMN ${name} ${type}`);
+    }
+  }));
+
+  runner.add('20261124_film_develop_currency', async () => {
+    const columns = await allAsync('PRAGMA table_info(film_items)');
+    if (!columns.some(row => row.name === 'develop_currency')) {
+      await runAsync('ALTER TABLE film_items ADD COLUMN develop_currency TEXT');
+    }
+  });
+
+  runner.add('20261129_photos_notes', () => withTransaction(async () => {
+    const columns = await allAsync('PRAGMA table_info(photos)');
+    if (!columns.some(row => row.name.toLowerCase() === 'notes')) {
+      await runAsync('ALTER TABLE photos ADD COLUMN notes TEXT');
+    }
+  }));
+
+  runner.add('20261205_album_operations', () => withTransaction(require('../services/album-operations').createOperationTables));
+
   const results = await runner.runAll();
+  if (retained && results.failed === 0) archiveSnapshot(retained, getDbPath());
   console.log('[MIGRATIONS] Unified migration complete:', results);
   return results;
 }

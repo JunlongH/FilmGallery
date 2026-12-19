@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal, ModalContent, ModalHeader, ModalBody, ModalFooter,
   Button, Input, Spinner, Checkbox,
@@ -7,6 +7,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Search, Check, ChevronLeft, ChevronRight } from 'lucide-react';
 import { searchPhotos, addAlbumPhotos, buildUploadUrl } from '../../../api';
 import { getCacheStrategy } from '../../../lib';
+import AdaptivePhotoGrid from '../../AdaptivePhotoGrid';
+import { albumAdditionSummary, refreshAlbumMembership } from '../../../lib/albumMembership';
 
 const PAGE_SIZE = 60;
 
@@ -26,6 +28,8 @@ export default function AlbumAddPhotosModal({ albumId, existingIds, isOpen, onCl
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState(new Set());
+  const currentSelection = useRef(selected);
+  currentSelection.current = selected;
   const [onlyUncategorized, setOnlyUncategorized] = useState(false);
 
   useEffect(() => {
@@ -65,12 +69,10 @@ export default function AlbumAddPhotosModal({ albumId, existingIds, isOpen, onCl
   const hasMore = data?.hasMore ?? false;
 
   const addMutation = useMutation({
-    mutationFn: (photoIds) => addAlbumPhotos(albumId, photoIds),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['albums'] });
-      queryClient.invalidateQueries({ queryKey: ['album', albumId] });
-      queryClient.invalidateQueries({ queryKey: ['album-photos', albumId] });
-      onClose();
+    retry: false,
+    mutationFn: ({ albumId, ids }) => addAlbumPhotos(albumId, ids),
+    onSuccess: (_result, { albumId, ids }) => {
+      refreshAlbumMembership(queryClient, albumId, ids);
     },
   });
 
@@ -88,8 +90,14 @@ export default function AlbumAddPhotosModal({ albumId, existingIds, isOpen, onCl
   }
 
   function handleSubmit() {
-    if (selected.size === 0) return;
-    addMutation.mutate([...selected]);
+    if (selected.size === 0 || addMutation.isPending) return;
+    addMutation.mutate({ albumId, ids: [...selected] }, {
+      onSuccess: (result, { ids }) => {
+        if (currentSelection.current !== selected) return;
+        setSelected(new Set());
+        if (result.added === ids.length) onClose();
+      }
+    });
   }
 
   return (
@@ -97,6 +105,8 @@ export default function AlbumAddPhotosModal({ albumId, existingIds, isOpen, onCl
       <ModalContent>
         <ModalHeader>Add photos</ModalHeader>
         <ModalBody>
+          {addMutation.isError && <div role="alert">Could not add photos. {addMutation.error.message}</div>}
+          {addMutation.isSuccess && <div role="status">{albumAdditionSummary(addMutation.data, addMutation.variables.ids)}</div>}
           <Input
             value={keyword}
             onValueChange={setKeyword}
@@ -122,47 +132,45 @@ export default function AlbumAddPhotosModal({ albumId, existingIds, isOpen, onCl
               {search ? `No photos matching "${search}"` : 'No digital photos yet — import some first.'}
             </div>
           ) : (
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2">
-              {photos.map(photo => {
-                const disabled = !!existingIds?.has(photo.id);
-                const checked = selected.has(photo.id);
-                const url = thumbUrl(photo);
-                return (
-                  <button
-                    key={photo.id}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => toggle(photo)}
-                    className={[
-                      'relative aspect-square rounded-md overflow-hidden bg-zinc-100 dark:bg-zinc-800',
-                      disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:opacity-90',
-                      checked ? 'ring-2 ring-primary ring-offset-1 ring-offset-white dark:ring-offset-zinc-900' : '',
-                    ].join(' ')}
-                  >
-                    {url && (
-                      <img
-                        src={url}
-                        alt={photo.caption || ''}
-                        loading="lazy"
-                        decoding="async"
-                        draggable={false}
-                        className="w-full h-full object-cover"
-                      />
-                    )}
-                    {disabled && (
-                      <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">
-                        Added
-                      </span>
-                    )}
-                    {checked && (
-                      <span className="absolute top-1 right-1 rounded-full bg-primary p-0.5 text-white">
-                        <Check className="w-3 h-3" />
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+            <AdaptivePhotoGrid photos={photos} targetHeight={125} renderPhoto={photo => {
+              const disabled = !!existingIds?.has(photo.id);
+              const checked = selected.has(photo.id);
+              const url = thumbUrl(photo);
+              return (
+                <button
+                  key={photo.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => toggle(photo)}
+                  className={[
+                    'relative w-full h-full rounded-md overflow-hidden bg-zinc-100 dark:bg-zinc-800',
+                    disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:opacity-90',
+                    checked ? 'ring-2 ring-primary ring-offset-1 ring-offset-white dark:ring-offset-zinc-900' : '',
+                  ].join(' ')}
+                >
+                  {url && (
+                    <img
+                      src={url}
+                      alt={photo.caption || ''}
+                      loading="lazy"
+                      decoding="async"
+                      draggable={false}
+                      className="w-full h-full object-contain"
+                    />
+                  )}
+                  {disabled && (
+                    <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">
+                      Added
+                    </span>
+                  )}
+                  {checked && (
+                    <span className="absolute top-1 right-1 rounded-full bg-primary p-0.5 text-white">
+                      <Check className="w-3 h-3" />
+                    </span>
+                  )}
+                </button>
+              );
+            }} />
           )}
         </ModalBody>
         <ModalFooter className="flex items-center justify-between">

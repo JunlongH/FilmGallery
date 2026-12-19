@@ -1,5 +1,6 @@
 import { createApiClient, type ApiClient } from '@filmgallery/api-client';
 import * as SecureStore from 'expo-secure-store';
+import { invalidateQueries } from './queryCache';
 
 export interface ApiErrorInfo {
   message: string;
@@ -46,6 +47,19 @@ function notifyError(err: any): void {
 
 const TOKEN_KEY = 'auth_token';
 let _pendingToken: string | null = null;
+let authRevision = 0;
+const authListeners = new Set<() => void>();
+export const getAuthRevision = () => authRevision;
+export function subscribeAuthChanges(listener: () => void) {
+  authListeners.add(listener);
+  return () => { authListeners.delete(listener); };
+}
+function rememberToken(token: string | null) {
+  if (_pendingToken === token) return;
+  _pendingToken = token;
+  authRevision += 1;
+  authListeners.forEach(listener => listener());
+}
 let _onUnauthorizedCb: (() => void) | null = null;
 
 function applyAuth(client: ApiClient) {
@@ -77,12 +91,20 @@ export const api: ApiClient = new Proxy({} as ApiClient, {
   get: (_target, prop) => Reflect.get(_client, prop),
 });
 
+export const getDeletedPhotos = (mode: 'film' | 'digital', page: number, pageSize: number) =>
+  api.http.get('/api/photos', { deleted: 'only', mode, page, pageSize });
+
+export const restorePhotos = (photoIds: Array<number | string>) =>
+  api.http.post('/api/photos/restore-batch', { photo_ids: photoIds });
+
 // --- Auth token API ---
 
 export async function loadAuthToken(): Promise<string | null> {
   try {
-    _pendingToken = await SecureStore.getItemAsync(TOKEN_KEY);
-    if (_pendingToken) _client.setAuthToken(_pendingToken);
+    const token = await SecureStore.getItemAsync(TOKEN_KEY);
+    if (token) _client.setAuthToken(token);
+    else _client.clearAuthToken();
+    rememberToken(token);
     return _pendingToken;
   } catch {
     return null;
@@ -90,16 +112,18 @@ export async function loadAuthToken(): Promise<string | null> {
 }
 
 export async function saveAuthToken(token: string): Promise<void> {
-  _pendingToken = token;
   _client.setAuthToken(token);
+  rememberToken(token);
+  invalidateQueries();
   try {
     await SecureStore.setItemAsync(TOKEN_KEY, token);
   } catch { /* best-effort */ }
 }
 
 export async function clearAuthToken(): Promise<void> {
-  _pendingToken = null;
   _client.clearAuthToken();
+  rememberToken(null);
+  invalidateQueries();
   try {
     await SecureStore.deleteItemAsync(TOKEN_KEY);
   } catch { /* best-effort */ }

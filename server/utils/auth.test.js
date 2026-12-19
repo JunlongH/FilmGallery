@@ -53,8 +53,8 @@ test('password, username, logout, change, restart, corrupt account and uploads g
     const file = path.join(dir, 'account.json');
     const store = createAuthStore({ file });
     const { routes, router, createAuthSettingsRouter, isTrustedSetupRequest } = routerWithStubs();
-    createAuthSettingsRouter({ accountStore: store });
-    const localRequest = { socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'localhost:4000' }, body: { username: 'alice', password: 'correct horse battery staple' } };
+    createAuthSettingsRouter({ accountStore: store, setupToken: 'test-setup-token' });
+    const localRequest = { socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'localhost:4000', 'x-fg-setup-token': 'test-setup-token' }, body: { username: 'alice', password: 'correct horse battery staple' } };
     assert.equal(isTrustedSetupRequest(localRequest), true);
     assert.equal(isTrustedSetupRequest({ ...localRequest, headers: { ...localRequest.headers, origin: 'null' } }), true);
     assert.equal(isTrustedSetupRequest({ ...localRequest, headers: { ...localRequest.headers, origin: 'file://' } }), true);

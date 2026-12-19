@@ -8,15 +8,19 @@
  * @since 2026-01-31
  */
 
-import { RenderCore, processCanvasChunkedSync, processBlock, PREVIEW_MAX_WIDTH_CLIENT, EXPORT_MAX_WIDTH, stableSerializeParams } from '@filmgallery/shared';
-import { getApiBase, authFetch } from '../api';
+import { RenderCore, processCanvasChunkedSync, processBlock, PREVIEW_MAX_WIDTH_CLIENT, EXPORT_MAX_WIDTH, stableSerializeParams, getStrictSourcePath, requiresServerDecode, detectFileType, storedJpegParts } from '@filmgallery/shared';
+import { getApiBase, authFetch, buildUploadUrl } from '../api';
+import { getAuthSessionId } from '../api/core';
+import JpegEncoder from './jpegEncoder.worker?worker&inline';
 
 const _yieldChannel = typeof MessageChannel !== 'undefined' 
   ? new MessageChannel() 
   : null;
+const pendingYields = [];
+if (_yieldChannel) _yieldChannel.port1.onmessage = () => pendingYields.shift()?.();
 const _yieldToMain = _yieldChannel 
   ? () => new Promise(resolve => {
-      _yieldChannel.port1.onmessage = () => resolve();
+      pendingYields.push(resolve);
       _yieldChannel.port2.postMessage(null);
     })
   : () => new Promise(resolve => setTimeout(resolve, 0));
@@ -30,6 +34,7 @@ const _yieldToMain = _yieldChannel
 const PREVIEW_MAX_WIDTH = PREVIEW_MAX_WIDTH_CLIENT;
 const JPEG_QUALITY = 0.95;
 const JPEG_HQ_QUALITY = 1.0;
+const JPEG_WORKER_MIN_PIXELS = 1024 * 1024;
 
 // ============================================================================
 // 图像加载工具
@@ -41,43 +46,84 @@ const JPEG_HQ_QUALITY = 1.0;
  * @param {number|null} maxWidth - 最大宽度限制（null 表示不限制）
  * @returns {Promise<{canvas, ctx, width, height, originalWidth, originalHeight, image}>}
  */
-export async function loadImageToCanvas(imageUrl, maxWidth = null) {
+export async function prepareFilmSourceBlob(blob) {
+  const signature = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+  if (signature[0] !== 0xff || signature[1] !== 0xd8) return { blob };
+  const parts = storedJpegParts(new Uint8Array(await blob.arrayBuffer()));
+  return { blob: parts.length === 1 ? blob : new Blob(parts, { type: 'image/jpeg' }), decoderOffset: 0 };
+}
+
+export async function loadImageToCanvas(imageUrl, maxWidth = null, signal, { alpha = true, autoOrient = false, boundLongEdge = false, fineRawPreview = false, sourceResponse } = {}) {
+  signal?.throwIfAborted();
+  if (/^(blob:|data:)/i.test(imageUrl)) return loadBrowserImage(imageUrl, maxWidth, alpha, boundLongEdge, signal);
+  const response = sourceResponse || await authFetch(imageUrl, { signal });
+  if (!response.ok) throw new Error(`读取图像失败 (HTTP ${response.status})`);
+  if (requiresServerDecode(imageUrl)) {
+    const { decodeFilmSource } = await import('./filmSourceDecode');
+    return decodeFilmSource(await response.arrayBuffer(), detectFileType(imageUrl), maxWidth, signal, alpha, { autoOrient, boundLongEdge, fineRawPreview });
+  }
+  const input = await response.blob();
+  const { blob, decoderOffset } = autoOrient ? { blob: input } : await prepareFilmSourceBlob(input);
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    return { ...await loadBrowserImage(objectUrl, maxWidth, alpha, boundLongEdge, signal), decoderOffset };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function loadBrowserImage(imageUrl, maxWidth, alpha, boundLongEdge, signal) {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     
     // 设置超时
-    const timeout = setTimeout(() => {
-      reject(new Error('Image load timeout'));
-    }, 30000);
+    const stop = error => {
+      cleanup();
+      img.removeAttribute('src');
+      reject(error);
+    };
+    const abort = () => stop(signal.reason);
+    const timeout = setTimeout(() => stop(new Error('Image load timeout')), 30000);
+    const cleanup = () => {
+      clearTimeout(timeout);
+      img.onload = null;
+      img.onerror = null;
+      signal?.removeEventListener('abort', abort);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
 
     img.onload = () => {
-      clearTimeout(timeout);
-      const scale = maxWidth ? Math.min(1, maxWidth / img.width) : 1;
-      const w = Math.round(img.width * scale);
-      const h = Math.round(img.height * scale);
-      
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(img, 0, 0, w, h);
-      
-      resolve({ 
-        canvas, 
-        ctx, 
-        width: w, 
-        height: h, 
-        originalWidth: img.width, 
-        originalHeight: img.height,
-        image: img
-      });
+      cleanup();
+      try {
+        const edge = boundLongEdge ? Math.max(img.width, img.height) : img.width;
+        const scale = maxWidth ? Math.min(1, maxWidth / edge) : 1;
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true, colorSpace: 'srgb', alpha });
+        if (!ctx) throw new Error('无法为此图像分配画布');
+        ctx.drawImage(img, 0, 0, w, h);
+
+        resolve({
+          canvas,
+          ctx,
+          width: w,
+          height: h,
+          originalWidth: img.width,
+          originalHeight: img.height,
+          image: img
+        });
+      } catch (error) {
+        reject(error);
+      }
     };
     
-    img.onerror = (e) => {
-      clearTimeout(timeout);
-      reject(new Error(`Failed to load image: ${imageUrl}`));
-    };
+    img.onerror = () => stop(new Error('读取图像失败'));
     
     img.src = imageUrl;
   });
@@ -148,8 +194,13 @@ let _cachedRenderCore = null;
 let _cachedRenderCoreKey = '';
 
 function getCachedRenderCore(params) {
-  const key = stableSerializeParams(params);
-  if (!_cachedRenderCore || _cachedRenderCoreKey !== key) {
+  // Compare immutable LUT buffers by identity. Serializing two 65³ arrays
+  // on every slider change is expensive, and a sampled hash can miss edits.
+  const slotSettings = lut => lut && { ...lut, data: null };
+  const key = stableSerializeParams({ ...params, lut1: slotSettings(params.lut1), lut2: slotSettings(params.lut2) });
+  if (!_cachedRenderCore || _cachedRenderCoreKey !== key ||
+      _cachedRenderCore.params.lut1?.data !== params.lut1?.data ||
+      _cachedRenderCore.params.lut2?.data !== params.lut2?.data) {
     _cachedRenderCore = new RenderCore(params);
     _cachedRenderCore.prepareLUTs();
     _cachedRenderCoreKey = key;
@@ -226,55 +277,40 @@ export async function processCanvasWithRenderCoreAsync(canvas, params, opts = {}
  * @param {number} quality - JPEG 质量 (0-1)
  * @returns {Promise<{blob: Blob, contentType: string, warning?: string}>}
  */
-export async function canvasToBlob(canvas, format = 'jpeg', quality = JPEG_QUALITY) {
-  return new Promise((resolve, reject) => {
+export async function canvasToBlob(canvas, format = 'jpeg', quality = JPEG_QUALITY, { background = false, signal } = {}) {
+  if (background && format === 'jpeg' && canvas.width * canvas.height >= JPEG_WORKER_MIN_PIXELS &&
+      typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function' && typeof Worker !== 'undefined') {
+    let worker, bitmap, cancel;
     try {
-      if (format === 'jpeg') {
-        canvas.toBlob(
-          blob => {
-            if (blob) {
-              resolve({ blob, contentType: 'image/jpeg' });
-            } else {
-              reject(new Error('Failed to create JPEG blob'));
-            }
-          },
-          'image/jpeg',
-          quality
-        );
-      } else if (format === 'png') {
-        canvas.toBlob(
-          blob => {
-            if (blob) {
-              resolve({ blob, contentType: 'image/png' });
-            } else {
-              reject(new Error('Failed to create PNG blob'));
-            }
-          },
-          'image/png'
-        );
-      } else if (format === 'tiff16') {
-        // Canvas 不支持 TIFF，使用 PNG 作为无损替代
-        canvas.toBlob(
-          blob => {
-            if (blob) {
-              resolve({ 
-                blob, 
-                contentType: 'image/png',
-                warning: 'TIFF16 not supported in CPU mode, using PNG as lossless alternative'
-              });
-            } else {
-              reject(new Error('Failed to create PNG blob (TIFF fallback)'));
-            }
-          },
-          'image/png'
-        );
-      } else {
-        reject(new Error(`Unsupported format: ${format}`));
-      }
-    } catch (e) {
-      reject(e);
+      signal?.throwIfAborted();
+      bitmap = await createImageBitmap(canvas);
+      signal?.throwIfAborted();
+      worker = new JpegEncoder();
+      const blob = await new Promise((resolve, reject) => {
+        cancel = () => reject(signal.reason);
+        signal?.addEventListener('abort', cancel, { once: true });
+        worker.onerror = () => reject(new Error('JPEG encoder unavailable'));
+        worker.onmessageerror = () => reject(new Error('JPEG encoder result unavailable'));
+        worker.onmessage = ({ data }) => data.error ? reject(new Error(data.error)) : resolve(data.blob);
+        worker.postMessage({ bitmap, quality }, [bitmap]);
+      });
+      return { blob, contentType: blob.type };
+    } catch (error) {
+      signal?.throwIfAborted();
+      console.warn('[CpuRenderService] Falling back to canvas JPEG encoder:', error.message);
+    } finally {
+      if (cancel) signal?.removeEventListener('abort', cancel);
+      worker?.terminate();
+      bitmap?.close();
     }
-  });
+  }
+  if (!['jpeg', 'png', 'tiff16'].includes(format)) throw new Error(`Unsupported format: ${format}`);
+  const contentType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, contentType, format === 'jpeg' ? quality : undefined));
+  if (!blob) throw new Error(`Failed to create ${contentType} blob`);
+  const result = { blob, contentType };
+  if (format === 'tiff16') result.warning = 'TIFF16 not supported in CPU mode, using PNG as lossless alternative';
+  return result;
 }
 
 // ============================================================================
@@ -286,26 +322,53 @@ export async function canvasToBlob(canvas, format = 'jpeg', quality = JPEG_QUALI
  * @param {Object} options - 渲染选项
  * @returns {Promise<{ok: boolean, blob?: Blob, error?: string, source: string}>}
  */
-export async function localCpuPreview({ imageUrl, params, maxWidth = PREVIEW_MAX_WIDTH }) {
+const previewSources = new WeakMap();
+
+export async function localCpuPreview({ imageUrl, params, maxWidth = PREVIEW_MAX_WIDTH, signal, autoOrient = false, sourceCacheKey, fineRawPreview = false }) {
   try {
     const startTime = performance.now();
     
     // 加载图片
-    const { canvas, width, height } = await loadImageToCanvas(imageUrl, maxWidth);
+    signal?.throwIfAborted();
+    const cached = sourceCacheKey && previewSources.get(sourceCacheKey);
+    const sameSource = cached && cached.imageUrl === imageUrl && cached.maxWidth === maxWidth &&
+      cached.autoOrient === autoOrient && cached.fineRawPreview === fineRawPreview;
+    let source = sameSource ? cached.source : null;
+    if (!source) {
+      source = await loadImageToCanvas(imageUrl, maxWidth, signal, { alpha: false, boundLongEdge: true, autoOrient, fineRawPreview });
+      signal?.throwIfAborted();
+      if (sourceCacheKey) {
+        // Retain only the scaled canvas, so the full-size HTMLImage can be released.
+        previewSources.set(sourceCacheKey, { imageUrl, maxWidth, autoOrient, fineRawPreview,
+          source: { canvas: source.canvas, decoderOffset: source.decoderOffset, supportsFastRawPreview: source.supportsFastRawPreview } });
+      }
+    }
+    let { canvas } = source;
+    const { decoderOffset } = source;
+    const hasRecipe = Object.keys(params || {}).length > 0;
+    if (sourceCacheKey && hasRecipe) {
+      canvas = document.createElement('canvas');
+      canvas.width = source.canvas.width;
+      canvas.height = source.canvas.height;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true, colorSpace: 'srgb', alpha: false });
+      ctx.drawImage(source.canvas, 0, 0);
+    }
 
     // 像素处理（异步分块，避免大图阻塞主线程）
-    await processCanvasWithRenderCoreAsync(canvas, params);
+    if (hasRecipe) await processCanvasWithRenderCoreAsync(canvas, params, { signal });
+    signal?.throwIfAborted();
 
     // 应用几何变换
-    const finalCanvas = applyGeometry(canvas, params);
+    const finalCanvas = applyGeometry(canvas, { ...params, rotationOffset: decoderOffset ?? params?.rotationOffset });
 
     // 转换为 Blob
-    const { blob } = await canvasToBlob(finalCanvas, 'jpeg', JPEG_QUALITY);
+    const { blob } = await canvasToBlob(finalCanvas, 'jpeg', JPEG_QUALITY, { background: true, signal });
+    signal?.throwIfAborted();
     
     const elapsed = performance.now() - startTime;
     if (process.env.NODE_ENV !== 'production') console.log(`[CpuRenderService] CPU preview completed in ${elapsed.toFixed(0)}ms`);
     
-    return { ok: true, blob, source: 'local-cpu' };
+    return { ok: true, blob, width: finalCanvas.width, height: finalCanvas.height, source: 'local-cpu', supportsFastRawPreview: !!source.supportsFastRawPreview };
   } catch (e) {
     console.error('[CpuRenderService] CPU preview failed:', e);
     return { ok: false, error: e.message || 'CPU preview failed', source: 'local-cpu' };
@@ -317,24 +380,29 @@ export async function localCpuPreview({ imageUrl, params, maxWidth = PREVIEW_MAX
  * @param {Object} options - 渲染选项
  * @returns {Promise<{ok: boolean, blob?: Blob, contentType?: string, error?: string, source: string, warning?: string}>}
  */
-export async function localCpuRender({ imageUrl, params, format = 'jpeg', maxWidth = null }) {
+export async function localCpuRender({ imageUrl, params, format = 'jpeg', maxWidth = null, quality = JPEG_HQ_QUALITY, signal, autoOrient = false, sourceResponse }) {
+  let canvas, finalCanvas;
   try {
     const startTime = performance.now();
     
     // 加载图片（不限制宽度以保持原始分辨率）
     // 如果 maxWidth 为 0，明确表示不限制宽度；否则使用传入值或默认限制
     const effectiveMaxWidth = (maxWidth === 0) ? 0 : (maxWidth || EXPORT_MAX_WIDTH);
-    const { canvas, width, height } = await loadImageToCanvas(imageUrl, effectiveMaxWidth);
+    const source = await loadImageToCanvas(imageUrl, effectiveMaxWidth, signal, { alpha: format !== 'jpeg', autoOrient, sourceResponse });
+    canvas = source.canvas;
 
     // 像素处理（异步分块，避免大图阻塞主线程）
-    await processCanvasWithRenderCoreAsync(canvas, params);
+    await processCanvasWithRenderCoreAsync(canvas, params, { signal });
+    signal?.throwIfAborted();
 
     // 应用几何变换
-    const finalCanvas = applyGeometry(canvas, params);
+    finalCanvas = applyGeometry(canvas, { ...params, rotationOffset: source.decoderOffset ?? params?.rotationOffset });
+    if (canvas !== finalCanvas) canvas.width = 0;
 
     // 转换为 Blob
-    const quality = format === 'jpeg' ? JPEG_HQ_QUALITY : undefined;
-    const { blob, contentType, warning } = await canvasToBlob(finalCanvas, format, quality);
+    const outputQuality = format === 'jpeg' ? quality : undefined;
+    const { blob, contentType, warning } = await canvasToBlob(finalCanvas, format, outputQuality, { background: true, signal });
+    signal?.throwIfAborted();
     
     const elapsed = performance.now() - startTime;
     if (process.env.NODE_ENV !== 'production') console.log(`[CpuRenderService] CPU render completed in ${elapsed.toFixed(0)}ms, size: ${(blob.size / 1024).toFixed(0)}KB`);
@@ -343,12 +411,17 @@ export async function localCpuRender({ imageUrl, params, format = 'jpeg', maxWid
       ok: true, 
       blob, 
       contentType, 
+      width: finalCanvas.width,
+      height: finalCanvas.height,
       source: 'local-cpu',
       ...(warning && { warning })
     };
   } catch (e) {
     console.error('[CpuRenderService] CPU render failed:', e);
     return { ok: false, error: e.message || 'CPU render failed', source: 'local-cpu' };
+  } finally {
+    if (finalCanvas) finalCanvas.width = 0;
+    else if (canvas) canvas.width = 0;
   }
 }
 
@@ -430,25 +503,15 @@ export async function localCpuExport({ photoId, imageUrl, params, format = 'jpeg
  * @param {string} sourceType - 源类型: 'original' | 'negative' | 'positive'
  * @returns {Promise<string|null>}
  */
-export async function getPhotoImageUrl(photoId, sourceType = 'original') {
+export async function getPhotoImageUrl(photoId, sourceType = 'original', signal) {
   try {
     const apiBase = getApiBase();
-    const res = await authFetch(`${apiBase}/api/photos/${photoId}`);
+    const session = getAuthSessionId();
+    const res = await authFetch(`${apiBase}/api/photos/single/${photoId}`, { signal });
     if (res.ok) {
       const photo = await res.json();
-      switch (sourceType) {
-        case 'positive':
-          return photo.positive_rel_path ? `${apiBase}/uploads/${photo.positive_rel_path}` : null;
-        case 'negative':
-          return photo.negative_rel_path ? `${apiBase}/uploads/${photo.negative_rel_path}` :
-                 photo.original_rel_path ? `${apiBase}/uploads/${photo.original_rel_path}` :
-                 photo.full_rel_path ? `${apiBase}/uploads/${photo.full_rel_path}` : null;
-        case 'original':
-        default:
-          return photo.original_rel_path ? `${apiBase}/uploads/${photo.original_rel_path}` :
-                 photo.negative_rel_path ? `${apiBase}/uploads/${photo.negative_rel_path}` :
-                 photo.full_rel_path ? `${apiBase}/uploads/${photo.full_rel_path}` : null;
-      }
+      if (photo.deleted_at || apiBase !== getApiBase() || session !== getAuthSessionId()) return null;
+      return buildUploadUrl(getStrictSourcePath(photo, sourceType).path);
     }
   } catch (e) {
     console.error('[CpuRenderService] Failed to get photo info:', e);

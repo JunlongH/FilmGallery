@@ -1,4 +1,6 @@
+import { manualLocationChanges } from '../api/rolls';
 // src/components/RollDetail.jsx
+import { refreshPhotoVisibility } from '../lib/photoVisibility';
 import React, { useState, useMemo, useCallback } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getRoll, getPhotos, getTags, setRollCover, deletePhoto, updateRoll, updatePhoto, buildUploadUrl, getFilms, getMetadataOptions } from '../api';
@@ -8,6 +10,7 @@ import ImageViewer from './common/LazyImageViewer';
 import RollHeader from './RollDetail/RollHeader';
 import RollToolbar from './RollDetail/RollToolbar';
 import PhotoItem from './PhotoItem';
+import AdaptivePhotoGrid from './AdaptivePhotoGrid';
 import TagEditModal from './TagEditModal';
 import ModalDialog from './ModalDialog';
 import LocationSelect from './LocationSelect.jsx';
@@ -32,6 +35,7 @@ export default function RollDetail() {
   const [selectedPhotoIndex, setSelectedPhotoIndex] = useState(null);
   const [isEditing, setIsEditing] = useState(false);
   const [editData, setEditData] = useState({});
+  const initialEditData = React.useRef({});
   const [editingTagsPhoto, setEditingTagsPhoto] = useState(null);
   const [viewMode, setViewMode] = useState('positive'); // 'positive' | 'negative'
   const [availableFilms, setAvailableFilms] = useState([]);
@@ -39,7 +43,7 @@ export default function RollDetail() {
   const [dialog, setDialog] = useState({ isOpen: false, type: 'alert', title: '', message: '', onConfirm: null });
   // Removed unused collapsible state
   const [multiSelect, setMultiSelect] = useState(false);
-  const [selectedPhotos, setSelectedPhotos] = useState([]);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [showBatchSidebar, setShowBatchSidebar] = useState(false);
   const [showRollSidebar, setShowRollSidebar] = useState(false);
   const [showContactSheet, setShowContactSheet] = useState(false);
@@ -74,14 +78,18 @@ export default function RollDetail() {
 
   const { data: roll } = useQuery({
     queryKey: ['roll', id],
-    queryFn: () => getRoll(id),
+    queryFn: ({ signal }) => getRoll(id, { signal }),
     ...getCacheStrategy('rolls'),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
 
   const { data: photos = [] } = useQuery({
     queryKey: ['rollPhotos', id],
-    queryFn: () => getPhotos(id),
+    queryFn: ({ signal }) => getPhotos(id, { signal }),
     ...getCacheStrategy('photos'),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
 
   const { data: allTags = [] } = useQuery({
@@ -96,10 +104,7 @@ export default function RollDetail() {
 
   const deletePhotoMutation = useMutation({
     mutationFn: deletePhoto,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['rollPhotos', id] });
-      queryClient.invalidateQueries({ queryKey: ['roll', id] });
-    }
+    onSuccess: () => refreshPhotoVisibility(queryClient)
   });
 
   const setCoverMutation = useMutation({
@@ -114,7 +119,7 @@ export default function RollDetail() {
 
   const updatePhotoMutation = useMutation({
     mutationFn: ({ photoId, data }) => updatePhoto(photoId, data),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['rollPhotos', id] })
+    onSuccess: (_result, { data }) => data.rating !== undefined ? refreshPhotoVisibility(queryClient, true) : queryClient.invalidateQueries({ queryKey: ['rollPhotos', id] })
   });
 
   function resolveFilmName(rollObj) {
@@ -163,20 +168,23 @@ export default function RollDetail() {
     }),
     [photos, viewMode]
   );
-  // O(1) 选中查找（原 selectedPhotos.some(...) 为 O(n×m)）
-  const selectedPhotoIds = useMemo(
-    () => new Set(selectedPhotos.map(sp => sp.id)),
-    [selectedPhotos]
-  );
+  const selectedPhotos = useMemo(() => photos.filter(photo => selectedIds.has(photo.id)), [photos, selectedIds]);
+  const hiddenSelectedCount = selectedPhotos.length - filteredPhotos.filter(photo => selectedIds.has(photo.id)).length;
 
-  // 稳定回调：配合 PhotoItem 的 React.memo 生效
   const handleToggleSelect = useCallback((photo) => {
-    setSelectedPhotos(prev =>
-      prev.some(sp => sp.id === photo.id)
-        ? prev.filter(sp => sp.id !== photo.id)
-        : [...prev, photo]
-    );
+    setSelectedIds(previous => {
+      const next = new Set(previous);
+      if (next.has(photo.id)) next.delete(photo.id);
+      else next.add(photo.id);
+      return next;
+    });
   }, []);
+
+  function changeView(mode) {
+    if (mode === viewMode) return;
+    setSelectedIds(new Set());
+    setViewMode(mode);
+  }
 
   const handleSelectPhoto = useCallback((idx) => {
     setSelectedPhotoIndex(idx);
@@ -200,10 +208,6 @@ export default function RollDetail() {
   async function onUpdatePhoto(photoId, data) {
     try {
       await updatePhotoMutation.mutateAsync({ photoId, data });
-      if (multiSelect) {
-        // update in local selectedPhotos if present
-        setSelectedPhotos(prev => prev.map(p => p.id === photoId ? { ...p, ...data } : p));
-      }
     } catch (err) {
       console.error(err);
     }
@@ -244,8 +248,7 @@ export default function RollDetail() {
     setBatchRenderCallback(() => callback);
     // 3. Open the first selected photo (or first photo) in ImageViewer
     if (multiSelect && selectedPhotos.length > 0) {
-      const firstId = selectedPhotos[0].id;
-      const index = photos.findIndex(p => p.id === firstId);
+      const index = filteredPhotos.findIndex(p => selectedIds.has(p.id));
       if (index !== -1) setSelectedPhotoIndex(index);
       else setSelectedPhotoIndex(0);
     } else {
@@ -265,7 +268,7 @@ export default function RollDetail() {
       setOptions({ cameras: [], lenses: [], photographers: [] });
     }
 
-    setEditData({
+    const initial = {
       title: roll.title || '',
       start_date: roll.start_date || '',
       end_date: roll.end_date || '',
@@ -278,8 +281,8 @@ export default function RollDetail() {
       develop_lab: roll.develop_lab || '',
       develop_process: roll.develop_process || '',
       develop_date: roll.develop_date || '',
-      purchase_cost: roll.purchase_cost || '',
-      develop_cost: roll.develop_cost || '',
+      purchase_cost: roll.purchase_cost ?? '',
+      develop_cost: roll.develop_cost ?? '',
       purchase_channel: roll.purchase_channel || '',
       develop_note: roll.develop_note || '',
       scanner_equip_id: roll.scanner_equip_id || null,
@@ -287,25 +290,32 @@ export default function RollDetail() {
       scan_software: roll.scan_software || '',
       scan_lab: roll.scan_lab || '',
       scan_date: roll.scan_date || '',
-      scan_cost: roll.scan_cost || '',
+      scan_cost: roll.scan_cost ?? '',
       scan_notes: roll.scan_notes || ''
-    });
+    };
+    initialEditData.current = initial;
+    setEditData(initial);
     setSelectedCamera(null); // reset camera selection
-    setSelectedLocations(Array.isArray(roll.locations) ? roll.locations.slice() : []);
+    initialLocations.current = Array.isArray(roll.locations) ? roll.locations.filter(l => l.is_manual !== 0) : [];
+    setSelectedLocations(initialLocations.current);
     setIsEditing(false);
     setShowRollSidebar(true);
   }
 
   const PROCESS_PRESETS = ['C-41', 'E-6', 'BW', 'ECN-2'];
+  const initialLocations = React.useRef([]);
   const [selectedLocations, setSelectedLocations] = useState([]);
 
   async function handleSaveEdit() {
     try {
+      const changed = Object.fromEntries(Object.entries(editData)
+        .filter(([key, value]) => String(value ?? '') !== String(initialEditData.current[key] ?? ''))
+        .map(([key, value]) => [key, value === '' ? null : value]));
       await updateRollMutation.mutateAsync({ 
         rollId: id, 
         data: { 
-          ...editData,
-          locations: selectedLocations.map(l => l.location_id)
+          ...changed,
+          ...manualLocationChanges(initialLocations.current, selectedLocations)
         }
       });
       setShowRollSidebar(false);
@@ -381,27 +391,26 @@ export default function RollDetail() {
       
       <RollToolbar 
         viewMode={viewMode}
-        onViewModeChange={setViewMode}
+        onViewModeChange={changeView}
         multiSelect={multiSelect}
         onMultiSelectChange={(val) => {
           setMultiSelect(val);
-          if (!val) setSelectedPhotos([]);
+          if (!val) setSelectedIds(new Set());
         }}
         selectedCount={selectedPhotos.length}
-        totalCount={photos ? photos.length : 0}
+        totalCount={photos.length}
+        visibleCount={filteredPhotos.length}
+        hiddenSelectedCount={hiddenSelectedCount}
         onUpload={() => setShowUploadModal(true)}
         onBatchRender={handleBatchRender}
         onBatchDownload={handleBatchDownload}
         onImportPositive={() => setShowImportPositiveModal(true)}
         onContactSheet={() => setShowContactSheet(true)}
         onEditSelected={() => setShowBatchSidebar(true)}
-        onSelectAll={() => setSelectedPhotos([...(photos || [])])}
-        onDeselectAll={() => setSelectedPhotos([])}
-        onInvertSelection={() => {
-          if (!photos) return;
-          const selectedIds = new Set(selectedPhotos.map(p => p.id));
-          setSelectedPhotos(photos.filter(p => !selectedIds.has(p.id)));
-        }}
+        onSelectAll={() => setSelectedIds(new Set(filteredPhotos.map(p => p.id)))}
+        onSelectRoll={() => setSelectedIds(new Set(photos.map(p => p.id)))}
+        onDeselectAll={() => setSelectedIds(new Set())}
+        onInvertSelection={() => setSelectedIds(new Set(filteredPhotos.filter(p => !selectedIds.has(p.id)).map(p => p.id)))}
       />
 
         {isEditing && (
@@ -419,7 +428,7 @@ export default function RollDetail() {
                return (
                  <div style={{ padding: '60px 0', textAlign: 'center', color: '#888' }}>
                    <p>No positive photos available.</p>
-                   <button className="btn btn-secondary" onClick={() => setViewMode('negative')}>
+                   <button className="btn btn-secondary" onClick={() => changeView('negative')}>
                      Switch to Negative View ({negativeCount} photos)
                    </button>
                  </div>
@@ -443,7 +452,7 @@ export default function RollDetail() {
                 {viewMode === 'positive' && negativeCount > 0 && (
                   <button 
                     className="primary-btn" 
-                    onClick={() => setViewMode('negative')}
+                    onClick={() => changeView('negative')}
                     style={{ fontSize: '14px', padding: '8px 16px' }}
                   >
                     Switch to Negative View ({negativeCount} photos)
@@ -453,7 +462,7 @@ export default function RollDetail() {
                 {viewMode === 'negative' && positiveCount > 0 && (
                   <button 
                     className="primary-btn" 
-                    onClick={() => setViewMode('positive')}
+                    onClick={() => changeView('positive')}
                     style={{ fontSize: '14px', padding: '8px 16px' }}
                   >
                     Switch to Positive View ({positiveCount} photos)
@@ -464,25 +473,23 @@ export default function RollDetail() {
           }
 
           return (
-            <div className="photo-grid">
-              {filteredPhotos.map((p, idx) => (
-                <PhotoItem
-                  key={p.id}
-                  p={p}
-                  index={idx}
-                  filmName={filmName}
-                  viewMode={viewMode}
-                  onSelect={handleSelectPhoto}
-                  onSetCover={onSetCover}
-                  onDeletePhoto={onDeletePhoto}
-                  onUpdatePhoto={onUpdatePhoto}
-                  onEditTags={handleEditTags}
-                  multiSelect={multiSelect}
-                  selected={selectedPhotoIds.has(p.id)}
-                  onToggleSelect={handleToggleSelect}
-                />
-              ))}
-            </div>
+            <AdaptivePhotoGrid imageVariant={viewMode} photos={filteredPhotos} renderPhoto={(p, idx) => (
+              <PhotoItem
+                key={p.id}
+                p={p}
+                index={idx}
+                filmName={filmName}
+                viewMode={viewMode}
+                onSelect={handleSelectPhoto}
+                onSetCover={onSetCover}
+                onDeletePhoto={onDeletePhoto}
+                onUpdatePhoto={onUpdatePhoto}
+                onEditTags={handleEditTags}
+                multiSelect={multiSelect}
+                selected={selectedIds.has(p.id)}
+                onToggleSelect={handleToggleSelect}
+              />
+            )} />
           );
         })()}
 
@@ -510,11 +517,7 @@ export default function RollDetail() {
 
         {selectedPhotoIndex !== null && (
           <ImageViewer
-            images={photos.filter(p => {
-              if (viewMode === 'positive') return !!p.full_rel_path || !!p.positive_rel_path;
-              if (viewMode === 'negative') return !!p.negative_rel_path;
-              return true;
-            })}
+            images={filteredPhotos}
             index={selectedPhotoIndex}
             viewMode={viewMode}
             onClose={() => { 
@@ -632,6 +635,15 @@ export default function RollDetail() {
             <section className="fg-sidepanel-section">
               <div className="fg-section-label">Development</div>
               <div className="fg-separator" />
+              {roll.linked_film_item_id != null && <p>Purchase and development changes are saved to the linked inventory item.</p>}
+              {Object.keys(roll.legacy_film_values || {}).length > 0 && (
+                <details>
+                  <summary>Previous roll values</summary>
+                  <dl>{Object.entries(roll.legacy_film_values).map(([key, value]) => (
+                    <React.Fragment key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd>{String(value)}</dd></React.Fragment>
+                  ))}</dl>
+                </details>
+              )}
               <div className="fg-sidepanel-groupGrid cols-2">
                 <input className="fg-input" placeholder="Lab" value={editData.develop_lab} onChange={e=>setEditData(d=>({...d, develop_lab:e.target.value}))} />
                 <div style={{ display:'flex', gap:8 }}>
@@ -642,8 +654,12 @@ export default function RollDetail() {
                   <input className="fg-input" placeholder="Custom" value={editData.develop_process||''} onChange={e=>setEditData(d=>({...d, develop_process:e.target.value}))} />
                 </div>
                 <input className="fg-input" type="date" placeholder="Develop Date" value={editData.develop_date} onChange={e=>setEditData(d=>({...d, develop_date:e.target.value}))} />
-                <input className="fg-input" type="number" placeholder="Purchase Cost" value={editData.purchase_cost} onChange={e=>setEditData(d=>({...d, purchase_cost:e.target.value}))} />
-                <input className="fg-input" type="number" placeholder="Develop Cost" value={editData.develop_cost} onChange={e=>setEditData(d=>({...d, develop_cost:e.target.value}))} />
+                <label>Purchase cost {roll.purchase_currency && `(${roll.purchase_currency})`}
+                  <input className="fg-input" type="number" step="0.01" value={editData.purchase_cost} onChange={e=>setEditData(d=>({...d, purchase_cost:e.target.value}))} />
+                </label>
+                <label>Development cost {roll.develop_currency && `(${roll.develop_currency})`}
+                  <input className="fg-input" type="number" step="0.01" value={editData.develop_cost} onChange={e=>setEditData(d=>({...d, develop_cost:e.target.value}))} />
+                </label>
                 <input className="fg-input" placeholder="Purchase Channel" value={editData.purchase_channel} onChange={e=>setEditData(d=>({...d, purchase_channel:e.target.value}))} />
                 <input className="fg-input" placeholder="Note" value={editData.develop_note} onChange={e=>setEditData(d=>({...d, develop_note:e.target.value}))} />
               </div>
@@ -723,10 +739,7 @@ export default function RollDetail() {
         onClose={() => setShowImportPositiveModal(false)}
         rollId={Number(id)}
         rollName={roll?.title || ''}
-        onComplete={() => {
-          queryClient.invalidateQueries({ queryKey: ['photos', id] });
-          setShowImportPositiveModal(false);
-        }}
+        onComplete={handleUploadComplete}
       />
 
       {/* RAW 文件导入向导 (保留作为高级选项) */}

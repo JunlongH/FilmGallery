@@ -25,6 +25,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 function readClientSrc(relPath) {
   return fs.readFileSync(path.join(__dirname, '..', 'client', 'src', relPath), 'utf-8');
@@ -51,6 +52,47 @@ describe('LibraryView — digital library fetch contracts', () => {
     // WHY: empty-state CTA must route users into the digital import flow,
     // not the film positive importer.
     expect(src).toMatch(/navigate\(['"]\/digital-import['"]\)/);
+  });
+
+  test('month facet selections retain their year in photo queries', () => {
+    const src = readClientSrc('components/digital/LibraryView.jsx');
+    // WHY: month facets are keyed as YYYY-MM. Sending only MM makes a click on
+    // January 2024 return January from every year in the library.
+    expect(src).toContain('buildLibraryDateFilters(yearsSel, monthsSel)');
+    expect(src).toContain('ym: dateFilters.ym');
+    expect(src).toContain('dateFilters.isEmpty');
+    expect(src).toContain('resetPages();'); // changing a facet clears selection and loaded pages
+  });
+
+  test('date filter builder preserves exact months and handles combined year/month constraints', () => {
+    const moduleUrl = require('url').pathToFileURL(path.join(__dirname, '..', 'client/src/lib/libraryDateFilters.mjs')).href;
+    const cases = [
+      [[], ['2024-01']],
+      [[], ['2023-01', '2024-01']],
+      [['2024', '2025'], ['2023-01', '2024-01', '2025-02']],
+      [['2025'], ['2024-01']],
+      [['2024', '2023', '2024'], []],
+    ];
+    const output = execFileSync(process.execPath, [
+      '--input-type=module', '-e',
+      `import { buildLibraryDateFilters } from ${JSON.stringify(moduleUrl)}; console.log(JSON.stringify(${JSON.stringify(cases)}.map(([years, months]) => { const result = buildLibraryDateFilters(years, months); return { year: result.year ?? null, ym: result.ym ?? null, isEmpty: result.isEmpty }; })));`,
+    ], { encoding: 'utf8' });
+    const results = JSON.parse(output);
+    expect(results[0]).toEqual({
+      year: null, ym: '2024-01', isEmpty: false,
+    });
+    expect(results[1]).toEqual({
+      year: null, ym: '2023-01,2024-01', isEmpty: false,
+    });
+    expect(results[2]).toEqual({
+      year: null, ym: '2024-01,2025-02', isEmpty: false,
+    });
+    expect(results[3]).toEqual({
+      year: null, ym: null, isEmpty: true,
+    });
+    expect(results[4]).toEqual({
+      year: '2023,2024', ym: null, isEmpty: false,
+    });
   });
 });
 
@@ -147,13 +189,13 @@ describe('DigitalDevelop — preview lifecycle (blob URL, abort, debounce)', () 
     const saveStart = src.indexOf('async function handleSave()');
     const saveEnd = src.indexOf('async function handleExport()', saveStart);
     const saveBody = src.substring(saveStart, saveEnd);
-    expect(saveBody).toMatch(/developSave\(photoId,\s*paramsRef\.current\)/);
+    expect(saveBody).toMatch(/developSave\(photoId,\s*paramsRef\.current,\s*\{ context: editing\.current, signal:/);
     // WHY: handleExport uses the export endpoint so the downloaded JPEG has
     // the full-res developed pixels (not the preview thumbnail).
     const exportStart = src.indexOf('async function handleExport()');
     const exportEnd = src.indexOf('async function handleSavePreset()', exportStart);
     const exportBody = src.substring(exportStart, exportEnd);
-    expect(exportBody).toMatch(/developExport\(photoId,\s*paramsRef\.current\)/);
+    expect(exportBody).toMatch(/developExport\(photoId,\s*paramsRef\.current,\s*\{ context: editing\.current, signal:/);
     expect(exportBody).toMatch(/URL\.createObjectURL\(blob\)/);
   });
 

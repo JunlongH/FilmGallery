@@ -1,310 +1,188 @@
-import React, { useContext, useMemo, useCallback } from 'react';
-import { View, FlatList, StyleSheet, TouchableOpacity, Dimensions } from 'react-native';
-import CachedImage from '../../components/CachedImage';
+import React, { useCallback, useContext, useLayoutEffect, useMemo, useState } from 'react';
+import { Platform, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { Switch } from 'react-native-paper';
+import { api } from '../../api/client';
+import PhotoRowList from '../../components/PhotoRowList';
+import GridCell from '../../components/digital/GridCell';
 import SkeletonBox from '../../components/SkeletonBox';
-import { spacing, radius } from '../../theme';
-import { Text, Surface, Divider, useTheme, Switch } from 'react-native-paper';
 import { Icon } from '../../components/ui';
 import { ApiContext } from '../../context/ApiContext';
-import { api } from '../../api/client';
-import { format } from 'date-fns';
-import { parseLocalDate } from '../../utils/date';
-import { getPhotoUrl } from '../../utils/urls';
 import { useApiQuery } from '../../hooks/useApiQuery';
 import { useT } from '../../i18n';
+import { useGalleryPalette } from '../../theme/gallery';
+import { parseLocalDate, toISODateString } from '../../utils/date';
+import { type PhotoPathSource } from '../../utils/urls';
+import { isFavoritePhoto } from '../../utils/photoFavorite';
 
-const numColumns = 3;
-const screenWidth = Dimensions.get('window').width;
-const tileSize = Math.floor((screenWidth - (spacing.sm * 2) - (numColumns * 2)) / numColumns);
+interface RollPhoto extends PhotoPathSource {
+  id: string | number;
+  frame_number?: string | number | null;
+  rating?: number;
+}
+
+const columns = 3;
+const gutter = 2;
+const inset = 8;
+const serif = Platform.select({ ios: 'Georgia', default: 'serif' });
 
 export default function RollDetailScreen({ route, navigation }: any) {
-  const theme = useTheme();
+  const palette = useGalleryPalette();
   const t = useT();
-  const { rollId } = route.params;
+  const { rollId, rollName } = route.params;
   const { baseUrl } = useContext(ApiContext);
-  const [expanded, setExpanded] = React.useState(false);
-  const [showNegatives, setShowNegatives] = React.useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [showNegatives, setShowNegatives] = useState(false);
+  const { width } = useWindowDimensions();
+  const tileSize = Math.floor((width - 2 * inset - (columns - 1) * gutter) / columns);
 
   const rollKey = baseUrl ? `roll:${rollId}@${baseUrl}` : null;
   const photosKey = baseUrl ? `rollPhotos:${rollId}@${baseUrl}` : null;
+  const rollQuery = useApiQuery<any>(rollKey, () => api.http.get(`/api/rolls/${rollId}`));
+  const photosQuery = useApiQuery<RollPhoto[]>(photosKey, () => api.http.get(`/api/rolls/${rollId}/photos`));
+  const roll = rollQuery.data;
+  const frames = useMemo(() => (photosQuery.data ?? []).map((photo, index) => {
+    const frame = String(photo.frame_number ?? '').trim() || String(index + 1);
+    return { photo, frame: /^\d$/.test(frame) ? frame.padStart(2, '0') : frame };
+  }), [photosQuery.data]);
+  const negatives = useMemo(() => frames.filter(({ photo }) => photo.negative_rel_path), [frames]);
+  const negativeOnly = showNegatives && negatives.length > 0;
+  const visibleFrames = negativeOnly ? negatives : frames;
 
-  const rollQuery = useApiQuery<any>(
-    rollKey,
-    () => api.http.get(`/api/rolls/${rollId}`),
-  );
-  const photosQuery = useApiQuery<any[]>(
-    photosKey,
-    () => api.http.get(`/api/rolls/${rollId}/photos`),
-  );
-  const roll = rollQuery.data ?? null;
-  const photos = useMemo(() => photosQuery.data ?? [], [photosQuery.data]);
-  const loading = rollQuery.loading && photosQuery.loading;
+  const visiblePhotos = useMemo(() => visibleFrames.map(item => item.photo), [visibleFrames]);
 
   const refresh = useCallback(() => {
     rollQuery.refresh();
     photosQuery.refresh();
   }, [rollQuery.refresh, photosQuery.refresh]);
-
-  // Header refresh button
-  React.useLayoutEffect(() => {
+  const refreshLabel = t('common.refresh');
+  useLayoutEffect(() => {
     navigation.setOptions({
+      headerStyle: { backgroundColor: palette.background },
+      headerTintColor: palette.text,
+      headerTitleStyle: { fontSize: 16, fontWeight: '500' },
+      headerShadowVisible: false,
       headerRight: () => (
-        <TouchableOpacity
-          style={{ marginRight: 16, padding: 4 }}
-          onPress={refresh}
-        >
-          <Icon name="refresh-cw" size={20} color={theme.colors.primary} />
+        <TouchableOpacity style={styles.headerButton} onPress={refresh}
+          accessibilityRole="button" accessibilityLabel={refreshLabel}>
+          <Icon name="refresh-cw" size={19} color={palette.secondary} />
         </TouchableOpacity>
       ),
     });
-  }, [navigation, theme, refresh]);
+  }, [navigation, palette, refresh, refreshLabel]);
 
-  const hasNegatives = useMemo(() => photos.some((p: any) => p.negative_rel_path), [photos]);
-
-  const visiblePhotos = useMemo(
-    () => (showNegatives ? photos.filter((p: any) => p.negative_rel_path) : photos),
-    [photos, showNegatives],
-  );
-
-  const renderHeader = () => {
-    if (!roll) return null;
-    return (
-      <Surface style={[styles.headerSurface, { backgroundColor: theme.colors.surface }]} elevation={1}>
-        <View style={styles.headerContent}>
-          <View style={styles.headerTopRow}>
-            <Text style={[styles.title, { color: theme.colors.onSurface }]}>{roll.title || t('home.rollFallback', { id: roll.id })}</Text>
-            <View style={styles.headerActions}>
-                {hasNegatives && (
-                    <View style={styles.toggleRow}>
-                        <Text style={[styles.toggleLabel, { color: theme.colors.onSurfaceVariant }]}>{t('roll.negatives')}</Text>
-                        <Switch
-                            value={showNegatives}
-                            onValueChange={setShowNegatives}
-                            color={theme.colors.primary}
-                            style={{ transform: [{ scaleX: 0.8 }, { scaleY: 0.8 }] }}
-                        />
-                    </View>
-                )}
-                <TouchableOpacity
-                  style={{ padding: 8 }}
-                  onPress={() => setExpanded(prev => !prev)}
-                  accessibilityLabel={expanded ? t('roll.collapse') : t('roll.expand')}
-                >
-                  <Icon
-                    name={expanded ? 'chevron-up' : 'chevron-down'}
-                    size={24}
-                    color={theme.colors.onSurfaceVariant}
-                  />
-                </TouchableOpacity>
-            </View>
-          </View>
-
-          <Text style={[styles.date, { color: theme.colors.onSurfaceVariant }]}>
-            {roll.start_date ? format(parseLocalDate(roll.start_date)!, 'MMMM d, yyyy') : t('common.noDate')}
-            {roll.end_date ? ` - ${format(parseLocalDate(roll.end_date)!, 'MMMM d, yyyy')}` : ''}
-          </Text>
-
-          {expanded && (
-            <>
-              <Divider style={styles.divider} />
-
-              <View style={styles.metaRow}>
-                <View style={styles.metaItem}>
-                  <Text style={[styles.metaLabel, { color: theme.colors.onSurfaceVariant }]}>{t('roll.camera')}</Text>
-                  <Text style={[styles.metaValue, { color: theme.colors.onSurface }]}>{roll.display_camera || '-'}</Text>
-                </View>
-                <View style={styles.metaItem}>
-                  <Text style={[styles.metaLabel, { color: theme.colors.onSurfaceVariant }]}>{t('roll.lens')}</Text>
-                  <Text style={[styles.metaValue, { color: theme.colors.onSurface }]}>{roll.display_lens || '-'}</Text>
-                </View>
-              </View>
-
-              <View style={styles.metaRow}>
-                <View style={styles.metaItem}>
-                  <Text style={[styles.metaLabel, { color: theme.colors.onSurfaceVariant }]}>{t('roll.filmStock')}</Text>
-                  <Text style={[styles.metaValue, { color: theme.colors.onSurface }]}>{roll.film_name_joined || roll.film_type || '-'}</Text>
-                </View>
-                <View style={styles.metaItem}>
-                  <Text style={[styles.metaLabel, { color: theme.colors.onSurfaceVariant }]}>ISO</Text>
-                  <Text style={[styles.metaValue, { color: theme.colors.onSurface }]}>{roll.film_iso_joined || roll.iso || '-'}</Text>
-                </View>
-              </View>
-
-              {roll.notes ? (
-                <View style={styles.notesContainer}>
-                  <Text style={[styles.metaLabel, { color: theme.colors.onSurfaceVariant }]}>{t('roll.notes')}</Text>
-                  <Text style={[styles.notesText, { color: theme.colors.onSurface }]}>{roll.notes}</Text>
-                </View>
-              ) : null}
-            </>
-          )}
+  const camera = roll?.display_camera || roll?.camera_equip_name || roll?.camera;
+  const film = roll?.film_name_joined || roll?.film_type;
+  const dateRange = [roll?.start_date, roll?.end_date]
+    .map(parseLocalDate).filter((date): date is Date => date !== null).map(toISODateString);
+  const metadata = [
+    [t('roll.camera'), camera],
+    [t('roll.filmStock'), film],
+    [t('roll.lens'), roll?.display_lens || roll?.lens_equip_name || roll?.lens],
+    ['ISO', roll?.film_iso_joined || roll?.iso],
+    [t('shot.date'), [...new Set(dateRange)].join(' – ')],
+    [t('roll.notes'), roll?.notes],
+  ].filter(([, value]) => value != null && value !== '');
+  const hasError = Boolean(!baseUrl || rollQuery.error || photosQuery.error);
+  const refreshFailed = Boolean(rollQuery.refreshError || photosQuery.refreshError);
+  const header = (
+    <View style={styles.header}>
+      <Text accessibilityRole="header" style={[styles.title, { color: palette.text }]}>
+        {roll?.title || rollName || t('home.rollFallback', { id: rollId })}
+      </Text>
+      {metadata.length > 0 && (
+        <View style={styles.summaryRow}>
+          <Text style={[styles.subtitle, { color: palette.secondary }]}>{[camera, film].filter(Boolean).join(' · ')}</Text>
+          <TouchableOpacity onPress={() => setExpanded(value => !value)} style={styles.detailsButton}
+            accessibilityRole="button" accessibilityState={{ expanded }}
+            accessibilityLabel={expanded ? t('roll.collapse') : t('roll.expand')}>
+            <Text style={[styles.controlText, { color: palette.accent }]}>{t('roll.details')}</Text>
+            <Icon name={expanded ? 'chevron-up' : 'chevron-down'} size={16} color={palette.accent} />
+          </TouchableOpacity>
         </View>
-      </Surface>
-    );
-  };
-
-  const renderItem = ({ item, index }: any) => {
-    let uri;
-    if (showNegatives && item.negative_rel_path) {
-        uri = getPhotoUrl(baseUrl, item, 'negative');
-    } else {
-        uri = getPhotoUrl(baseUrl, item, 'thumb');
-    }
-
-    return (
-      <TouchableOpacity
-        onPress={() => navigation.navigate('PhotoView', {
-            photo: item,
-            rollId: rollId,
-            viewMode: showNegatives ? 'negative' : 'positive',
-            photosKey,
-            initialIndex: index,
-        })}
-        activeOpacity={0.8}
-      >
-        <CachedImage
-          uri={uri || ""}
-          style={styles.thumbnail}
-          contentFit="cover"
-        />
-        {item.rating === 1 && (
-          <View style={styles.favoriteBadge}>
-            <Icon name="heart" size={12} color="#fff" fill="#fff" />
-          </View>
-        )}
-      </TouchableOpacity>
-    );
-  };
-
-  if (loading) {
-    return (
-      <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
-        <View style={styles.skeletonGrid}>
-          {Array.from({ length: 9 }).map((_, i) => (
-            <SkeletonBox key={i} width={tileSize} height={tileSize} style={styles.skeletonTile} />
+      )}
+      {expanded && metadata.length > 0 && (
+        <View style={[styles.details, { backgroundColor: palette.mutedSurface }]}>
+          {metadata.map(([label, value]) => (
+            <View key={label} style={styles.detailRow}>
+              <Text style={[styles.detailLabel, { color: palette.secondary }]}>{label}</Text>
+              <Text selectable style={[styles.detailValue, { color: palette.text }]}>{value}</Text>
+            </View>
           ))}
         </View>
+      )}
+      {(hasError || refreshFailed) && (
+        <TouchableOpacity onPress={refresh} accessibilityRole="button" style={styles.notice}>
+          <Text style={{ color: palette.secondary }}>{t(hasError ? 'home.error' : 'gallery.refreshFailed')}</Text>
+          <Text style={[styles.controlText, { color: palette.accent }]}>{t('common.retry')}</Text>
+        </TouchableOpacity>
+      )}
+      <View style={[styles.toolbar, { borderColor: palette.border }]}>
+        {photosQuery.data !== undefined && (
+          <Text style={[styles.count, { color: palette.text }]}>{t('common.photosCount', { count: visibleFrames.length })}</Text>
+        )}
+        {negatives.length > 0 && (
+          <View style={styles.toggleRow}>
+            <Text style={{ color: palette.secondary }}>{t('roll.negatives')}</Text>
+            <Switch value={negativeOnly} onValueChange={setShowNegatives} color={palette.accent}
+              accessibilityLabel={t('roll.negatives')} />
+          </View>
+        )}
       </View>
-    );
-  }
+    </View>
+  );
 
   return (
-    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
-      <FlatList
-        data={visiblePhotos}
-        renderItem={renderItem}
-        keyExtractor={item => item.id.toString()}
-        numColumns={numColumns}
-        contentContainerStyle={styles.list}
-        ListHeaderComponent={renderHeader}
-        columnWrapperStyle={styles.columnWrapper}
-        initialNumToRender={12}
-        windowSize={7}
-        maxToRenderPerBatch={12}
-        removeClippedSubviews={true}
-      />
-    </View>
+    <PhotoRowList
+      key={JSON.stringify([rollId, baseUrl, negativeOnly])}
+      photos={visiblePhotos}
+      baseUrl={baseUrl}
+      negative={negativeOnly}
+      ListHeaderComponent={header}
+      ListEmptyComponent={baseUrl && photosQuery.loading ? (
+        <View style={styles.skeletonGrid}>
+          {Array.from({ length: 9 }, (_, index) => (
+            <SkeletonBox key={index} width={tileSize} height={tileSize} style={styles.skeleton} />
+          ))}
+        </View>
+      ) : !hasError ? <Text style={[styles.empty, { color: palette.secondary }]}>{t('overview.emptyTitle')}</Text> : null}
+      renderPhoto={(photo, index, width, height, reportImageSize, nativeID) => {
+        const frame = visibleFrames[index].frame;
+        return <GridCell nativeID={nativeID} reportImageSize={reportImageSize} photo={photo} baseUrl={baseUrl} width={width} height={height}
+          negative={negativeOnly} label={t('roll.frame', { frame })}
+          onPress={() => navigation.navigate('PhotoView', {
+            photo, rollId, photosKey, initialIndex: index, negativeOnly,
+            viewMode: negativeOnly ? 'negative' : 'positive',
+          })}>
+          <View style={styles.frameBadge}><Text style={styles.frameNumber}>{frame}</Text></View>
+          {isFavoritePhoto(photo) && (
+            <View style={styles.favoriteBadge}><Icon name="heart" size={12} color="#fff" fill="#fff" /></View>
+          )}
+        </GridCell>;
+      }}
+    />
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-  },
-  list: {
-    paddingBottom: spacing.xl,
-  },
-  columnWrapper: {
-    paddingHorizontal: spacing.sm,
-    marginBottom: spacing.xs,
-    gap: spacing.xs,
-  },
-  headerSurface: {
-    marginBottom: spacing.md,
-    borderBottomLeftRadius: radius.lg,
-    borderBottomRightRadius: radius.lg,
-  },
-  headerContent: {
-    padding: spacing.lg,
-  },
-  headerTopRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-  },
-  headerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginRight: 4,
-  },
-  toggleLabel: {
-    fontSize: 12,
-    marginRight: 4,
-  },
-  title: {
-    fontSize: 24,
-    fontWeight: 'bold' as const,
-    flex: 1,
-    marginRight: spacing.md,
-  },
-  date: {
-    fontSize: 14,
-    marginTop: 4,
-    marginBottom: spacing.sm,
-  },
-  divider: {
-    marginVertical: spacing.md,
-  },
-  metaRow: {
-    flexDirection: 'row',
-    marginBottom: spacing.sm,
-  },
-  metaItem: {
-    flex: 1,
-  },
-  metaLabel: {
-    fontSize: 11,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-    marginBottom: 2,
-  },
-  metaValue: {
-    fontSize: 15,
-    fontWeight: '500' as const,
-  },
-  notesContainer: {
-    marginTop: spacing.sm,
-  },
-  notesText: {
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  thumbnail: {
-    width: tileSize,
-    height: tileSize,
-    borderRadius: radius.sm,
-  },
-  favoriteBadge: {
-    position: 'absolute',
-    bottom: 4,
-    right: 4,
-    backgroundColor: 'rgba(0,0,0,0.3)',
-    borderRadius: 10,
-    padding: 2,
-  },
-  skeletonGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    paddingHorizontal: spacing.sm,
-    paddingTop: spacing.md,
-  },
-  skeletonTile: {
-    marginRight: spacing.xs,
-    marginBottom: spacing.xs,
-    borderRadius: radius.sm,
-  },
+  headerButton: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  header: { paddingHorizontal: 14, paddingTop: 4 },
+  title: { fontFamily: serif, fontWeight: '500', fontSize: 26, marginBottom: 4 },
+  summaryRow: { flexDirection: 'row', gap: 8, alignItems: 'center', paddingBottom: 4 },
+  subtitle: { flex: 1, fontFamily: serif, fontSize: 15 },
+  detailsButton: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 4 },
+  controlText: { fontSize: 14, fontWeight: '500' },
+  details: { borderRadius: 6, padding: 12, gap: 8, marginBottom: 10 },
+  detailRow: { flexDirection: 'row', alignItems: 'baseline', gap: 12 },
+  detailLabel: { minWidth: 52, maxWidth: '40%', fontSize: 13 },
+  detailValue: { flex: 1, fontSize: 14 },
+  notice: { minHeight: 44, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  toolbar: { minHeight: 46, borderTopWidth: StyleSheet.hairlineWidth, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  count: { fontSize: 14, fontVariant: ['tabular-nums'] },
+  toggleRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  frameBadge: { position: 'absolute', top: 4, left: 4, backgroundColor: 'rgba(0,0,0,0.55)', paddingHorizontal: 4, paddingVertical: 1, borderRadius: 2 },
+  frameNumber: { fontSize: 12, color: '#fff', fontVariant: ['tabular-nums'] },
+  favoriteBadge: { position: 'absolute', bottom: 4, right: 4, backgroundColor: 'rgba(0,0,0,0.55)', borderRadius: 10, padding: 3 },
+  skeletonGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: gutter },
+  skeleton: { borderRadius: 0 },
+  empty: { textAlign: 'center', padding: 24 },
 });

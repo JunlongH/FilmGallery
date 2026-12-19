@@ -69,10 +69,10 @@ const DEFAULT_HSL_PARAMS = {
  * @returns {[number, number, number]} [H (0-360), S (0-1), L (0-1)]
  */
 function rgbToHsl(r, g, b) {
-  r /= 255;
-  g /= 255;
-  b /= 255;
-  
+  return rgbUnitToHsl(r / 255, g / 255, b / 255);
+}
+
+function rgbUnitToHsl(r, g, b) {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const l = (max + min) / 2;
@@ -109,12 +109,16 @@ function rgbToHsl(r, g, b) {
  * @returns {[number, number, number]} [R, G, B] (0-255)
  */
 function hslToRgb(h, s, l) {
+  return hslToRgbFloat(h, s, l).map(value => Math.round(value * 255));
+}
+
+// Normalized sRGB for the float pipeline and the split-toning tint colors.
+function hslToRgbFloat(h, s, l) {
   h = ((h % 360) + 360) % 360; // 确保 h 在 0-360
   h /= 360;
   
   if (s === 0) {
-    const gray = Math.round(l * 255);
-    return [gray, gray, gray];
+    return [l, l, l];
   }
   
   const hue2rgb = (p, q, t) => {
@@ -133,11 +137,7 @@ function hslToRgb(h, s, l) {
   const g = hue2rgb(p, q, h);
   const b = hue2rgb(p, q, h - 1/3);
   
-  return [
-    Math.round(r * 255),
-    Math.round(g * 255),
-    Math.round(b * 255),
-  ];
+  return [r, g, b];
 }
 
 // ============================================================================
@@ -192,9 +192,18 @@ function applyHSL(r, g, b, hslParams = {}) {
     return [r, g, b];
   }
   
-  // 转换到 HSL
-  let [h, s, l] = rgbToHsl(r, g, b);
+  const adjusted = adjustHsl(rgbToHsl(r, g, b), hslParams);
+  return adjusted ? hslToRgb(...adjusted) : [r, g, b];
+}
 
+/** Adjust normalized sRGB without quantizing the resulting color. */
+function applyHSLFloat(r, g, b, hslParams) {
+  if (!hslParams) return [r, g, b];
+  const adjusted = adjustHsl(rgbUnitToHsl(r, g, b), hslParams, true);
+  return adjusted ? hslToRgbFloat(...adjusted) : [r, g, b];
+}
+
+function adjustHsl([h, s, l], hslParams, includeNeutralChannels = false) {
   // 计算各通道的调整
   let hueAdjust = 0;
   let satAdjust = 0;
@@ -202,7 +211,7 @@ function applyHSL(r, g, b, hslParams = {}) {
   let totalWeight = 0;
 
   for (const [channelKey, channel] of HSL_CHANNELS_ENTRIES) {
-    const params = hslParams[channelKey];
+    const params = hslParams[channelKey] || (includeNeutralChannels && DEFAULT_HSL_PARAMS[channelKey]);
     if (!params) continue;
 
     const weight = calculateChannelWeight(h, channel);
@@ -210,24 +219,13 @@ function applyHSL(r, g, b, hslParams = {}) {
 
     totalWeight += weight;
 
-    // 色相偏移 (-180 to 180)
-    if (params.hue !== 0) {
-      hueAdjust += params.hue * weight;
-    }
-
-    // 饱和度 (-100 to 100)
-    if (params.saturation !== 0) {
-      satAdjust += (params.saturation / 100) * weight;
-    }
-
-    // 明度 (-100 to 100)
-    if (params.luminance !== 0) {
-      lumAdjust += (params.luminance / 100) * weight;
-    }
+    hueAdjust += (params.hue ?? 0) * weight;
+    satAdjust += ((params.saturation ?? 0) / 100) * weight;
+    lumAdjust += ((params.luminance ?? 0) / 100) * weight;
   }
 
   if (totalWeight <= 0) {
-    return [r, g, b];
+    return null;
   }
 
   // P2-1: 归一化权重 — 除以 max(1, totalWeight)
@@ -268,8 +266,7 @@ function applyHSL(r, g, b, hslParams = {}) {
     l = Math.max(0, Math.min(1, l + linearDelta + (asymDelta - linearDelta) * satRamp));
   }
 
-  // 转回 RGB
-  return hslToRgb(h, s, l);
+  return [h, s, l];
 }
 
 /**
@@ -429,9 +426,11 @@ module.exports = {
   // 颜色转换
   rgbToHsl,
   hslToRgb,
+  hslToRgbFloat,
   
   // HSL 调整
   applyHSL,
+  applyHSLFloat,
   applyHSLToArray,
   isDefaultHSL,
   

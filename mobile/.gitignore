@@ -4,7 +4,6 @@ node_modules/
 .expo-shared/
 npm-debug.log*
 yarn.lock
-package-lock.json
 
 # Expo/Metro caches
 .cache/

@@ -1,5 +1,5 @@
 const db = require('../../db');
-const { runAsync, allAsync } = require('../../utils/db-helpers');
+const { runAsync, allAsync, withTransaction } = require('../../utils/db-helpers');
 const PreparedStmt = require('../../utils/prepared-statements');
 const { isValidLatLng } = require('@filmgallery/shared/mapUtils');
 
@@ -10,6 +10,13 @@ function assertStatus(status) {
   if (!VALID_STATUSES.includes(status)) {
     throw new Error(`Invalid film item status: ${status}`);
   }
+}
+
+function currencyCode(value) {
+  if (value == null || value === '') return null;
+  const currency = String(value).trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) throw new Error('Currency must be a three-letter code');
+  return currency;
 }
 
 async function createFilmItemsFromPurchase(batch) {
@@ -40,8 +47,7 @@ async function createFilmItemsFromPurchase(batch) {
 
   const createdItems = [];
 
-  await runAsync('BEGIN');
-  try {
+  return withTransaction(async () => {
     for (const row of items) {
       const film_id = Number(row.film_id);
       const quantity = Number(row.quantity || 0);
@@ -65,7 +71,7 @@ async function createFilmItemsFromPurchase(batch) {
             purchase_vendor || null,
             purchase_order_id || null,
             unit_price,
-            purchase_currency || null,
+            currencyCode(purchase_currency),
             purchase_date || null,
             row.expiry_date || null,
             row.batch_number || null,
@@ -77,12 +83,8 @@ async function createFilmItemsFromPurchase(batch) {
       }
     }
 
-    await runAsync('COMMIT');
     return createdItems;
-  } catch (e) {
-    try { await runAsync('ROLLBACK'); } catch {}
-    throw e;
-  }
+  });
 }
 
 async function listFilmItems(filters = {}) {
@@ -148,7 +150,7 @@ async function updateFilmItem(id, patch) {
     'purchase_channel', 'purchase_vendor', 'purchase_order_id',
     'purchase_price', 'purchase_currency', 'purchase_date',
     'expiry_date', 'batch_number', 'purchase_shipping_share', 'purchase_note',
-    'develop_lab', 'develop_process', 'develop_price', 'develop_shipping',
+    'develop_lab', 'develop_process', 'develop_price', 'develop_shipping', 'develop_currency',
     'develop_date', 'develop_channel', 'develop_note', 'scan_date',
     'loaded_camera', 'camera_equip_id', 'loaded_at', 'shot_at', 'sent_to_lab_at', 'developed_at', 'archived_at',
     'loaded_date', 'finished_date',
@@ -177,16 +179,27 @@ async function updateFilmItem(id, patch) {
         }
       }
       sets.push(`${key} = ?`);
-      params.push(patch[key]);
+      params.push(key === 'purchase_currency' || key === 'develop_currency' ? currencyCode(patch[key]) : patch[key]);
     }
   }
 
   if (!sets.length) return;
 
+  const changingLogs = Object.prototype.hasOwnProperty.call(patch, 'shot_logs');
+  if (changingLogs && !Object.prototype.hasOwnProperty.call(patch, 'shot_logs_expected')) {
+    const err = new Error('Shot logs have changed or this client needs an update. Reload before saving.');
+    err.status = 409;
+    throw err;
+  }
   sets.push('updated_at = CURRENT_TIMESTAMP');
   params.push(id);
-
-  await runAsync(`UPDATE film_items SET ${sets.join(', ')} WHERE id = ?`, params);
+  if (changingLogs) params.push(patch.shot_logs_expected);
+  const result = await runAsync(`UPDATE film_items SET ${sets.join(', ')} WHERE id = ?${changingLogs ? ' AND shot_logs IS ?' : ''}`, params);
+  if (changingLogs && !result.changes) {
+    const err = new Error('Shot logs changed. Reload before saving.');
+    err.status = 409;
+    throw err;
+  }
 }
 
 async function softDeleteFilmItem(id) {

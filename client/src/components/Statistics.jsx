@@ -279,6 +279,14 @@ export default function Statistics({ workspace = 'film', view = 'stats' }) {
       ) : (
         <div className="space-y-8 w-full min-w-0">
            {/* Spending Content - Equal width cards */}
+           {costs?.byCurrency?.some(row => row.currency !== 'CNY' && (row.purchase || row.develop)) && (
+             <div>
+               <p>Spending by recorded currency. The yuan charts include amounts with no currency recorded.</p>
+               {costs.byCurrency.filter(row => row.purchase || row.develop).map(row => (
+                 <div key={row.currency || 'unspecified'}>{row.currency || 'Unspecified'} · {formatStat(row.purchase + row.develop)}</div>
+               ))}
+             </div>
+           )}
            <div style={{
              display: 'grid',
              gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',

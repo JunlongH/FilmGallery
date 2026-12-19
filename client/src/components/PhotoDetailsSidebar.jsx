@@ -21,7 +21,7 @@ const FIELD_GROUPS = {
   caption: ['caption'],
   tags: ['tags'],
   time: ['date_taken', 'time_taken'],
-  equipment: ['camera', 'lens', 'camera_equip_id', 'lens_equip_id', 'photographer'],
+  equipment: ['camera', 'lens', 'camera_equip_id', 'lens_equip_id', 'photographer', 'camera_mode', 'lens_mode', 'photographer_mode'],
   params: ['aperture', 'shutter_speed', 'iso', 'focal_length'],
   location: ['location_id', 'country', 'city', 'detail_location', 'latitude', 'longitude'],
   scanning: ['scanner_equip_id', 'scan_resolution', 'scan_software', 'scan_lab', 'scan_date', 'scan_cost', 'scan_notes'],
@@ -29,6 +29,21 @@ const FIELD_GROUPS = {
 };
 
 const ALL_FIELDS = Object.values(FIELD_GROUPS).flat();
+
+const metadataFields = ['camera', 'lens', 'photographer'];
+
+function metadataEditorValues(photo, roll, field) {
+  const source = photo?.[`${field}_metadata_source`];
+  const filmRoll = photo?.source_type === 'digital' ? null : roll;
+  const hasProjection = photo && `effective_${field}` in photo;
+  const raw = photo?.[`raw_${field}`] !== undefined ? photo[`raw_${field}`] : photo?.[field];
+  const rawId = photo?.[`raw_${field}_equip_id`] !== undefined ? photo[`raw_${field}_equip_id`] : photo?.[`${field}_equip_id`];
+  const mode = source === 'unknown' ? 'unknown'
+    : (hasProjection ? source?.startsWith('photo_') : (raw || rawId)) ? 'set' : 'inherit';
+  const value = hasProjection ? photo[`effective_${field}`] : raw || filmRoll?.[field];
+  const id = hasProjection ? photo[`effective_${field}_equip_id`] : rawId || (!raw && filmRoll?.[`${field}_equip_id`]);
+  return { mode, value: value || '', id: id || null };
+}
 
 export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSaved }) {
   const isBatch = Array.isArray(photos) && photos.length > 0;
@@ -45,6 +60,7 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
   
   // Dirty fields tracking
   const [dirtyFields, setDirtyFields] = useState(new Set());
+  const [saveError, setSaveError] = useState(null);
 
   // Use refs to avoid object-reference-trap: base and roll objects change reference
   // on every React Query background refetch, which would wipe unsaved edits
@@ -54,16 +70,18 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
   rollRef.current = roll;
 
   // Form States
-  const baseDt = splitDateTime(base?.date_taken);
+  const baseDt = splitDateTime(base?.effective_date_taken ?? base?.date_taken);
   const [dateTaken, setDateTaken] = useState(baseDt.date);
-  const [timeTaken, setTimeTaken] = useState(base?.time_taken || baseDt.time);
+  const [timeTaken, setTimeTaken] = useState(base?.effective_time_taken !== undefined ? base.effective_time_taken || '' : base?.time_taken || baseDt.time);
   
-  const [camera, setCamera] = useState(base?.camera || roll?.camera || '');
-  const [lens, setLens] = useState(base?.lens || roll?.lens || '');
-  const [cameraEquipId, setCameraEquipId] = useState(base?.camera_equip_id || roll?.camera_equip_id || null);
-  const [lensEquipId, setLensEquipId] = useState(base?.lens_equip_id || roll?.lens_equip_id || null);
+  const [camera, setCamera] = useState(() => metadataEditorValues(base, roll, 'camera').value);
+  const [lens, setLens] = useState(() => metadataEditorValues(base, roll, 'lens').value);
+  const [cameraEquipId, setCameraEquipId] = useState(() => metadataEditorValues(base, roll, 'camera').id);
+  const [lensEquipId, setLensEquipId] = useState(() => metadataEditorValues(base, roll, 'lens').id);
+  const [metadataModes, setMetadataModes] = useState(() =>
+    Object.fromEntries(metadataFields.map(field => [field, metadataEditorValues(base, roll, field).mode])));
   const [selectedCamera, setSelectedCamera] = useState(null);
-  const [photographer, setPhotographer] = useState(base?.photographer || roll?.photographer || '');
+  const [photographer, setPhotographer] = useState(() => metadataEditorValues(base, roll, 'photographer').value);
   
   const [aperture, setAperture] = useState(base?.aperture != null ? base.aperture : '');
   const [shutterSpeed, setShutterSpeed] = useState(base?.shutter_speed || '');
@@ -99,6 +117,19 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
 
   const [options, setOptions] = useState({ cameras: [], lenses: [], photographers: [] });
 
+  const resetMetadata = (nextPhoto, nextRoll) => {
+    const cameraValue = metadataEditorValues(nextPhoto, nextRoll, 'camera');
+    const lensValue = metadataEditorValues(nextPhoto, nextRoll, 'lens');
+    const authorValue = metadataEditorValues(nextPhoto, nextRoll, 'photographer');
+    setCamera(cameraValue.value);
+    setCameraEquipId(cameraValue.id);
+    setSelectedCamera(null);
+    setLens(lensValue.value);
+    setLensEquipId(lensValue.id);
+    setPhotographer(authorValue.value);
+    setMetadataModes({ camera: cameraValue.mode, lens: lensValue.mode, photographer: authorValue.mode });
+  };
+
   // Load metadata options for autocomplete
   useEffect(() => {
     getMetadataOptions()
@@ -118,14 +149,10 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
     // Reset dirty fields when switching base photo
     setDirtyFields(new Set());
 
-    const dt = splitDateTime(currentBase.date_taken);
+    const dt = splitDateTime(currentBase.effective_date_taken ?? currentBase.date_taken);
     setDateTaken(dt.date);
-    setTimeTaken(currentBase.time_taken || dt.time);
-    setCamera(currentBase.camera || currentRoll?.camera || '');
-    setLens(currentBase.lens || currentRoll?.lens || '');
-    setCameraEquipId(currentBase.camera_equip_id || currentRoll?.camera_equip_id || null);
-    setLensEquipId(currentBase.lens_equip_id || currentRoll?.lens_equip_id || null);
-    setPhotographer(currentBase.photographer || currentRoll?.photographer || '');
+    setTimeTaken(currentBase.effective_time_taken !== undefined ? currentBase.effective_time_taken || '' : currentBase.time_taken || dt.time);
+    resetMetadata(currentBase, currentRoll);
     setAperture(currentBase.aperture != null ? currentBase.aperture : '');
     setShutterSpeed(currentBase.shutter_speed || '');
     setIso(currentBase.iso != null ? currentBase.iso : '');
@@ -160,6 +187,39 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
       return next;
     });
   };
+
+  const selectMetadataMode = (field, mode) => {
+    if (mode !== 'set') {
+      const useDefault = mode === 'inherit';
+      if (field === 'camera') {
+        setCameraEquipId(useDefault && !isDigital ? roll?.camera_equip_id || null : null);
+        setCamera(useDefault ? (isDigital ? [base?.source_make, base?.source_model].filter(Boolean).join(' ') : roll?.camera || '') : '');
+        setSelectedCamera(null);
+      } else if (field === 'lens') {
+        setLensEquipId(useDefault && !isDigital ? roll?.lens_equip_id || null : null);
+        setLens(useDefault ? (isDigital ? base?.source_lens : roll?.lens) || '' : '');
+      } else {
+        setPhotographer(useDefault ? (isDigital ? base?.source_artist : roll?.photographer) || '' : '');
+      }
+    }
+    changeMetadataMode(field, mode);
+  };
+
+  const changeMetadataMode = (field, mode) => {
+    setMetadataModes(prev => ({ ...prev, [field]: mode }));
+    const fields = [field, `${field}_mode`];
+    if (field !== 'photographer') fields.push(`${field}_equip_id`);
+    markDirty(fields);
+  };
+
+  const modeSelect = field => (
+    <select aria-label={`${field} source`} value={metadataModes[field]} className="fg-input"
+      onChange={event => selectMetadataMode(field, event.target.value)}>
+      <option value="set">Photo override</option>
+      <option value="inherit">{isDigital ? 'Use original metadata' : 'Use roll default'}</option>
+      <option value="unknown">Unknown</option>
+    </select>
+  );
 
   const isSectionDirty = (sectionName) => {
     const sectionFields = FIELD_GROUPS[sectionName];
@@ -234,6 +294,9 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
       case 'detail_location': return detailLocation || null;
       case 'latitude': return location.latitude ?? null;
       case 'longitude': return location.longitude ?? null;
+      case 'camera_mode': return metadataModes.camera;
+      case 'lens_mode': return metadataModes.lens;
+      case 'photographer_mode': return metadataModes.photographer;
       case 'camera': return camera || null;
       case 'lens': return lens || null;
       case 'camera_equip_id': return cameraEquipId || null;
@@ -269,6 +332,21 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
       }
     });
 
+    setSaveError(null);
+    const emptyOverride = metadataFields.find(field =>
+      payload[`${field}_mode`] === 'set' && !payload[field]?.trim() && !payload[`${field}_equip_id`]);
+    if (emptyOverride) {
+      setSaveError(`Enter a value for ${emptyOverride}, select a default, or choose Unknown.`);
+      return;
+    }
+    const savedFields = Object.keys(payload);
+    metadataFields.forEach(field => {
+      if (payload[`${field}_mode`] && payload[`${field}_mode`] !== 'set') {
+        delete payload[field];
+        delete payload[`${field}_equip_id`];
+      }
+    });
+
     if (Object.keys(payload).length === 0) {
       return; // Nothing to save
     }
@@ -292,7 +370,7 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
       // Cleanup saved fields from dirty state
       setDirtyFields(prev => {
         const next = new Set(prev);
-        Object.keys(payload).forEach(f => next.delete(f));
+        savedFields.forEach(f => next.delete(f));
         return next;
       });
 
@@ -306,6 +384,7 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
         onSaved && onSaved(payload); 
       }
     } catch (e) {
+      setSaveError(e.message);
       console.error('Batch/Single save failed', e);
       // Don't close on error
     }
@@ -365,6 +444,8 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
         <h3 className="fg-sidepanel-title">{isBatch ? `Batch Editing (${photos.length})` : 'Photo Details'}</h3>
         <button className="fg-sidepanel-close" onClick={handleClose} aria-label="Close sidebar">×</button>
       </header>
+
+      {saveError && <p role="alert" className="fg-sidepanel-section">{saveError}</p>}
 
       {/* --- ALBUMS SECTION (digital only) --- */}
       {!isBatch && isDigital && photoAlbums.length > 0 && (
@@ -435,33 +516,38 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
         <div className="fg-sidepanel-groupGrid cols-2">
           <div className="fg-field">
             <label className="fg-label">Camera</label>
+            {modeSelect('camera')}
             <EquipmentSelector
               type="camera"
               mode={isDigital ? 'digital' : 'film'}
-              value={cameraEquipId}
+              value={metadataModes.camera === 'unknown' ? null : cameraEquipId}
               onChange={(id, item) => {
                 setCameraEquipId(id);
                 setSelectedCamera(item);
-                setCamera(item ? `${item.brand} ${item.model}` : '');
+                setCamera(item?.name || [item?.brand, item?.model].filter(Boolean).join(' '));
 
-                const dirtyList = ['camera_equip_id', 'camera'];
+                changeMetadataMode('camera', item ? 'set' : 'inherit');
                 // If camera has fixed lens, clear lens selection
                 if (item?.has_fixed_lens) {
                   setLensEquipId(null);
                   setLens(item.fixed_lens_focal_length ? `${item.fixed_lens_focal_length}mm f/${item.fixed_lens_max_aperture || '?'}` : 'Fixed');
-                  dirtyList.push('lens_equip_id', 'lens');
+                  changeMetadataMode('lens', 'inherit');
                 }
-                markDirty(dirtyList);
+
               }}
               placeholder={roll?.camera ? `Default: ${roll.camera}` : 'Select camera...'}
             />
-            {!cameraEquipId && camera && (
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">EXIF: {camera}</p>
+            {metadataModes.camera === 'set' && !cameraEquipId ? (
+              <input className="fg-input" aria-label="Camera description" value={camera}
+                onChange={e => { setCamera(e.target.value); changeMetadataMode('camera', 'set'); }} />
+            ) : metadataModes.camera === 'inherit' && !cameraEquipId && camera && !dirtyFields.has('camera_mode') && (
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">{camera}</p>
             )}
           </div>
           <div className="fg-field">
             <label className="fg-label">Lens</label>
-            {selectedCamera?.has_fixed_lens ? (
+            {modeSelect('lens')}
+            {selectedCamera?.has_fixed_lens && metadataModes.lens !== 'unknown' ? (
               <div className="fg-input" style={{ background: '#f5f5f5', cursor: 'not-allowed', color: '#666', display: 'flex', alignItems: 'center' }}>
                 Fixed: {selectedCamera.fixed_lens_focal_length ? `${selectedCamera.fixed_lens_focal_length}mm` : 'Built-in'} 
                 {selectedCamera.fixed_lens_max_aperture ? ` f/${selectedCamera.fixed_lens_max_aperture}` : ''}
@@ -470,31 +556,35 @@ export default function PhotoDetailsSidebar({ photo, photos, roll, onClose, onSa
               <EquipmentSelector
                 type="lens"
                 mode={isDigital ? 'digital' : 'film'}
-                value={lensEquipId}
+                value={metadataModes.lens === 'unknown' ? null : lensEquipId}
                 cameraId={cameraEquipId}
                 onChange={(id, item) => {
                   setLensEquipId(id);
-                  setLens(item ? `${item.brand} ${item.model}` : '');
-                  markDirty(['lens_equip_id', 'lens']);
+                  setLens(item?.name || [item?.brand, item?.model].filter(Boolean).join(' '));
+                  changeMetadataMode('lens', item ? 'set' : 'inherit');
                 }}
                 placeholder={roll?.lens ? `Default: ${roll.lens}` : 'Select lens...'}
               />
             )}
-            {!lensEquipId && lens && !selectedCamera?.has_fixed_lens && (
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">EXIF: {lens}</p>
+            {metadataModes.lens === 'set' && !lensEquipId ? (
+              <input className="fg-input" aria-label="Lens description" value={lens}
+                onChange={e => { setLens(e.target.value); changeMetadataMode('lens', 'set'); }} />
+            ) : metadataModes.lens === 'inherit' && !lensEquipId && lens && !dirtyFields.has('lens_mode') && (
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">{lens}</p>
             )}
           </div>
         </div>
         <div className="fg-sidepanel-groupGrid cols-1" style={{ marginTop: 8 }}>
           <div className="fg-field">
             <label className="fg-label">Photographer</label>
+            {modeSelect('photographer')}
             <input 
               className="fg-input" 
               type="text" 
               list="photographer-options"
               placeholder={roll?.photographer ? `Default: ${roll.photographer}` : 'e.g. Xiaoming'} 
-              value={photographer} 
-              onChange={e=>{ setPhotographer(e.target.value); markDirty('photographer'); }} 
+              value={metadataModes.photographer === 'unknown' ? '' : photographer}
+              onChange={e=>{ setPhotographer(e.target.value); changeMetadataMode('photographer', e.target.value ? 'set' : 'inherit'); }}
             />
             <datalist id="photographer-options">
               {(options.photographers || []).map((p, i) => <option key={i} value={p} />)}

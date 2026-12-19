@@ -32,6 +32,7 @@ export default function RemoteFileBrowser({
   mode = 'directory', // 'directory' | 'file' | 'both'
   fileFilter = null,  // 文件扩展名过滤，如 ['jpg', 'jpeg', 'tif']
   title = '选择路径',
+  purpose = null,
   initialPath = null
 }) {
   const [roots, setRoots] = useState([]);
@@ -49,7 +50,8 @@ export default function RemoteFileBrowser({
     setError(null);
     try {
       const apiBase = getApiBase();
-      const res = await authFetch(`${apiBase}/api/filesystem/roots`);
+      const query = purpose ? '?' + new URLSearchParams({ purpose }) : '';
+      const res = await authFetch(`${apiBase}/api/filesystem/roots${query}`);
       const data = await res.json();
       if (data.ok) {
         setRoots(data.roots || []);
@@ -65,7 +67,7 @@ export default function RemoteFileBrowser({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [purpose]);
 
   // 浏览指定目录
   const browsePath = useCallback(async (targetPath) => {
@@ -74,6 +76,8 @@ export default function RemoteFileBrowser({
     setSelectedItem(null);
     try {
       const params = new URLSearchParams({ path: targetPath });
+      if (purpose) params.set('purpose', purpose);
+      if (mode === 'directory') params.set('showFiles', 'false');
       if (mode === 'file' && fileFilter) {
         params.set('filter', fileFilter.join(','));
       }
@@ -95,7 +99,7 @@ export default function RemoteFileBrowser({
     } finally {
       setLoading(false);
     }
-  }, [mode, fileFilter]);
+  }, [mode, fileFilter, purpose]);
 
   // 初始化
   useEffect(() => {
@@ -310,7 +314,7 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    zIndex: 10000
+    zIndex: 10001
   },
   modal: {
     background: '#1e1e1e',

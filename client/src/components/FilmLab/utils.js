@@ -1,3 +1,22 @@
+export function sizePreviewCanvas(canvas, width, height) {
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+}
+
+export function readHistogramSample(canvas, scratch, cropRect = null) {
+  const size = 256;
+  sizePreviewCanvas(scratch, size, size);
+  const ctx = scratch.getContext('2d', { willReadFrequently: true });
+  const { width, height } = canvas;
+  const x = cropRect ? Math.max(0, Math.floor(cropRect.x * width)) : 0;
+  const y = cropRect ? Math.max(0, Math.floor(cropRect.y * height)) : 0;
+  const right = cropRect ? Math.min(width, Math.floor((cropRect.x + cropRect.w) * width)) : width;
+  const bottom = cropRect ? Math.min(height, Math.floor((cropRect.y + cropRect.h) * height)) : height;
+  ctx.clearRect(0, 0, size, size);
+  ctx.drawImage(canvas, x, y, Math.max(1, right - x), Math.max(1, bottom - y), 0, 0, size, size);
+  return ctx.getImageData(0, 0, size, size).data;
+}
+
 // Monotone Cubic Spline Interpolation
 export const createSpline = (xs, ys) => {
   const n = xs.length;
@@ -272,68 +291,4 @@ export function isRectValid(rect, imgW, imgH, angleDeg) {
          checkPoint(rect.x + rect.w, rect.y + rect.h);
 }
 
-// Parse EXIF Orientation from ArrayBuffer (Supports JPEG and TIFF)
-export function getExifOrientation(buffer) {
-  const view = new DataView(buffer);
-  if (view.byteLength < 2) return -1;
-
-  // Check for JPEG
-  if (view.getUint16(0, false) === 0xFFD8) {
-    const length = view.byteLength;
-    let offset = 2;
-    while (offset < length) {
-      if (view.byteLength < offset + 2) return -1;
-      const marker = view.getUint16(offset, false);
-      offset += 2;
-      if (marker === 0xFFE1) {
-        if (view.byteLength < offset + 14) return -1;
-        if (view.getUint32(offset + 2, false) !== 0x45786966) return -1;
-        const little = view.getUint16(offset + 8, false) === 0x4949;
-        offset += 8;
-        const firstIFDOffset = view.getUint32(offset + 4, little);
-        if (firstIFDOffset < 8) return -1;
-        
-        const tagsStart = offset + firstIFDOffset;
-        if (view.byteLength < tagsStart + 2) return -1;
-        const tags = view.getUint16(tagsStart, little);
-        
-        for (let i = 0; i < tags; i++) {
-          const entryOffset = tagsStart + 2 + (i * 12);
-          if (view.byteLength < entryOffset + 12) return -1;
-          if (view.getUint16(entryOffset, little) === 0x0112) {
-            return view.getUint16(entryOffset + 8, little);
-          }
-        }
-      } else if ((marker & 0xFF00) !== 0xFF00) break;
-      else {
-        if (view.byteLength < offset + 2) return -1;
-        offset += view.getUint16(offset, false);
-      }
-    }
-  }
-  // Check for TIFF
-  else {
-    const marker = view.getUint16(0, false);
-    if (marker === 0x4949 || marker === 0x4D4D) {
-      const little = marker === 0x4949;
-      if (view.byteLength < 8) return -1;
-      if (view.getUint16(2, little) !== 0x002A) return -1;
-      const firstIFDOffset = view.getUint32(4, little);
-      if (firstIFDOffset < 8) return -1;
-
-      let offset = firstIFDOffset;
-      if (view.byteLength < offset + 2) return -1;
-      const tags = view.getUint16(offset, little);
-
-      for (let i = 0; i < tags; i++) {
-        const entryOffset = offset + 2 + (i * 12);
-        if (view.byteLength < entryOffset + 12) return -1;
-        const tag = view.getUint16(entryOffset, little);
-        if (tag === 0x0112) { // Orientation
-          return view.getUint16(entryOffset + 8, little);
-        }
-      }
-    }
-  }
-  return -1;
-}
+export { getExifOrientation } from '@filmgallery/shared';

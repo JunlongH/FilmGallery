@@ -372,6 +372,7 @@ export default function ShotLogModal({ item, isOpen, onClose, onUpdated }) {
   const fileInputRef = useRef(null);
   // Ref to track item object without triggering effect re-runs
   const itemRef = useRef(item);
+  const originalShotLogsRef = useRef(null);
   // Stash EntryEditModal's current editData when opening the picker so we can
   // compute the picker's initialValue. Cleared on confirm/cancel.
   const editModalDataRef = useRef(null);
@@ -588,11 +589,13 @@ export default function ShotLogModal({ item, isOpen, onClose, onUpdated }) {
 
   useEffect(() => {
     const currentItem = itemRef.current;
+    originalShotLogsRef.current = currentItem?.shot_logs ?? null;
     if (currentItem && currentItem.shot_logs) {
       try {
         const parsed = JSON.parse(currentItem.shot_logs);
         if (Array.isArray(parsed)) {
           const normalized = parsed.map(entry => ({
+            ...entry,
             date: entry.date,
             shot_time: entry.shot_time || '',
             count: Number(entry.count || entry.shots || 0) || 0,
@@ -894,7 +897,7 @@ export default function ShotLogModal({ item, isOpen, onClose, onUpdated }) {
   const handleSave = async () => {
     setLoading(true);
     try {
-      const res = await updateFilmItem(item.id, { shot_logs: JSON.stringify(logs) });
+      const res = await updateFilmItem(item.id, { shot_logs: JSON.stringify(logs), shot_logs_expected: originalShotLogsRef.current });
       if (!res.ok) throw new Error(res.error || 'Update failed');
 
       if (onUpdated) await onUpdated();

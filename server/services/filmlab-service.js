@@ -134,8 +134,9 @@ async function buildPipeline(inputPath, params = {}, options = {}) {
 
   const base = sharp(input, { failOn: 'none' });
   const meta = await base.metadata();
-  const srcW = meta.width || 0;
-  const srcH = meta.height || 0;
+  const swapAxes = options.autoOrient && [5, 6, 7, 8].includes(meta.orientation);
+  const srcW = (swapAxes ? meta.height : meta.width) || 0;
+  const srcH = (swapAxes ? meta.width : meta.height) || 0;
 
   const totalRotation = (((rotation || 0) + (orientation || 0)) % 360 + 360) % 360;
   const rad = (totalRotation * Math.PI) / 180;
@@ -148,12 +149,14 @@ async function buildPipeline(inputPath, params = {}, options = {}) {
   const targetW = Math.max(1, Math.round(rotatedW * scale));
   const targetH = Math.max(1, Math.round(rotatedH * scale));
 
-  let img = sharp(input, { failOn: 'none' });
+  let img = sharp(input, { failOn: 'none', ignoreIcc: options.ignoreIcc === true });
 
+  if (options.autoOrient) img = img.autoOrient();
   if (totalRotation !== 0) img = img.rotate(totalRotation);
 
   if (scale !== 1) {
-    img = img.resize({ width: targetW, fit: 'inside', withoutEnlargement: true });
+    // Match the crop grid exactly, including JPEG decoders that round a scaled edge down.
+    img = img.resize({ width: targetW, height: targetH, fit: 'fill' });
   }
 
   if (cropRect && typeof cropRect === 'object') {

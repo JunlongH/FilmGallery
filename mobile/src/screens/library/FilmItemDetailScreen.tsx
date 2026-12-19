@@ -166,12 +166,12 @@ export default function FilmItemDetailScreen({ route, navigation }: any) {
       {error ? <HelperText type="error" visible>{error}</HelperText> : null}
 
       {/* Compact header info */}
-      <View style={styles.headerRow}>
+      <View style={[styles.headerRow, { borderColor: theme.colors.outlineVariant }]}>
         <View style={{ flex: 1 }}>
           <Text variant="titleMedium" numberOfLines={1}>
             {filmName || t('title.filmRolls')} (#{item.id})
           </Text>
-          <Text variant="bodySmall" numberOfLines={1}>
+          <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} numberOfLines={1}>
             {t(('status.' + item.status) as any)}
             {item.expiry_date ? ` • ${t('inventory.expiry', { date: item.expiry_date })}` : ''}
           </Text>
@@ -513,7 +513,7 @@ const styles = StyleSheet.create({
   content: { padding: spacing.lg, paddingBottom: spacing.xl },
   input: { marginBottom: spacing.sm },
   buttonRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: spacing.md },
-  headerRow: { flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md },
+  headerRow: { borderBottomWidth: StyleSheet.hairlineWidth, paddingBottom: spacing.md, flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md },
   actionsBox: { paddingVertical: spacing.sm },
   actionRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   actionColumn: { flexDirection: 'column', gap: 8 },

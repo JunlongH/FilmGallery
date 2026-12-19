@@ -27,7 +27,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       # Install system deps that the postinstall chain needs (libraw-dev for
@@ -42,11 +42,14 @@ jobs:
       # nondeterministically inside the postinstall hook; explicit steps give
       # clearer logs and avoid npm lifecycle env quirks.
       - name: Install root dependencies
-        run: npm install --legacy-peer-deps --ignore-scripts
+        run: npm ci --legacy-peer-deps --ignore-scripts
       - name: Install client dependencies
-        run: cd client && npm install --legacy-peer-deps
+        run: cd client && npm ci --legacy-peer-deps
       - name: Install server dependencies
-        run: cd server && npm install --legacy-peer-deps
+        run: cd server && npm ci --legacy-peer-deps
+
+      - name: Test Pi UI planner
+        run: npm --prefix server run test:pi-ui
 
       - name: Lint (errors fail, warnings report)
         run: npm run lint
@@ -83,16 +86,15 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          # NOTE: mobile/package-lock.json is gitignored by repo convention, so
-          # we cannot key the npm cache off it. npm install resolves fresh each
-          # run. (Revisit if mobile ever commits its lockfile.)
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
 
       # mobile is intentionally NOT in the root postinstall chain (root only
       # bootstraps client + server), so install explicitly here. postinstall
       # runs patch-package (react-native-zeroconf android build.gradle bump).
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Typecheck (tsc --noEmit)
         run: npm run typecheck
@@ -106,3 +108,57 @@ jobs:
       # extension resolution works. Takes ~90s.
       - name: Metro bundle (expo export)
         run: npx expo export --platform android --output-dir /tmp/mobile-export
+
+  watch:
+    name: Watch (typecheck + core tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: watch-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: watch-app/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test -- --runInBand
+
+  desktop-interaction:
+    name: Desktop (setup and login interaction)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --legacy-peer-deps
+      - run: npm install --no-save --package-lock=false --ignore-scripts --legacy-peer-deps playwright@1.56.1
+      - run: npx playwright install --with-deps chromium
+      - name: Exercise setup and login
+        run: |
+          npm run start -- --host 127.0.0.1 --port 3000 --strictPort > /tmp/filmgallery-vite.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" || true' EXIT
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/ >/dev/null && break; sleep 1; done
+          node desktop-interaction-smoke.cjs
+
+  nas-persistence:
+    name: NAS (container persistence)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build NAS image
+        run: docker build -f docker/Dockerfile -t filmgallery/server:ci .
+      - name: Check backup restore validation
+        run: python3 docker/tests/test-restore-library.py
+      - name: Exercise independent offline backup and restore
+        run: python3 docker/tests/test-backup-roundtrip.py --image-version ci
+      - name: Exercise library reinstall and 1000-photo crash recovery
+        run: python3 docker/tests/test-library-persistence.py --image-version ci --sizes-mib 0 1

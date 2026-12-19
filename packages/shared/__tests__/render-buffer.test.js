@@ -105,6 +105,20 @@ describe('renderBuffer — determinism + bit-stability', () => {
 });
 
 describe('renderBuffer — 8-bit vs 16-bit input parity', () => {
+  test.each([
+    [8, [81, 203, 195], [33, 251, 209], [8436, 64451, 53675]],
+    [16, [57320, 60648, 63655], [249, 253, 241], [64064, 64955, 62009]],
+  ])('%i-bit saturation keeps fractional values until final output rounding', (bits, input, jpeg, tiff) => {
+    const is16bit = bits === 16;
+    const pixels = (is16bit ? solidBuffer16 : solidBuffer)(1, 1, 3, input);
+    const output = renderBuffer(pixels, {
+      width: 1, height: 1, channels: 3, is16bit, wantTiff16: true,
+      params: { saturation: 32, contrast: 21, temp: 14, shadows: 12 },
+    });
+    expect([...output.jpeg8]).toEqual(jpeg);
+    expect([0, 2, 4].map(offset => output.tiff16.readUInt16LE(offset))).toEqual(tiff);
+  });
+
   test('16-bit input with same normalized color produces same 8-bit output (±1 LSB)', () => {
     // 8-bit (128,64,200) is the same chroma as 16-bit (32896,16448,51200).
     const out8 = renderBuffer(solidBuffer(2, 2, 3, [128, 64, 200]), {

@@ -78,7 +78,50 @@ export interface DevelopParams {
   crop?: CropParams;
 }
 
+export type PhotoMetadataSource =
+  | 'photo_equipment' | 'photo_text' | 'roll_equipment' | 'roll_text'
+  | 'source_exif' | 'fixed_lens' | 'unknown';
+
 export interface Photo extends BaseEntity {
+  camera?: string | null;
+  lens?: string | null;
+  photographer?: string | null;
+  camera_equip_id?: number | null;
+  lens_equip_id?: number | null;
+  raw_camera?: string | null;
+  raw_lens?: string | null;
+  raw_photographer?: string | null;
+  raw_camera_equip_id?: number | null;
+  raw_lens_equip_id?: number | null;
+  effective_camera?: string | null;
+  effective_lens?: string | null;
+  effective_photographer?: string | null;
+  effective_camera_equip_id?: number | null;
+  effective_lens_equip_id?: number | null;
+  camera_metadata_source?: PhotoMetadataSource | null;
+  lens_metadata_source?: PhotoMetadataSource | null;
+  photographer_metadata_source?: PhotoMetadataSource | null;
+  effective_date_taken?: string | null;
+  effective_time_taken?: string | null;
+  taken_at?: string | null;
+  time_taken?: string | null;
+  capture_offset?: string | null;
+  capture_subseconds?: string | null;
+  source_make?: string | null;
+  source_model?: string | null;
+  source_lens?: string | null;
+  source_artist?: string | null;
+  source_software?: string | null;
+  caption?: string | null;
+  copyright?: string | null;
+  flash_state?: number | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  altitude?: number | null;
+  country?: string | null;
+  city?: string | null;
+  detail_location?: string | null;
+  file_size?: number | null;
   roll_id?: number;
   filename?: string;
   path?: string;

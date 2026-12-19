@@ -17,6 +17,7 @@ const {
   BLOCKED_PATHS,
   isPathBlocked,
   isPathAllowed,
+  isRenderExportPath,
   isPathConfined,
   isOpenMode,
 } = require('../path-security');
@@ -109,4 +110,30 @@ describe('isPathConfined — traversal / escape protection', () => {
     expect(isPathConfined(ROOT, null)).toBe(false);
     expect(isPathConfined(ROOT, '')).toBe(false); // empty target treated as invalid
   });
+});
+
+test('render destinations exclude library files and aliases but allow configured export directories', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fg-render-roots-'));
+  const old = { ...process.env };
+  try {
+    const data = path.join(root, 'library');
+    const uploads = path.join(data, 'uploads');
+    const exports = path.join(data, 'exports');
+    const external = path.join(root, 'external');
+    for (const dir of [uploads, exports, external]) fs.mkdirSync(dir, { recursive: true });
+    Object.assign(process.env, { DATA_ROOT: data, SERVER_MODE: 'nas', ALLOWED_BROWSE_PATHS: root });
+    delete process.env.UPLOADS_ROOT;
+    fs.symlinkSync(uploads, path.join(external, 'alias'), 'junction');
+    expect(isRenderExportPath(data)).toBe(false);
+    expect(isRenderExportPath(uploads)).toBe(false);
+    expect(isRenderExportPath(path.join(external, 'alias'))).toBe(false);
+    expect(isRenderExportPath(external)).toBe(true);
+    expect(isRenderExportPath(exports)).toBe(true);
+  } finally {
+    process.env = old;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

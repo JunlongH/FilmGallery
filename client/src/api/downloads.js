@@ -96,3 +96,7 @@ export async function getImportProgress(jobId) {
 export async function cancelImport(jobId) {
   return postJson(`/api/import/${jobId}/cancel`, {});
 }
+
+export function retryImport(jobId) {
+  return postJson(`/api/import/${jobId}/retry`, {});
+}

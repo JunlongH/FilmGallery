@@ -12,6 +12,7 @@
 const {
   getCapabilities,
   setDigitalAvailabilityProbe,
+  isComputeRoute,
 } = require('../serverCapabilities');
 
 const ORIGINAL_SERVER_MODE = process.env.SERVER_MODE;
@@ -51,6 +52,10 @@ describe('getCapabilities().capabilities.digital — RAW-decoder probe', () => {
     setDigitalAvailabilityProbe(() => true);
     expect(getCapabilities().capabilities.digital).toBe(false);
     expect(getCapabilities().capabilities.compute).toBe(false);
+    expect(getCapabilities().capabilities.jpegImport).toBe(true);
+    expect(isComputeRoute('/api/digital/import/preview')).toBe(false);
+    expect(isComputeRoute('/api/raw/decode')).toBe(true);
+    expect(isComputeRoute('/api/filmlab/process')).toBe(true);
   });
 
   test('setDigitalAvailabilityProbe(null) unregisters the probe', () => {

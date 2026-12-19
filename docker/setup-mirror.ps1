@@ -67,10 +67,10 @@ Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Yellow
 Write-Host "  1. Restart Docker Desktop"
 Write-Host "  2. Wait for Docker to be ready (icon turns green)"
-Write-Host "  3. Run: .\build-image.ps1 -UseMirror"
+Write-Host "  3. Run: .\build-image.ps1"
 Write-Host ""
 Write-Host "Or use China mirror Dockerfile directly:"
-Write-Host "  .\build-image.ps1 1.9.1 -UseMirror"
+Write-Host "  .\build-image.ps1 -Version z4pro-local"
 Write-Host ""
 
 # Ask to restart Docker

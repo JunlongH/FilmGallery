@@ -7,13 +7,13 @@
  * 
  * @module components/map/PhotoMap
  */
-import React, { useMemo, useCallback, useEffect, useState, useRef } from 'react';
+import React, { lazy, Suspense, useMemo, useCallback, useEffect, useState, useRef } from 'react';
 import { MapContainer, TileLayer, useMap, useMapEvents } from 'react-leaflet';
 import MarkerClusterGroup from 'react-leaflet-cluster';
 import L from 'leaflet';
 import PhotoMarker from './PhotoMarker';
 import MapPhotoPreview from './MapPhotoPreview';
-import PhotoGlobe from './PhotoGlobe';
+
 import useGeoPhotos from '../../hooks/useGeoPhotos';
 import { useTheme } from '../../providers';
 import { resolveThumbUrl } from '../../utils/thumbResolver';
@@ -28,6 +28,8 @@ import 'leaflet/dist/leaflet.css';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
 import markerIcon from 'leaflet/dist/images/marker-icon.png';
 import markerShadow from 'leaflet/dist/images/marker-shadow.png';
+
+const PhotoGlobe = lazy(() => import('./PhotoGlobe'));
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
   iconRetinaUrl: markerIcon2x,
@@ -520,13 +522,15 @@ export default function PhotoMap({ filters, onPhotoClick, selectedPhoto, mode })
 
       {/* 3D Globe View */}
       {viewMode === 'globe' && geoPhotos.length > 0 && (
-        <PhotoGlobe
-          photos={geoPhotos}
-          onPhotoClick={handleMarkerClick}
-          onZoomIn={handleZoomToFlat}
-          width={dimensions.width}
-          height={dimensions.height}
-        />
+        <Suspense fallback={<div role="status">正在加载地球视图…</div>}>
+          <PhotoGlobe
+            photos={geoPhotos}
+            onPhotoClick={handleMarkerClick}
+            onZoomIn={handleZoomToFlat}
+            width={dimensions.width}
+            height={dimensions.height}
+          />
+        </Suspense>
       )}
 
       {/* Flat Map View */}

@@ -3,7 +3,7 @@ import { View, Text, StyleSheet, TouchableOpacity, ScrollView } from 'react-nati
 import { Modal, useTheme } from 'react-native-paper';
 import { Icon } from '../ui';
 import { useT } from '../../i18n';
-import { parseLocalDate, isDateOnlyString } from '../../utils/date';
+import { parseLocalDate, isDateOnlyString, photoCaptureDate } from '../../utils/date';
 
 export interface ExifSheetProps {
   visible: boolean;
@@ -39,8 +39,8 @@ export default function ExifSheet({ visible, onDismiss, photo }: ExifSheetProps)
 
   const rows = useMemo(() => {
     const list: { label: string; value: string | null }[] = [
-      { label: t('digital.exif.camera'), value: photo?.camera || null },
-      { label: t('digital.exif.lens'), value: photo?.lens || null },
+      { label: t('digital.exif.camera'), value: photo?.effective_camera !== undefined ? photo.effective_camera : photo?.camera || null },
+      { label: t('digital.exif.lens'), value: photo?.effective_lens !== undefined ? photo.effective_lens : photo?.lens || null },
       {
         label: t('digital.exif.focalLength'),
         value: photo?.focal_length != null && photo.focal_length !== ''
@@ -73,7 +73,7 @@ export default function ExifSheet({ visible, onDismiss, photo }: ExifSheetProps)
         label: t('digital.exif.software'),
         value: photo?.source_software || null,
       },
-      { label: t('digital.exif.dateTaken'), value: formatDate(photo?.date_taken) },
+      { label: t('digital.exif.dateTaken'), value: formatDate(photoCaptureDate(photo)) },
       {
         label: t('digital.exif.gps'),
         value:

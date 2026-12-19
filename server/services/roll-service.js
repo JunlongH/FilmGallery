@@ -10,7 +10,14 @@
  * @module server/services/roll-service
  */
 
-const { runAsync, allAsync, getAsync } = require('../utils/db-helpers');
+const { runAsync, allAsync, getAsync, withTransaction } = require('../utils/db-helpers');
+const { rollFields, filmItemJoin, filmRecordColumns } = require('./film/roll-film-record');
+const { updateFilmItem } = require('./film/film-item-service');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { uploadsDir } = require('../config/paths');
+const { isPathConfined } = require('../utils/path-security');
+const { normalizeUploadReference, isManagedPositivePath } = require('../utils/upload-reference');
 
 // ============================================================================
 // DISPLAY SEQUENCE MANAGEMENT
@@ -29,8 +36,7 @@ async function recomputeRollSequence() {
   const { count } = await getAsync('SELECT COUNT(*) AS count FROM rolls');
   if (count === 0) return { count: 0 };
 
-  await runAsync('BEGIN');
-  try {
+  await withTransaction(async () => {
     await runAsync(`
       UPDATE rolls SET display_seq = (
         SELECT new_seq FROM (
@@ -46,12 +52,8 @@ async function recomputeRollSequence() {
         ) s WHERE s.id = rolls.id
       )
     `);
-    await runAsync('COMMIT');
     console.log(`[ROLL] Recomputed display_seq for ${count} rolls`);
-  } catch (e) {
-    try { await runAsync('ROLLBACK'); } catch (_) { /* swallow secondary error */ }
-    throw e;
-  }
+  });
 
   return { count };
 }
@@ -172,14 +174,15 @@ function buildRollFilters(filters) {
       locationConditions.push(`EXISTS (
         SELECT 1 FROM roll_locations rl WHERE rl.roll_id = rolls.id 
         AND rl.location_id IN (${numericLocationIds.map(()=>'?').join(',')})
-      )`);
-      params.push(...numericLocationIds);
+      ) OR EXISTS (SELECT 1 FROM photos p WHERE p.roll_id = rolls.id AND p.deleted_at IS NULL
+        AND p.location_id IN (${numericLocationIds.map(()=>'?').join(',')}))`);
+      params.push(...numericLocationIds, ...numericLocationIds);
     }
     if (userCityNames.length) {
       // Include rolls that have photos with user-entered city names
       locationConditions.push(`EXISTS (
         SELECT 1 FROM photos p WHERE p.roll_id = rolls.id 
-        AND p.location_id IS NULL 
+        AND p.location_id IS NULL AND p.deleted_at IS NULL
         AND p.city IN (${userCityNames.map(()=>'?').join(',')})
       )`);
       params.push(...userCityNames);
@@ -225,7 +228,7 @@ function buildRollFilters(filters) {
  */
 async function listRolls(filters = {}) {
   let sql = `
-    SELECT DISTINCT rolls.*, 
+    SELECT DISTINCT rolls.*, ${filmRecordColumns('rolls')},
            films.name AS film_name_joined,
            COALESCE(cam.brand || ' ' || cam.model, rolls.camera) AS display_camera,
            COALESCE(
@@ -239,6 +242,7 @@ async function listRolls(filters = {}) {
            cam.fixed_lens_focal_length,
            cam.fixed_lens_max_aperture
     FROM rolls 
+    ${filmItemJoin('rolls')}
     LEFT JOIN films ON rolls.filmId = films.id 
     LEFT JOIN equip_cameras cam ON rolls.camera_equip_id = cam.id
     LEFT JOIN equip_lenses lens ON rolls.lens_equip_id = lens.id
@@ -262,7 +266,10 @@ async function listRolls(filters = {}) {
  */
 async function getRollById(id) {
   const sql = `
-    SELECT rolls.*, 
+    SELECT rolls.*, ${filmRecordColumns('rolls')},
+           json_object(${Object.keys(rollFields).map(field => `'${field}', rolls.${field}`).join(', ')}) AS film_snapshot,
+           film_record.id AS linked_film_item_id,
+           film_record.purchase_currency, film_record.develop_currency,
            films.name AS film_name_joined, 
            films.iso AS film_iso_joined,
            cam.name AS camera_equip_name,
@@ -305,6 +312,7 @@ async function getRollById(id) {
              rolls.lens
            ) AS display_lens
     FROM rolls 
+    ${filmItemJoin('rolls')}
     LEFT JOIN films ON rolls.filmId = films.id
     LEFT JOIN equip_cameras cam ON rolls.camera_equip_id = cam.id
     LEFT JOIN equip_lenses lens ON rolls.lens_equip_id = lens.id
@@ -313,7 +321,16 @@ async function getRollById(id) {
     LEFT JOIN equip_film_backs fb ON rolls.film_back_equip_id = fb.id
     WHERE rolls.id = ?
   `;
-  return getAsync(sql, [id]);
+  const row = await getAsync(sql, [id]);
+  if (row) {
+    const snapshot = JSON.parse(row.film_snapshot);
+    if (row.linked_film_item_id != null) {
+      row.legacy_film_values = Object.fromEntries(Object.entries(snapshot)
+        .filter(([field, value]) => value != null && value !== row[field]));
+    }
+    delete row.film_snapshot;
+  }
+  return row;
 }
 
 /**
@@ -369,12 +386,14 @@ async function getRollByIdWithDetails(id) {
  */
 async function getRollLocations(rollId) {
   return allAsync(`
-    SELECT l.id AS location_id, l.country_code, l.country_name, l.city_name, l.city_lat, l.city_lng
-    FROM roll_locations rl
-    JOIN locations l ON rl.location_id = l.id
-    WHERE rl.roll_id = ?
-    ORDER BY l.country_name, l.city_name
-  `, [rollId]);
+    SELECT l.id AS location_id, l.country_code, l.country_name, l.city_name, l.city_lat, l.city_lng,
+           MAX(s.manual) AS is_manual
+    FROM (
+      SELECT location_id, 1 AS manual FROM roll_locations WHERE roll_id=?
+      UNION ALL SELECT location_id, 0 FROM photos WHERE roll_id=? AND deleted_at IS NULL AND location_id IS NOT NULL
+    ) s JOIN locations l ON l.id=s.location_id
+    GROUP BY l.id ORDER BY l.country_name, l.city_name
+  `, [rollId, rollId]);
 }
 
 /**
@@ -423,6 +442,23 @@ async function clearRollPreset(rollId) {
  * @returns {Promise<{updated: number}>}
  */
 async function updateRoll(id, data) {
+  if (!Object.keys(rollFields).some(field => data[field] !== undefined)) return updateRollFields(id, data);
+  return withTransaction(async () => {
+    const row = await getAsync(`SELECT film_record.id AS item_id FROM rolls ${filmItemJoin('rolls')} WHERE rolls.id = ?`, [id]);
+    if (row?.item_id == null) return updateRollFields(id, data);
+    const remaining = { ...data };
+    const itemPatch = {};
+    for (const [field, itemField] of Object.entries(rollFields)) {
+      if (data[field] !== undefined && data[field] !== '') itemPatch[itemField] = data[field];
+      delete remaining[field];
+    }
+    if (Object.keys(itemPatch).length) await updateFilmItem(row.item_id, itemPatch);
+    const result = await updateRollFields(id, remaining);
+    return { updated: result.updated || Number(Object.keys(itemPatch).length > 0) };
+  });
+}
+
+async function updateRollFields(id, data) {
   const allowedFields = [
     'title', 'start_date', 'end_date', 'camera', 'lens', 'photographer',
     'film_type', 'filmId', 'notes', 'develop_lab', 'develop_process',
@@ -458,6 +494,31 @@ async function updateRoll(id, data) {
  * @param {number[]} locationIds - Location IDs to add
  * @returns {Promise<{added: number}>}
  */
+async function setManualRollLocations(rollId, ids, expected) {
+  if (ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+    throw Object.assign(new Error('Invalid manual location id'), { status: 400 });
+  }
+  await withTransaction(async () => {
+    if (expected !== undefined) {
+      if (!Array.isArray(expected) || expected.some(id => !Number.isSafeInteger(id))) {
+        throw Object.assign(new Error('Invalid expected location ids'), { status: 400 });
+      }
+      const current = await allAsync('SELECT location_id FROM roll_locations WHERE roll_id=? ORDER BY location_id', [rollId]);
+      const prior = [...new Set(expected)].sort((a,b) => a-b);
+      if (current.length !== prior.length || current.some((loc,i) => loc.location_id !== prior[i])) {
+        throw Object.assign(new Error('Roll locations changed; reload before editing'), { status: 409 });
+      }
+    }
+    await runAsync('DELETE FROM roll_locations WHERE roll_id=?', [rollId]);
+    for (const id of new Set(ids)) {
+      if (!await getAsync('SELECT id FROM locations WHERE id=?', [id])) {
+        throw Object.assign(new Error('Unknown location id'), { status: 400 });
+      }
+      await runAsync('INSERT INTO roll_locations (roll_id,location_id) VALUES (?,?)', [rollId,id]);
+    }
+  });
+}
+
 async function addRollLocations(rollId, locationIds) {
   if (!Array.isArray(locationIds) || locationIds.length === 0) {
     return { added: 0 };
@@ -466,11 +527,12 @@ async function addRollLocations(rollId, locationIds) {
   let added = 0;
   for (const locId of locationIds) {
     try {
-      await runAsync(
-        'INSERT OR IGNORE INTO roll_locations (roll_id, location_id) VALUES (?, ?)', 
-        [rollId, locId]
+      const result = await runAsync(
+        `INSERT OR IGNORE INTO roll_locations (roll_id,location_id)
+         SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM photos WHERE roll_id=? AND location_id=? AND deleted_at IS NULL)`,
+        [rollId, locId, rollId, locId]
       );
-      added++;
+      added += result.changes;
     } catch (e) {
       console.warn(`[addRollLocations] Failed to add location ${locId}:`, e.message);
     }
@@ -478,47 +540,40 @@ async function addRollLocations(rollId, locationIds) {
   return { added };
 }
 
-/**
- * Delete roll from database with full cleanup
- * Returns all photo paths for filesystem cleanup by caller.
- * @param {number} id - Roll ID
- * @returns {Promise<{deleted: number, roll: Object|null, photos: Array}>}
- */
-async function deleteRollFromDb(id) {
-  // Get roll data for cleanup
-  const roll = await getAsync(
-    'SELECT id, cover_photo, coverPath, folderName FROM rolls WHERE id = ?', 
-    [id]
-  );
-  
-  // Get all photo paths for cleanup
-  const photos = await allAsync(`
-    SELECT id, full_rel_path, positive_rel_path, negative_rel_path, 
-           thumb_rel_path, positive_thumb_rel_path, negative_thumb_rel_path
-    FROM photos WHERE roll_id = ?
-  `, [id]);
-  
-  await runAsync('BEGIN');
-  try {
-    // Delete related records in proper order
-    await runAsync('DELETE FROM photo_tags WHERE photo_id IN (SELECT id FROM photos WHERE roll_id = ?)', [id]);
+// Commit ownership changes and durable cleanup work together. The worker
+// checks the surviving library before removing any of the recorded files.
+async function deleteRoll(id) {
+  const cleanup = require('./photo-file-cleanup');
+  await cleanup.ensureQueue();
+  const deleted = await withTransaction(async () => {
+    // Acquire the writer before reading owners so a second process deleting
+    // the same roll sees the committed result when its turn begins.
+    await runAsync('UPDATE photo_file_cleanup SET identity = identity WHERE 0');
+    const roll = await getAsync('SELECT id, cover_photo, coverPath, folderName FROM rolls WHERE id = ?', [id]);
+    if (!roll) return 0;
+    const photos = await allAsync(`SELECT filename, original_rel_path, full_rel_path, thumb_rel_path,
+      positive_rel_path, positive_thumb_rel_path, negative_rel_path, negative_thumb_rel_path
+      FROM photos WHERE roll_id = ?`, [id]);
+    await cleanup.enqueueRollAssets(roll, photos);
+    const rollPhotos = 'SELECT id FROM photos WHERE roll_id = ?';
+    await runAsync(`UPDATE albums SET cover_photo_id = NULL WHERE cover_photo_id IN (${rollPhotos})`, [id]);
+    await runAsync(`DELETE FROM album_photos WHERE photo_id IN (${rollPhotos})`, [id]);
+    await runAsync(`DELETE FROM photo_tags WHERE photo_id IN (${rollPhotos})`, [id]);
     await runAsync('DELETE FROM roll_locations WHERE roll_id = ?', [id]);
     await runAsync('DELETE FROM roll_gear WHERE roll_id = ?', [id]);
-    // Unlink film items without deleting them
     await runAsync('UPDATE film_items SET roll_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE roll_id = ?', [id]);
+    // Some legacy databases run without FK enforcement. History is optional
+    // and keeps its original job information when the roll is removed.
+    if (await getAsync("SELECT 1 FROM sqlite_master WHERE type='table' AND name='export_history'")) {
+      await runAsync('UPDATE export_history SET roll_id = NULL WHERE roll_id = ?', [id]);
+    }
     await runAsync('DELETE FROM photos WHERE roll_id = ?', [id]);
     const result = await runAsync('DELETE FROM rolls WHERE id = ?', [id]);
-    await runAsync('COMMIT');
-    
-    return { 
-      deleted: result?.changes || 0, 
-      roll, 
-      photos 
-    };
-  } catch (e) {
-    try { await runAsync('ROLLBACK'); } catch(_) {}
-    throw e;
-  }
+    await recomputeRollSequence();
+    return result.changes;
+  });
+  if (deleted) await cleanup.drainCleanup().catch(error => console.error('[ROLL-CLEANUP]', error.message));
+  return { deleted };
 }
 
 /**
@@ -564,36 +619,34 @@ async function setRollCover(rollId, { photoId, filename }) {
     };
   };
   
-  let filePath = null;
-  
-  // Get photo path if photoId provided
-  if (photoId) {
-    const photo = await getAsync(
-      `SELECT filename, full_rel_path, positive_rel_path, negative_rel_path 
-       FROM photos WHERE id = ? AND roll_id = ?`,
-      [photoId, rollId]
-    );
-    if (!photo) {
-      throw new Error('Photo not found');
+  return withTransaction(async () => {
+    let filePath = null;
+    if (photoId) {
+      const photo = await getAsync(
+        `SELECT filename, full_rel_path, positive_rel_path, negative_rel_path
+         FROM photos WHERE id = ? AND roll_id = ? AND deleted_at IS NULL`,
+        [photoId, rollId]
+      );
+      if (!photo) throw new Error('Photo not found');
+      const photoPath = photo.positive_rel_path || photo.full_rel_path || photo.negative_rel_path;
+      filePath = photoPath ? `/uploads/${photoPath}`.replace(/\\/g, '/') : photo.filename;
+    } else if (filename) {
+      filePath = filename;
     }
-    
-    const photoPath = photo.positive_rel_path || photo.full_rel_path || photo.negative_rel_path;
-    filePath = photoPath 
-      ? `/uploads/${photoPath}`.replace(/\\/g, '/')
-      : photo.filename;
-  } else if (filename) {
-    filePath = filename;
-  }
-  
-  const { coverPath, coverPhoto } = normalizeCoverPath(filePath);
-  
-  await runAsync(
-    'UPDATE rolls SET coverPath = ?, cover_photo = ? WHERE id = ?', 
-    [coverPath, coverPhoto, rollId]
-  );
-  
-  // Return updated roll
-  return getAsync('SELECT * FROM rolls WHERE id = ?', [rollId]);
+
+    const { coverPath, coverPhoto } = normalizeCoverPath(filePath);
+    // A stale filename supplied by a client may have been retired before this
+    // transaction acquired the lock. Never publish a dangling managed path.
+    const managedPath = normalizeUploadReference(coverPath || coverPhoto);
+    if (isManagedPositivePath(managedPath)) {
+      if (!isPathConfined(uploadsDir, managedPath)) throw new Error('Photo not found');
+      try { await fs.access(path.join(uploadsDir, managedPath)); }
+      catch (err) { if (err.code === 'ENOENT') throw new Error('Photo not found'); throw err; }
+    }
+    await runAsync('UPDATE rolls SET coverPath = ?, cover_photo = ? WHERE id = ?', [coverPath, coverPhoto, rollId]);
+    const saved = await getAsync('SELECT * FROM rolls WHERE id = ?', [rollId]);
+    return saved?.film_item_id ? getRollById(rollId) : saved;
+  });
 }
 
 // ============================================================================
@@ -610,8 +663,9 @@ module.exports = {
   getRollByIdWithDetails,
   getRollLocations,
   addRollLocations,
+  setManualRollLocations,
   updateRoll,
-  deleteRollFromDb,
+  deleteRoll,
   
   // Preset operations
   getRollPreset,

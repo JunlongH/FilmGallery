@@ -1,11 +1,4 @@
-/**
- * QuickMeterSheet
- * 
- * Bottom sheet for quick access to loaded films.
- * Replaces the modal dialog for better UX.
- */
-
-import React, { useState, useEffect, useCallback, useRef, useMemo} from 'react';
+import React, { useEffect, useCallback, useRef, useMemo } from 'react';
 import { 
   View, 
   Text, 
@@ -16,15 +9,14 @@ import {
   FlatList,
   ActivityIndicator,
   Animated,
-  Dimensions,
+  useWindowDimensions,
 } from 'react-native';
-import { useTheme } from 'react-native-paper';
+import { useLoadedRollScope, useLoadedRolls } from './useLoadedRolls';
+import type { FilmItem } from '../../types';
+import { Button, useTheme } from 'react-native-paper';
 import { useNavigation } from '@react-navigation/native';
 import { Icon } from '../ui';
 import { useT } from '../../i18n';
-import { getFilmItems, getFilms } from '../../api/filmItems';
-
-const { height } = Dimensions.get('window');
 
 export interface QuickMeterSheetProps {
   visible: boolean;
@@ -36,126 +28,80 @@ export interface QuickMeterSheetProps {
    * over — e.g. LibraryScreen navigates to ShotLog WITHOUT auto-opening the
    * metering modal.
    */
-  onSelectItem?: (item: any, filmName: string) => void;
+  onSelectItem?: (item: FilmItem, filmName: string) => void;
 }
 
-export default function QuickMeterSheet({ visible, onClose, onSelectItem }: QuickMeterSheetProps) {
+export default function QuickMeterSheet({ visible, ...props }: QuickMeterSheetProps) {
+  return visible ? <ScopedPicker {...props} /> : null;
+}
+
+function ScopedPicker(props: Omit<QuickMeterSheetProps, 'visible'>) {
+  const scope = useLoadedRollScope();
+  return <LoadedRollPicker key={JSON.stringify([scope.baseUrl, scope.revision])} scope={scope} {...props} />;
+}
+
+function LoadedRollPicker({ scope, onClose, onSelectItem }: Omit<QuickMeterSheetProps, 'visible'> & { scope: ReturnType<typeof useLoadedRollScope> }) {
   const theme = useTheme();
   const t = useT();
-  const navigation = useNavigation();
-  
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [loadedFilmItems, setLoadedFilmItems] = useState<any[]>([]);
-  const [films, setFilms] = useState<any[]>([]);
-  
-  // Animation
+  const navigation = useNavigation<any>();
+  const { height } = useWindowDimensions();
+  const { items, failed, refresh, lastId, choose, nameOf, isoOf } = useLoadedRolls(scope);
+  const choiceMade = useRef(false);
+  useEffect(refresh, [refresh]);
   const slideAnim = useRef(new Animated.Value(height)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
 
-  // Animate in/out
   useEffect(() => {
-    if (visible) {
-      Animated.parallel([
-        Animated.timing(backdropAnim, {
-          toValue: 1,
-          duration: 200,
-          useNativeDriver: true,
-        }),
-        Animated.spring(slideAnim, {
-          toValue: 0,
-          useNativeDriver: true,
-          friction: 8,
-        }),
-      ]).start();
-    } else {
-      Animated.parallel([
-        Animated.timing(backdropAnim, {
-          toValue: 0,
-          duration: 200,
-          useNativeDriver: true,
-        }),
-        Animated.timing(slideAnim, {
-          toValue: height,
-          duration: 200,
-          useNativeDriver: true,
-        }),
-      ]).start();
-    }
-  }, [visible]);
+    const animation = Animated.parallel([
+      Animated.timing(backdropAnim, { toValue: 1, duration: 200, useNativeDriver: true }),
+      Animated.spring(slideAnim, { toValue: 0, useNativeDriver: true, friction: 8 }),
+    ]);
+    animation.start();
+    return () => animation.stop();
+  }, [backdropAnim, slideAnim]);
 
-  // Load film items
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const [itemsRes, filmsRes] = await Promise.all([
-        getFilmItems({ status: 'loaded', limit: 50 }),
-        getFilms(),
-      ]);
-      const items = (itemsRes as any) && Array.isArray((itemsRes as any).items) ? (itemsRes as any).items : [];
-      setLoadedFilmItems(items);
-      setFilms(Array.isArray(filmsRes) ? filmsRes : []);
-    } catch (e) {
-      console.log('Failed to load film items', e);
-      setError(t('shot.loadFailed'));
-      setLoadedFilmItems([]);
-      setFilms([]);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (visible) {
-      loadData();
-    }
-  }, [visible, loadData]);
-
-  // Get film info
-  const getFilmInfo = useCallback((item: any) => {
-    const film = films.find((f: any) => f.id === item.film_id);
-    return {
-      name: film?.name || item.film_name || item.film_type || t('home.rollFallback', { id: item.film_id || '' }),
-      iso: film?.iso || item.iso || 400,
-      brand: film?.brand || '',
-    };
-  }, [films]);
-
-  // Handle film selection
-  const handleSelect = useCallback((item: any) => {
-    const filmInfo = getFilmInfo(item);
+  const select = useCallback((item: FilmItem) => {
+    if (choiceMade.current) return;
+    choiceMade.current = true;
+    const name = nameOf(item);
+    choose(item);
     onClose();
-    if (onSelectItem) {
-      onSelectItem(item, filmInfo.name);
-    } else {
-      navigation.navigate('ShotLog', {
-        itemId: item.id,
-        filmName: filmInfo.name,
-        autoOpenShotMode: true,
-      });
-    }
-  }, [navigation, onClose, getFilmInfo, onSelectItem]);
+    if (onSelectItem) onSelectItem(item, name);
+    else navigation.navigate('ShotLog', { itemId: item.id, filmName: name, autoOpenShotMode: true });
+  }, [nameOf, choose, navigation, onClose, onSelectItem]);
 
+  useEffect(() => {
+    if (items?.length === 1) select(items[0]);
+  }, [items, select]);
+
+  const ordered = useMemo(() => {
+    if (!items || !lastId) return items ?? [];
+    const last = items.find(item => String(item.id) === lastId);
+    return last ? [last, ...items.filter(item => item !== last)] : items;
+  }, [items, lastId]);
+
+  const close = () => {
+    choiceMade.current = true;
+    onClose();
+  };
   const styles = useMemo(() => createStyles(theme), [theme]);
-  if (!visible) return null;
 
   return (
     <Modal
-      visible={visible}
+      visible
       transparent
       animationType="none"
-      onRequestClose={onClose}
+      onRequestClose={close}
     >
       <View style={styles.container}>
-        <TouchableWithoutFeedback onPress={onClose}>
+        <TouchableWithoutFeedback onPress={close}>
           <Animated.View 
             style={[styles.backdrop, { opacity: backdropAnim }]} 
           />
         </TouchableWithoutFeedback>
         
         <Animated.View 
-          style={[styles.sheet, { transform: [{ translateY: slideAnim }] }]}
+          style={[styles.sheet, { maxHeight: height * 0.85, transform: [{ translateY: slideAnim }] }]}
         >
           <View style={styles.handle} />
           
@@ -163,24 +109,24 @@ export default function QuickMeterSheet({ visible, onClose, onSelectItem }: Quic
             <View style={styles.headerIcon}>
               <Icon name="gauge" size={22} color={theme.colors.primary} />
             </View>
-            <Text style={styles.headerTitle}>{t('shot.quickMeter')}</Text>
-            <TouchableOpacity onPress={onClose}>
+            <Text style={styles.headerTitle}>{t(onSelectItem ? 'shot.pickLoadedRoll' : 'shot.quickMeter')}</Text>
+            <TouchableOpacity onPress={close} accessibilityRole="button" accessibilityLabel={t('common.close')} hitSlop={10}>
               <Icon name="x" size={24} color={theme.colors.onSurfaceVariant} />
             </TouchableOpacity>
           </View>
 
           <View style={styles.content}>
-            {loading ? (
+            {failed ? (
+              <View style={styles.errorContainer}>
+                <Text accessibilityLiveRegion="polite" style={styles.errorText}>{t('shot.loadedRollsFailed')}</Text>
+                <Button onPress={refresh}>{t('common.retry')}</Button>
+              </View>
+            ) : !items || items.length === 1 ? (
               <View style={styles.loadingContainer}>
                 <ActivityIndicator size="large" color={theme.colors.primary} />
                 <Text style={styles.loadingText}>{t('shot.loading')}</Text>
               </View>
-            ) : error ? (
-              <View style={styles.errorContainer}>
-                <Icon name="alert-circle" size={48} color={theme.colors.error} />
-                <Text style={styles.errorText}>{error}</Text>
-              </View>
-            ) : loadedFilmItems.length === 0 ? (
+            ) : items.length === 0 ? (
               <View style={styles.emptyContainer}>
                 <Icon name="film" size={48} color={theme.colors.onSurfaceVariant} />
                 <Text style={styles.emptyText}>
@@ -189,31 +135,33 @@ export default function QuickMeterSheet({ visible, onClose, onSelectItem }: Quic
               </View>
             ) : (
               <FlatList
-                data={loadedFilmItems}
-                keyExtractor={(item) => item.id.toString()}
+                data={ordered}
+                keyExtractor={(item) => String(item.id)}
                 renderItem={({ item }) => {
-                  const filmInfo = getFilmInfo(item);
+                  const iso = isoOf(item);
                   const meta = [
+                    String(item.id) === lastId ? t('shot.lastUsed') : null,
                     item.label,
-                    item.loaded_camera ? t('common.loadedOnCam', { camera: item.loaded_camera }) : null,
-                  ].filter(Boolean).join(' • ');
+                    nameOf(item),
+                  ].filter(Boolean).join(' · ');
                   
                   return (
                     <TouchableOpacity
                       style={styles.filmItem}
-                      onPress={() => handleSelect(item)}
+                      accessibilityRole="button"
+                      onPress={() => select(item)}
                       activeOpacity={0.7}
                     >
                       <View style={styles.filmIcon}>
                         <Icon name="film" size={22} color={theme.colors.primary} />
                       </View>
                       <View style={styles.filmInfo}>
-                        <Text style={styles.filmName}>{filmInfo.name}</Text>
+                        <Text style={styles.filmName}>{item.loaded_camera || t('shootBar.cameraUnknown')}</Text>
                         {meta ? <Text style={styles.filmMeta}>{meta}</Text> : null}
                       </View>
-                      <View style={styles.isoBadge}>
-                        <Text style={styles.isoText}>ISO {filmInfo.iso}</Text>
-                      </View>
+                      {Number(iso) > 0 && (
+                        <View style={styles.isoBadge}><Text style={styles.isoText}>ISO {iso}</Text></View>
+                      )}
                     </TouchableOpacity>
                   );
                 }}
@@ -225,8 +173,8 @@ export default function QuickMeterSheet({ visible, onClose, onSelectItem }: Quic
             <TouchableOpacity
               style={styles.footerButton}
               onPress={() => {
-                onClose();
-                navigation.navigate('Inventory');
+                close();
+                navigation.navigate('Library', { screen: 'Inventory' });
               }}
             >
               <Icon name="package" size={18} color={theme.colors.onSurfaceVariant} />
@@ -241,7 +189,7 @@ export default function QuickMeterSheet({ visible, onClose, onSelectItem }: Quic
 
 const createStyles = (theme: any) =>
   StyleSheet.create({
-backdrop: {
+    backdrop: {
       position: 'absolute',
       top: 0,
       left: 0,
@@ -257,8 +205,6 @@ backdrop: {
       backgroundColor: theme.colors.surface,
       borderTopLeftRadius: 24,
       borderTopRightRadius: 24,
-      maxHeight: height * 0.85,
-      minHeight: height * 0.4,
       shadowColor: '#000',
       shadowOffset: { width: 0, height: -4 },
       shadowOpacity: 0.25,
@@ -281,10 +227,11 @@ backdrop: {
       paddingHorizontal: 20,
       paddingBottom: 16,
       borderBottomWidth: 1,
-      borderBottomColor: theme.colors.outline + '30',
+      borderBottomColor: theme.colors.outlineVariant,
     },
     headerTitle: {
-      fontSize: 18,
+      flexShrink: 1,
+      fontSize: 17,
       fontWeight: '700' as const,
       color: theme.colors.onSurface,
     },
@@ -297,11 +244,9 @@ backdrop: {
       alignItems: 'center',
     },
     content: {
-      flex: 1,
-      minHeight: 200,
+      flexShrink: 1,
     },
     loadingContainer: {
-      flex: 1,
       justifyContent: 'center',
       alignItems: 'center',
       padding: 40,
@@ -312,7 +257,6 @@ backdrop: {
       fontSize: 14,
     },
     errorContainer: {
-      flex: 1,
       justifyContent: 'center',
       alignItems: 'center',
       padding: 40,
@@ -324,7 +268,6 @@ backdrop: {
       marginTop: 12,
     },
     emptyContainer: {
-      flex: 1,
       justifyContent: 'center',
       alignItems: 'center',
       padding: 40,
@@ -338,15 +281,15 @@ backdrop: {
     filmItem: {
       flexDirection: 'row',
       alignItems: 'center',
-      padding: 16,
-      paddingHorizontal: 20,
+      paddingVertical: 12,
+      paddingHorizontal: 16,
       borderBottomWidth: 1,
-      borderBottomColor: theme.colors.outline + '15',
+      borderBottomColor: theme.colors.outlineVariant,
     },
     filmIcon: {
-      width: 48,
-      height: 48,
-      borderRadius: 24,
+      width: 40,
+      height: 40,
+      borderRadius: 10,
       backgroundColor: theme.colors.primaryContainer,
       justifyContent: 'center',
       alignItems: 'center',
@@ -377,10 +320,11 @@ backdrop: {
       color: theme.colors.secondary,
     },
     footer: {
+      flexShrink: 0,
       padding: 16,
       paddingBottom: 32,
       borderTopWidth: 1,
-      borderTopColor: theme.colors.outline + '30',
+      borderTopColor: theme.colors.outlineVariant,
     },
     footerButton: {
       flexDirection: 'row',

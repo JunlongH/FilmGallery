@@ -1,3 +1,4 @@
+import { createJobRegistry, jobKey, ownsJob, bindJobAction, saveLocalJobSnapshot, getLocalJobSnapshot, deleteLocalJobSnapshot, saveJobOptions, getJobOptions, deleteJobOptions, saveLocalJobRecipe, getLocalJobRecipe, deleteLocalJobRecipe } from '../../services/backgroundJobs';
 /**
  * 批量渲染模态框
  * 
@@ -7,9 +8,10 @@
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { listLuts } from '../../api/luts';
+import { listLuts, loadLutFromLibrary } from '../../api/luts';
 import { getCacheStrategy } from '../../lib';
 import BatchExportProgress from './BatchExportProgress';
+import { selectRenderPhotoIds } from '../../services/jobProgress';
 import {
   createBatchRenderLibrary,
   createBatchRenderDownload,
@@ -23,6 +25,7 @@ import {
 } from '../../api';
 import { authFetch } from '../../api/core';
 import ComputeService from '../../services/ComputeService'; // Added for hybrid mode
+import { recoverRenderItems, resolveBatchRenderDestination, resolveBatchRecipe } from '../../services/batchRenderPolicy';
 import RemoteFileBrowser from '../common/RemoteFileBrowser'; // Added for remote path selection
 import useIsDarkMode from '../../hooks/useIsDarkMode';
 
@@ -30,9 +33,12 @@ import useIsDarkMode from '../../hooks/useIsDarkMode';
 // 常量
 // ============================================================================
 
+const renderJobs = createJobRegistry('batch-render');
+
 const OUTPUT_MODE = {
   LIBRARY: 'library',
-  DOWNLOAD: 'download'
+  DOWNLOAD: 'download',
+  NAS: 'nas'
 };
 
 const SCOPE = {
@@ -64,6 +70,7 @@ export default function BatchRenderModal({
   // 状态
   const [outputMode, setOutputMode] = useState(OUTPUT_MODE.LIBRARY);
   const [outputDir, setOutputDir] = useState('');
+  const selectedLocalDirectory = useRef(null);
   const [scope, setScope] = useState(SCOPE.SELECTED);
   const [paramsSource, setParamsSource] = useState(PARAMS_SOURCE.PRESET);
   const [selectedPresetId, setSelectedPresetId] = useState(null);
@@ -81,39 +88,93 @@ export default function BatchRenderModal({
   
   // 任务状态
   const [jobId, setJobId] = useState(null);
+  const jobIdentity = useRef(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [recoveredLocalJob, setRecoveredLocalJob] = useState(null);
+  const [recoveryWarning, setRecoveryWarning] = useState(null);
   
   // Local/Hybrid Processing State
   const [isLocalJob, setIsLocalJob] = useState(false);
+  const localAbortControllerRef = useRef(null);
   const localJobProgressRef = useRef({
     status: 'idle',
     total: 0, 
     completed: 0, 
     failed: 0, 
-    current: 0
+    current: null
   });
+  const getLocalProgress = useCallback(() => Promise.resolve({ ...localJobProgressRef.current }), []);
+  const cancelLocalJob = useCallback(async () => {
+    localAbortControllerRef.current?.abort();
+    Object.assign(localJobProgressRef.current, { status: 'cancelling' });
+  }, []);
 
   // Remote file browser state (for server path selection in hybrid mode)
   const [showRemoteBrowser, setShowRemoteBrowser] = useState(false);
-  const [isRemoteMode, setIsRemoteMode] = useState(false);
+  const [isRemoteMode, setIsRemoteMode] = useState(() => ComputeService.isHybridMode());
+  const [serverCanCompute, setServerCanCompute] = useState(false);
 
   // Detect if we're in remote/hybrid mode on mount
   useEffect(() => {
     const checkRemoteMode = async () => {
       const caps = await ComputeService.getServerCapabilities();
       // If server is NAS mode, we're in remote/hybrid mode
-      setIsRemoteMode(caps.mode === 'nas');
+      setIsRemoteMode(ComputeService.isHybridMode() || caps.mode === 'nas' || !caps.compute);
+      setServerCanCompute(caps.compute === true);
     };
     checkRemoteMode();
   }, []);
 
-  // 模态框打开时重置 jobId
   useEffect(() => {
-    if (isOpen) {
-      setJobId(null);
-      setIsSubmitting(false);
+    if (!isOpen) return;
+    const saved = renderJobs.get(jobKey(rollId));
+    const savedOptions = saved && getJobOptions('batch-render', rollId, saved.id);
+    if (savedOptions) {
+      setOutputMode(savedOptions.outputMode || OUTPUT_MODE.LIBRARY);
+      setOutputDir(savedOptions.outputDir || '');
+      setScope(savedOptions.scope || SCOPE.SELECTED);
+      setParamsSource(savedOptions.paramsSource || PARAMS_SOURCE.PRESET);
+      setSelectedPresetId(savedOptions.presetId || null);
+      setCustomParams(savedOptions.customParams || null);
+      setLutFileName(savedOptions.lutFileName || '');
+      setLutIntensity(savedOptions.lutIntensity ?? 1);
+      setFormat(savedOptions.format || 'jpeg');
+      setQuality(savedOptions.quality || 95);
     }
-  }, [isOpen]);
+    const snapshot = getLocalJobSnapshot('batch-render-local', rollId);
+    setRecoveredLocalJob(snapshot ? { ...snapshot, items: recoverRenderItems(snapshot), inFlightPhotoIds: [], status: ['completed', 'partial'].includes(snapshot.status) ? snapshot.status : 'interrupted' } : null);
+    jobIdentity.current = saved ? { key: jobKey(rollId), id: saved.id } : null;
+    setJobId(saved?.id || null);
+    setIsLocalJob(saved?.local || false);
+    if (!saved && !savedOptions) setScope(selectedPhotos.length ? SCOPE.SELECTED : SCOPE.ALL);
+    if (saved?.local) {
+      localJobProgressRef.current = saved.progress;
+      localAbortControllerRef.current = saved.controller;
+    }
+  }, [isOpen, rollId]);
+
+  useEffect(() => {
+    const clearVisibleJob = () => { selectedLocalDirectory.current = null; jobIdentity.current = null; localAbortControllerRef.current = null; setJobId(null); setRecoveredLocalJob(null); setRecoveryWarning(null); };
+    window.addEventListener('fg-auth-token-changed', clearVisibleJob);
+    window.addEventListener('fg-server-changing', clearVisibleJob);
+    return () => {
+      window.removeEventListener('fg-auth-token-changed', clearVisibleJob);
+      window.removeEventListener('fg-server-changing', clearVisibleJob);
+    };
+  }, []);
+
+  const guardedActions = useMemo(() => {
+    const identity = jobIdentity.current;
+    if (!identity || identity.id !== jobId) return {};
+    const bind = action => bindJobAction(renderJobs, identity.key, identity.id, rollId, action);
+    return {
+      identity,
+      progress: bind(isLocalJob ? getLocalProgress : getBatchRenderProgress),
+      cancel: bind(isLocalJob ? cancelLocalJob : cancelBatchRender),
+      pause: isLocalJob ? undefined : bind(pauseBatchRender),
+      resume: isLocalJob ? undefined : bind(resumeBatchRender),
+    };
+  }, [jobId, rollId, isLocalJob, getLocalProgress, cancelLocalJob]);
   
   // 计算各范围的照片数量
   const counts = useMemo(() => {
@@ -149,15 +210,18 @@ export default function BatchRenderModal({
   // 选择输出目录
   const handleSelectDir = async () => {
     // In remote/hybrid mode when not in Electron, use remote file browser
-    if (isRemoteMode && !window.__electron) {
+    if (outputMode === OUTPUT_MODE.NAS) {
       setShowRemoteBrowser(true);
       return;
     }
     
     if (window.__electron && window.__electron.selectDirectory) {
-      // In Electron with local mode, use native dialog
+      const scopeKey = jobKey(rollId);
       const dir = await window.__electron.selectDirectory();
-      if (dir) setOutputDir(dir);
+      if (dir && scopeKey === jobKey(rollId)) {
+        selectedLocalDirectory.current = dir;
+        setOutputDir(dir);
+      }
     } else if (isRemoteMode) {
       // Remote mode in browser
       setShowRemoteBrowser(true);
@@ -174,16 +238,25 @@ export default function BatchRenderModal({
   };
   
   // 开始渲染
-  const handleStart = async () => {
+  const handleStart = async (retryIds = null, resumeSnapshot = null) => {
+    const contextKey = jobKey(rollId);
     if (isSubmitting) return;
+    const runMode = resumeSnapshot?.outputMode || outputMode;
+    const runOutputDir = resumeSnapshot?.outputDir ?? outputDir;
+    const runFormat = resumeSnapshot?.format || format;
+    const runQuality = resumeSnapshot?.quality ?? quality;
+    const runScope = resumeSnapshot?.scope || scope;
     
     // 验证
-    if (outputMode === OUTPUT_MODE.DOWNLOAD && !outputDir) {
+    if (runMode !== OUTPUT_MODE.LIBRARY && !runOutputDir) {
       alert('请选择输出目录');
       return;
     }
-    
-    if (paramsSource === PARAMS_SOURCE.PRESET && !selectedPresetId) {
+    if (runFormat === 'jpeg' && (!Number.isInteger(runQuality) || runQuality < 1 || runQuality > 100)) {
+      alert('JPEG 质量须为 1 至 100 的整数。');
+      return;
+    }
+    if (!resumeSnapshot && paramsSource === PARAMS_SOURCE.PRESET && !selectedPresetId) {
       alert('请选择预设');
       return;
     }
@@ -191,12 +264,31 @@ export default function BatchRenderModal({
     setIsSubmitting(true);
     
     try {
+      // The native directory grant ends when the app restarts. Reacquire it
+      // before rendering any photo in a recovered local-file job.
+      if (runMode === OUTPUT_MODE.DOWNLOAD && window.__electron && selectedLocalDirectory.current !== runOutputDir) {
+        const directory = await window.__electron.selectDirectory();
+        if (!directory || contextKey !== jobKey(rollId)) return;
+        if (directory !== runOutputDir) throw new Error('请选择原任务的目标目录：' + runOutputDir);
+        selectedLocalDirectory.current = directory;
+      }
+      const hybrid = ComputeService.isHybridMode();
+      const caps = hybrid ? { compute: false } : await ComputeService.getServerCapabilities();
+      if (contextKey !== jobKey(rollId)) return;
+      const destination = resolveBatchRenderDestination({
+        outputMode: runMode, isRemoteMode: caps.mode === 'nas' || !caps.compute,
+        isHybridMode: hybrid, hasElectron: !!window.__electron
+      });
+      const isDesktopNasExport = destination.compute === 'local' && destination.output === 'nas';
+      if (destination.compute === 'server' && !caps.compute) {
+        throw new Error('此 NAS 不提供渲染，请在 FilmGallery 桌面客户端中打开这卷照片。');
+      }
       // 构建参数
-      let photoIds = scope === SCOPE.SELECTED 
+      let photoIds = retryIds || (resumeSnapshot ? [] : runScope === SCOPE.SELECTED
         ? selectedPhotos.map(p => p.id)
-        : undefined;
+        : undefined);
       
-      const paramsSourceObj = (() => {
+      const paramsSourceObj = resumeSnapshot?.paramsSourceObj || (() => {
         switch (paramsSource) {
           case PARAMS_SOURCE.PRESET:
             return { type: 'preset', presetId: selectedPresetId };
@@ -209,24 +301,15 @@ export default function BatchRenderModal({
         }
       })();
       
-      // HYBRID MODE CHECK
-      const isHybrid = ComputeService.isHybridMode();
-      
-      if (isHybrid) {
-        setIsLocalJob(true);
+      if (destination.compute === 'local') {
         // Resolve photo IDs if not selected
         if (!photoIds) {
            // Fetch all photos for roll
            const rollPhotos = await getPhotos(rollId);
-           if (rollPhotos && rollPhotos.value) {
-             let eligible = rollPhotos.value;
-             // Rough filter for NO_POSITIVE
-             if (scope === SCOPE.NO_POSITIVE) {
-               eligible = eligible.filter(p => !p.positive_rel_path); 
-             }
-             photoIds = eligible.map(p => p.id);
-           } else {
-             throw new Error('Failed to fetch roll photos for batch processing');
+           if (rollPhotos == null) throw new Error('Failed to fetch roll photos for batch processing');
+           photoIds = selectRenderPhotoIds(rollPhotos, runScope);
+           if (!photoIds.length) {
+             throw new Error('No photos to process');
            }
         }
         
@@ -234,85 +317,165 @@ export default function BatchRenderModal({
            throw new Error('No photos to process');
         }
 
-        // RESOLVE PARAMS locally
-        let finalParams = {};
-        if (paramsSource === PARAMS_SOURCE.PRESET) {
-            const preset = presets.find(p => p.id === selectedPresetId);
-            if (!preset) throw new Error('Preset not found');
-            try {
-                finalParams = typeof preset.params_json === 'string' ? JSON.parse(preset.params_json) : preset.params;
-            } catch (e) {
-                console.error('Failed to parse preset params', e);
-                // Fallback to empty
-            }
-        } else if (paramsSource === PARAMS_SOURCE.CUSTOM) {
-            finalParams = customParams;
-        } else if (paramsSource === PARAMS_SOURCE.LUT) {
-            // Apply LUT parameters structure that FilmLab expects
-            finalParams = {
-                lut: lutFileName,
-                intensity: lutIntensity
-            };
-        }
+        // Resolve the immutable recipe before starting any item.
+        const finalParams = await resolveBatchRecipe({
+          resumeSnapshot, paramsSource: paramsSourceObj, presets, customParams, lutFileName, lutIntensity,
+          getRecipe: getLocalJobRecipe, loadLut: loadLutFromLibrary
+        });
 
+        if (contextKey !== jobKey(rollId)) return;
         // Initialize local job
-        setJobId('local-job-' + Date.now());
+        const localId = 'local-job-' + Date.now();
+        const previousItems = recoverRenderItems(resumeSnapshot);
+        // Keep the complete immutable recipe in IndexedDB, not localStorage.
+        const oldRecipeKey = getLocalJobSnapshot('batch-render-local', rollId)?.recipeKey;
+        const recipeKey = resumeSnapshot?.recipeKey || await saveLocalJobRecipe({
+          params: finalParams,
+          sourceType: paramsSourceObj?.type,
+          createdAt: new Date().toISOString()
+        });
+        if (contextKey !== jobKey(rollId)) {
+          if (!resumeSnapshot?.recipeKey) await deleteLocalJobRecipe(recipeKey).catch(() => {});
+          return;
+        }
+        const snapshotParams = resumeSnapshot?.recipeKey ? (resumeSnapshot.params || {}) : {};
+        const snapshotParamsSource = paramsSourceObj?.type === PARAMS_SOURCE.CUSTOM
+          ? { type: PARAMS_SOURCE.CUSTOM }
+          : paramsSourceObj;
+        const snapshot = {
+          ...(resumeSnapshot || {}), rollId, outputMode: runMode, outputDir: runOutputDir,
+          nasExportId: resumeSnapshot?.nasExportId || (window.crypto?.randomUUID?.() || `nas-${Date.now()}-${Math.random().toString(36).slice(2)}`),
+          format: runFormat, quality: runQuality, scope: runScope, paramsSourceObj: snapshotParamsSource, recipeKey, params: snapshotParams,
+          paramsSource: resumeSnapshot?.paramsSource || paramsSource,
+          presetId: resumeSnapshot?.presetId ?? selectedPresetId,
+          lutFileName: resumeSnapshot?.lutFileName ?? lutFileName,
+          lutIntensity: resumeSnapshot?.lutIntensity ?? lutIntensity,
+          photoIds: resumeSnapshot?.photoIds || photoIds, items: previousItems, inFlightPhotoIds: [], status: 'processing'
+        };
+        const persistSnapshot = () => {
+          if (contextKey !== jobKey(rollId)) return false;
+          const ok = saveLocalJobSnapshot('batch-render-local', rollId, snapshot);
+          setRecoveryWarning(ok ? null : '恢复记录写入失败；此任务可能无法在重启后恢复。请检查应用存储空间。');
+          return ok;
+        };
+        if (!persistSnapshot()) {
+          if (!resumeSnapshot?.recipeKey) await deleteLocalJobRecipe(recipeKey).catch(() => {});
+          throw new Error('无法保存任务恢复记录，已停止启动渲染。请检查应用存储空间后重试。');
+        }
+        if (oldRecipeKey && oldRecipeKey !== recipeKey) deleteLocalJobRecipe(oldRecipeKey).catch(() => {});
+        setRecoveredLocalJob(null);
         localJobProgressRef.current = {
           status: 'processing',
-          total: photoIds.length,
-          completed: 0,
-          failed: 0,
-          current: 0
+          total: snapshot.photoIds.length,
+          completed: previousItems.filter(item => item.status === 'completed').length,
+          failed: previousItems.filter(item => item.status !== 'completed').length,
+          current: null
         };
+        const controller = new AbortController();
+        localAbortControllerRef.current = controller;
+        const saved = { id: localId, local: true, controller, progress: localJobProgressRef.current };
+        setIsLocalJob(true);
+        setJobId(localId);
+        renderJobs.set(jobKey(rollId), saved);
+        jobIdentity.current = { key: contextKey, id: localId };
 
         // Start processing in background (don't await)
         ComputeService.batchProcess(photoIds, finalParams, {
-           format,
-           outputDir: outputMode === OUTPUT_MODE.DOWNLOAD ? outputDir : undefined,
-           uploadToServer: outputMode === OUTPUT_MODE.LIBRARY,
+           format: runMode === OUTPUT_MODE.LIBRARY ? 'jpeg' : runFormat,
+           outputDir: runMode === OUTPUT_MODE.DOWNLOAD ? runOutputDir : undefined,
+           uploadToServer: runMode === OUTPUT_MODE.LIBRARY,
+           nasDirectory: isDesktopNasExport ? runOutputDir : undefined,
+           nasExportId: snapshot.nasExportId,
+           quality: runQuality,
+           signal: controller.signal,
+           maxRetries: 1,
+           exclusive: !!retryIds,
+           onItemStart: ({ photoId }) => {
+             if (contextKey !== jobKey(rollId)) return;
+             saved.progress.current = { photoId };
+             snapshot.items = snapshot.items.filter(item => String(item.photoId) !== String(photoId));
+             saved.progress.failed = snapshot.items.filter(item => item.status !== 'completed').length;
+             snapshot.inFlightPhotoIds = [photoId];
+             persistSnapshot();
+           },
+           onItemComplete: ({ photoId, result }) => {
+             if (contextKey !== jobKey(rollId)) return;
+             snapshot.items.push({ photoId, status: result?.ok ? 'completed' : (result?.uncertain || result?.cancelled || controller.signal.aborted) ? 'uncertain' : 'failed', error: result?.error || null, warning: result?.warning || null, filePath: result?.filePath || null });
+             snapshot.inFlightPhotoIds = [];
+             persistSnapshot();
+           },
            onProgress: (p) => {
-             localJobProgressRef.current = {
-               status: 'processing',
-               ...p
-             };
+             const completed = snapshot.items.filter(item => item.status === 'completed').length;
+             const failed = snapshot.items.filter(item => item.status !== 'completed').length;
+             Object.assign(saved.progress, p, { total: snapshot.photoIds.length, completed, failed, current: null });
            }
-        }).then(res => {
-           localJobProgressRef.current = {
-             status: res.ok ? 'completed' : 'failed',
-             ...localJobProgressRef.current
-           };
+        }).then(() => {
+           if (contextKey !== jobKey(rollId)) return;
+           snapshot.items = recoverRenderItems(snapshot);
+           snapshot.inFlightPhotoIds = [];
+           const completed = snapshot.items.filter(item => item.status === 'completed').length;
+           const failedItems = snapshot.items.filter(item => item.status !== 'completed').map(item => ({ photoId: item.photoId, error: item.error || (item.status === 'uncertain' ? '处理中断，结果需确认' : '渲染失败'), uncertain: item.status === 'uncertain' }));
+           const processedIds = new Set(snapshot.items.map(item => String(item.photoId)));
+           const hasPending = snapshot.photoIds.some(id => !processedIds.has(String(id)));
+           snapshot.status = failedItems.length || hasPending ? 'partial' : 'completed';
+           persistSnapshot();
+           Object.assign(saved.progress, {
+             status: snapshot.status,
+             total: snapshot.photoIds.length,
+             completed,
+             failed: failedItems.length,
+             failedItems,
+             formatWarnings: snapshot.items.filter(item => item.warning).length,
+             current: null
+           });
+           if (localAbortControllerRef.current === controller) localAbortControllerRef.current = null;
         }).catch(err => {
            console.error('Local batch failed', err);
-           localJobProgressRef.current = {
-             status: 'failed',
-             ...localJobProgressRef.current
-           };
+           if (contextKey !== jobKey(rollId)) return;
+           snapshot.items = recoverRenderItems(snapshot);
+           snapshot.inFlightPhotoIds = [];
+           Object.assign(saved.progress, {
+             status: 'partial',
+             total: snapshot.photoIds.length,
+             completed: snapshot.items.filter(item => item.status === 'completed').length,
+             failed: snapshot.items.filter(item => item.status !== 'completed').length,
+             failedItems: snapshot.items.filter(item => item.status !== 'completed').map(item => ({ photoId: item.photoId, error: item.error || '渲染失败', uncertain: item.status === 'uncertain' })),
+             current: null
+           });
+           snapshot.status = 'partial';
+           persistSnapshot();
+           if (localAbortControllerRef.current === controller) localAbortControllerRef.current = null;
         });
 
       } else {
         // SERVER MODE (Original Logic)
         let result;
-        if (outputMode === OUTPUT_MODE.LIBRARY) {
+        if (runMode === OUTPUT_MODE.LIBRARY) {
           result = await createBatchRenderLibrary({
             rollId,
-            scope,
+            scope: retryIds ? SCOPE.SELECTED : runScope,
             photoIds,
             paramsSource: paramsSourceObj
           });
         } else {
           result = await createBatchRenderDownload({
             rollId,
-            scope,
+            scope: retryIds ? SCOPE.SELECTED : runScope,
             photoIds,
             paramsSource: paramsSourceObj,
-            outputDir,
-            format,
-            quality
+            outputDir: runOutputDir,
+            exclusive: !!retryIds,
+            format: runFormat,
+            quality: runQuality
           });
         }
         
-        if (result.jobId) {
+        if (result.jobId && contextKey === jobKey(rollId)) {
+          setIsLocalJob(false);
           setJobId(result.jobId);
+          renderJobs.set(jobKey(rollId), { id: result.jobId, local: false });
+          saveJobOptions('batch-render', rollId, result.jobId, { outputMode: runMode, outputDir: runOutputDir, scope: runScope, paramsSource, presetId: selectedPresetId, customParams, lutFileName, lutIntensity, format: runFormat, quality: runQuality, paramsSourceObj });
+          jobIdentity.current = { key: contextKey, id: result.jobId };
         } else {
           throw new Error(result.error || 'Failed to create job');
         }
@@ -326,12 +489,29 @@ export default function BatchRenderModal({
   };
   
   // 任务完成
-  const handleJobComplete = (progress) => {
+  const handleJobComplete = (progress, identity) => {
+    if (!identity || jobIdentity.current?.key !== identity.key || jobIdentity.current?.id !== identity.id || !ownsJob(renderJobs, identity.key, identity.id, rollId)) return;
+    const wasLocalJob = !!renderJobs.get(identity.key)?.local;
     // 清除 jobId，返回配置界面
     setJobId(null);
+    renderJobs.delete(identity.key);
+    deleteJobOptions('batch-render', rollId);
+    jobIdentity.current = null;
+    if (wasLocalJob && progress.status === 'completed' && !(progress.failed || 0)) {
+      const recipeKey = getLocalJobSnapshot('batch-render-local', rollId)?.recipeKey;
+      deleteLocalJobSnapshot('batch-render-local', rollId);
+      deleteLocalJobRecipe(recipeKey).catch(() => {});
+      setRecoveredLocalJob(null);
+    } else {
+      setRecoveredLocalJob(getLocalJobSnapshot('batch-render-local', rollId));
+    }
     
     // 弹窗提示
-    alert(`完成\n成功处理 ${progress.completed} / ${progress.total} 张照片`);
+    const warning = progress.formatWarnings
+      ? `\n${progress.formatWarnings} 张照片在当前系统保存为 PNG（CPU 不提供 TIFF16 编码）`
+      : '';
+    const status = progress.status === 'missing' ? '任务已不存在' : progress.status === 'cancelled' ? '已取消' : progress.status === 'failed' ? '渲染失败' : (progress.status === 'partial' || progress.failed) ? '部分完成' : '完成';
+    alert(`${status}\n成功处理 ${progress.completed} / ${progress.total} 张照片${warning}`);
     
     if (onComplete) {
       onComplete(progress);
@@ -340,14 +520,6 @@ export default function BatchRenderModal({
   
   // 关闭
   const handleClose = () => {
-    if (jobId) {
-      // 有正在进行的任务，确认取消
-      if (!window.confirm('任务正在进行中，确定要关闭吗？')) {
-        return;
-      }
-      cancelBatchRender(jobId).catch(() => {});
-    }
-    setJobId(null);
     onClose();
   };
   
@@ -373,6 +545,7 @@ export default function BatchRenderModal({
       {/* Remote File Browser Modal */}
       <RemoteFileBrowser
         isOpen={showRemoteBrowser}
+        purpose={outputMode === OUTPUT_MODE.NAS && !serverCanCompute ? 'render-export' : null}
         onClose={() => setShowRemoteBrowser(false)}
         onSelect={handleRemotePathSelect}
         mode="directory"
@@ -424,35 +597,65 @@ export default function BatchRenderModal({
         </div>
         
         {/* 任务进行中显示进度 */}
+        {recoveryWarning && <div role="alert" style={{ color: '#f44336', marginBottom: 12 }}>{recoveryWarning}</div>}
         {jobId ? (
           <BatchExportProgress
             jobId={jobId}
             jobType="render"
-            getProgress={isLocalJob ? () => Promise.resolve(localJobProgressRef.current) : getBatchRenderProgress}
-            cancelJob={isLocalJob ? undefined : cancelBatchRender} // Allow local cancel later if needed
-            pauseJob={isLocalJob ? undefined : pauseBatchRender}
-            resumeJob={isLocalJob ? undefined : resumeBatchRender}
-            onComplete={handleJobComplete}
+            getProgress={guardedActions.progress}
+            cancelJob={guardedActions.cancel}
+            pauseJob={guardedActions.pause}
+            resumeJob={guardedActions.resume}
+            onRetry={ids => { const identity = guardedActions.identity; if (identity && ownsJob(renderJobs, identity.key, identity.id, rollId)) handleStart(ids, isLocalJob ? getLocalJobSnapshot('batch-render-local', rollId) : null); }}
+            onComplete={progress => handleJobComplete(progress, guardedActions.identity)}
           />
         ) : (
           <>
+            {recoveredLocalJob && (
+              <div role="status" style={{ padding: 14, marginBottom: 16, border: `1px solid ${colors.inputBorder}`, borderRadius: 8, color: colors.text }}>
+                <strong>发现上次本地渲染记录</strong>
+                <p style={{ margin: '8px 0', color: colors.textMuted }}>
+                  已完成 {recoveredLocalJob.items?.filter(item => item.status === 'completed').length || 0} / {recoveredLocalJob.photoIds?.length || 0} 张。
+                  {recoveredLocalJob.outputMode === OUTPUT_MODE.DOWNLOAD && ` 本机目标目录：${recoveredLocalJob.outputDir}。`}
+                  {' '}继续操作只处理未完成项；失败和不确定项需单独确认重试。
+                </p>
+                {(() => {
+                  const items = recoveredLocalJob.items || [];
+                  const done = new Set(items.map(item => String(item.photoId)));
+                  const pending = (recoveredLocalJob.photoIds || []).filter(id => !done.has(String(id)));
+                  const uncertain = items.filter(item => item.status === 'uncertain').map(item => item.photoId);
+                  const failed = items.filter(item => item.status === 'failed').map(item => item.photoId);
+                  const run = ids => handleStart(ids, recoveredLocalJob);
+                  return <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    {pending.length > 0 && <button onClick={() => run(pending)}>继续 {pending.length} 张未处理照片</button>}
+                    {failed.length > 0 && <button onClick={() => run(failed)}>确认重试 {failed.length} 张失败照片</button>}
+                    {uncertain.length > 0 && <button onClick={() => run(uncertain)}>确认重试 {uncertain.length} 张结果不确定照片</button>}
+                    {pending.length + failed.length + uncertain.length === 0 && <span>所有照片均已处理。</span>}
+                    <button onClick={() => { const key = recoveredLocalJob.recipeKey; deleteLocalJobSnapshot('batch-render-local', rollId); deleteLocalJobRecipe(key).catch(() => {}); setRecoveredLocalJob(null); }}>清除恢复记录</button>
+                  </div>;
+                })()}
+              </div>
+            )}
             {/* 输出模式 */}
             <Section title="输出模式" colors={colors}>
               <RadioGroup
                 value={outputMode}
-                onChange={setOutputMode}
+                onChange={value => { setOutputMode(value); setOutputDir(''); }}
                 colors={colors}
                 options={[
                   { value: OUTPUT_MODE.LIBRARY, label: '写入库 (更新正片和缩略图)' },
-                  { value: OUTPUT_MODE.DOWNLOAD, label: '渲染后下载到本地' }
+                  ...(window.__electron ? [{ value: OUTPUT_MODE.DOWNLOAD, label: '渲染后下载到本机' }] : []),
+                  { value: OUTPUT_MODE.NAS, label: '渲染后导出到 NAS', disabled: !serverCanCompute && !(window.__electron && isRemoteMode) }
                 ]}
               />
+              {isRemoteMode && !serverCanCompute && <p style={{ color: colors.textMuted, fontSize: 12, marginTop: 8 }}>{window.__electron ? '将由本机 GPU 渲染（失败时使用 CPU），然后直接上传到 NAS 目录。' : '此 NAS 不提供渲染，请使用 FilmGallery 桌面应用进行本地渲染后导出。'}</p>}
               
-              {outputMode === OUTPUT_MODE.DOWNLOAD && (
+              {outputMode !== OUTPUT_MODE.LIBRARY && (
                 <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
                   <input
                     type="text"
                     value={outputDir}
+                    readOnly={outputMode === OUTPUT_MODE.DOWNLOAD && !!window.__electron}
                     onChange={e => setOutputDir(e.target.value)}
                     placeholder="输出目录"
                     style={{
@@ -578,7 +781,7 @@ export default function BatchRenderModal({
             </Section>
             
             {/* 输出设置 (仅下载模式) */}
-            {outputMode === OUTPUT_MODE.DOWNLOAD && (
+            {outputMode !== OUTPUT_MODE.LIBRARY && (
               <Section title="输出设置" colors={colors}>
                 <div style={{ display: 'flex', gap: 16 }}>
                   <div style={{ flex: 1 }}>
@@ -598,7 +801,10 @@ export default function BatchRenderModal({
                       }}
                     >
                       <option value="jpeg">JPEG</option>
-                      <option value="tiff16">TIFF (16-bit)</option>
+                      <option value="tiff16">
+                        {outputMode === OUTPUT_MODE.NAS && isRemoteMode && window.__electron
+                          ? 'PNG（桌面导出，当前不支持 16 位 TIFF）' : 'TIFF (16-bit)'}
+                      </option>
                     </select>
                   </div>
                   
@@ -649,7 +855,7 @@ export default function BatchRenderModal({
                 取消
               </button>
               <button
-                onClick={handleStart}
+                onClick={() => handleStart()}
                 disabled={isSubmitting}
                 style={{
                   padding: '10px 24px',

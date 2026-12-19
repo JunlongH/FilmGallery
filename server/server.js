@@ -72,7 +72,6 @@ app.use('/api', apiLimiter);
 app.use(requestProfiler());
 // Compute guard - blocks heavy routes in NAS mode
 app.use(computeGuard);
-app.use(bodyParser.json({ limit: '10mb' }));
 // gzip/deflate for API JSON responses (not applied to static uploads)
 app.use(compression({ threshold: 1024 }));
 // CORS: allow native/file origins and an explicit FG_ALLOWED_ORIGINS list.
@@ -104,7 +103,7 @@ function corsOrigin(origin, callback) {
   }
   return callback(null, false);
 }
-app.use(cors({ origin: corsOrigin, credentials: true, preflightContinue: true }));
+app.use(cors({ origin: corsOrigin, credentials: true, preflightContinue: true, exposedHeaders: ['Content-Disposition', 'X-FilmGallery-Asset'] }));
 app.use((req, res, next) => {
   if (isLocalOrigin(req.headers.origin)) {
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -236,7 +235,6 @@ const mountRoutes = () => {
   // Mount order:
   //   app.options('*') [preflight short-circuit, top-level]
   //   → /uploads/* bearer auth + static files
-  //   → /api/shutdown [top-level, has own loopback gate]
   //   → auth middleware (HERE)
   //   → /api/auth [local setup, login, logout, status]
   //   → remaining /api/* routes
@@ -248,6 +246,10 @@ const mountRoutes = () => {
   // The upstream may be a local tunnel connector, so loopback is not an
   // authentication boundary. Every business request needs a bearer session.
   app.use(createAuthMiddleware({ accountStore, allowLoopback: false }));
+  // Two 65³ floating-point RGB tables can exceed the ordinary JSON body limit.
+  app.post(['/api/filmlab/export', '/api/filmlab/render', '/api/filmlab/preview',
+    '/api/photos/:id/render-positive'], bodyParser.json({ limit: '48mb' }));
+  app.use(bodyParser.json({ limit: '10mb' }));
   app.use('/api/auth', createAuthSettingsRouter({ accountStore }));
 
   // short-lived response caching for relatively static endpoints
@@ -268,6 +270,7 @@ const mountRoutes = () => {
   app.use('/api/filmlab', require('./routes/filmlab'));
   app.use('/api/conflicts', require('./routes/conflicts'));
   app.use('/api/health', require('./routes/health'));
+  app.use('/api/export-storage', require('./routes/export-storage'));
   app.use('/api/export', require('./routes/export')); // Batch export queue
   app.use('/api/batch-render', require('./routes/batch-render')); // Batch render
   app.use('/api/batch-download', require('./routes/batch-download')); // Batch download
@@ -408,7 +411,6 @@ CREATE TABLE IF NOT EXISTS ai_config (
   image_max_resolution TEXT DEFAULT 'medium',
   confirm_before_write INTEGER DEFAULT 1,
   max_tool_calls_per_request INTEGER DEFAULT 15,
-  engine TEXT DEFAULT 'legacy',
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -538,7 +540,10 @@ const seedLocations = async () => {
 		//   fully consolidated into schema-migration.js and have no callers.
 		// ========================================
 		const { runAllMigrations } = require('./utils/run-all-migrations');
-		await runAllMigrations();
+		const migrations = await runAllMigrations();
+		if (serverMode === 'nas' && migrations.failed > 0) {
+			throw new Error(`Database migration failed (${migrations.failed}). See the migration log.`);
+		}
 
 		// Load DB now that schema is confirmed.
 		const db = require('./db');
@@ -554,6 +559,7 @@ const seedLocations = async () => {
 			});
 		});
 		console.log('DB schema ensured');
+		require('./services/photo-file-cleanup').startCleanup();
 
 		// ── Phase 0: AI config column additions (idempotent for existing DBs) ──
 		const { runAsync: _runAsync } = require('./utils/db-helpers');
@@ -566,13 +572,15 @@ const seedLocations = async () => {
 			}
 		};
 		try {
-			await _ensureColumn('ai_config', 'engine', 'TEXT DEFAULT \'legacy\'');
 			await _ensureColumn('ai_config', 'budget_reset_at', 'TEXT');
 			await _ensureColumn('ai_models', 'tokens_per_dollar', 'INTEGER');
 			console.log('[SERVER] AI schema columns ensured.');
 		} catch (colErr) {
 			console.warn('[SERVER] AI column ensure (non-fatal):', colErr.message);
 		}
+
+		try { await require('./services/ai-config').migrateLegacyKeys(); }
+		catch (err) { console.error('[SERVER] AI key migration failed; AI is unavailable:', err.message); }
 
         // Recompute roll display_seq on startup. Now a single window-function
         // UPDATE (2C.1.3); the legacy ensureXxxColumn runtime fallbacks are
@@ -583,35 +591,20 @@ const seedLocations = async () => {
         console.log('[SERVER] Roll sequence recomputed.');
 
         // Configure only from an explicit operator-provided password. With no
-        // env var, the local /api/auth/setup endpoint is the bootstrap path.
+        // env var, local CLI or the managed Electron setup token provides bootstrap.
         console.log('[SERVER] Auth account configured:', accountStore.ensureConfigured());
 
         // (Removed old ad-hoc ALTER TABLE blocks as they are now in schema-migration.js)
 
-		// Graceful shutdown endpoint (localhost-only).
-		// MUST be registered BEFORE mountRoutes() so the /api/* 404 catch-all
-		// inside mountRoutes() does not shadow it.
-		const { createShutdownRouter } = require('./routes/shutdown');
-		app.use('/api/shutdown', createShutdownRouter({
-			onShutdown: () => {
-				console.log('[SERVER] Closing database connection...');
-				// Ensure WAL is checkpointed (or no-op in write-through) before exit
-				PreparedStmt.finalizeAllWithCheckpoint().catch((err) => {
-					console.error('[SERVER] finalizeAllWithCheckpoint error:', err && err.message ? err.message : err);
-				});
-				if (db && typeof db.close === 'function') {
-					db.close((err) => {
-						if (err) console.error('[SERVER] Error closing DB:', err);
-						else console.log('[SERVER] Database closed.');
-						process.exit(0);
-					});
-				} else {
-					process.exit(0);
-				}
-			},
-		}));
+        const mdnsService = require('./services/mdns-service');
+        let shuttingDown = false;
 
 		mountRoutes();
+        await Promise.all([
+          require('./routes/import').recoverJobs(),
+          require('./routes/batch-download').recoverJobs(),
+          require('./routes/batch-render').recoverJobs(),
+        ]);
 
 	// Port configuration:
 		// - Dev mode (ELECTRON_DEV=true or explicit PORT): use fixed port for easier debugging
@@ -714,10 +707,12 @@ const seedLocations = async () => {
 		// webview + dev tools can keep talking to http://127.0.0.1 without
 		// cert-error handling). Remote peers must use HTTPS.
 		let httpLoopbackPort = null;
+		let loopbackServer = null;
+		let lanServer = null;
 		if (tlsCreds) {
 			const httpAltPort = actualPort + 1;
 			try {
-				await new Promise((resolve, reject) => {
+				loopbackServer = await new Promise((resolve, reject) => {
 					const alt = app.listen(httpAltPort, '127.0.0.1');
 					alt.once('listening', () => resolve(alt));
 					alt.once('error', reject);
@@ -742,7 +737,7 @@ const seedLocations = async () => {
 					.find((it) => !it.internal && (it.family === 'IPv4' || it.family === 4));
 				const lanPort = parseInt(process.env.FG_LAN_HTTP_PORT || '4010', 10);
 				if (lanIp) {
-					await new Promise((resolve, reject) => {
+					lanServer = await new Promise((resolve, reject) => {
 						const srv = app.listen(lanPort, lanIp.address, () => resolve(srv));
 						srv.once('error', reject);
 					});
@@ -770,7 +765,6 @@ const seedLocations = async () => {
 		scheduleProfilerLog();
 		
 		// Initialize mDNS service for LAN auto-discovery
-		const mdnsService = require('./services/mdns-service');
 		const appInfo = require('./constants/app-info');
 		const mdnsEnabled = await mdnsService.initialize({
 			port: actualPort,
@@ -785,7 +779,9 @@ const seedLocations = async () => {
 		require('./services/digital-thumb-regen').scheduleDigitalThumbRegen();
 		
 		// Graceful shutdown on signals
-		const gracefulShutdown = async (signal) => {
+		async function gracefulShutdown(signal) {
+			if (shuttingDown) return;
+			shuttingDown = true;
 			console.log(`\n[SERVER] Received ${signal}. Shutting down gracefully...`);
 			
 			// Stop mDNS service first
@@ -799,13 +795,9 @@ const seedLocations = async () => {
 			
 			try {
 				// Step 1: Stop accepting new connections
-				await new Promise((resolve) => {
-					server.close(() => {
-						console.log('[SERVER] ✅ HTTP server closed.');
-						resolve();
-					});
-				});
-				
+                await Promise.all([server, loopbackServer, lanServer].filter(Boolean).map(listener =>
+                  new Promise(resolve => listener.close(resolve))));
+
 				// Step 2: Finalize prepared statements and checkpoint WAL
 				await PreparedStmt.finalizeAllWithCheckpoint();
 				
@@ -837,7 +829,7 @@ const seedLocations = async () => {
 					if (fs.existsSync(shmPath)) filesRemaining.push('SHM');
 					
 					if (filesRemaining.length > 0) {
-						console.warn(`[SERVER] ⚠️  ${filesRemaining.join(', ')} files still exist (will be cleaned on next startup)`);
+						console.warn(`[SERVER] SQLite recovery files retained: ${filesRemaining.join(', ')}`);
 					} else {
 						console.log('[SERVER] ✅ All database files cleaned up');
 					}
@@ -852,8 +844,11 @@ const seedLocations = async () => {
 				clearTimeout(forceExitTimer);
 				process.exit(1);
 			}
-		};
+		}
 		
+		if (typeof process.send === 'function') {
+			process.on('message', message => { if (message && message.type === 'filmgallery-shutdown') gracefulShutdown('parent IPC'); });
+		}
 		process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 		process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 		

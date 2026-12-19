@@ -1,11 +1,14 @@
-import { useState, useEffect, useRef } from 'react';
-import { getAuthToken } from '../api/client';
+import { useState, useContext, useMemo, useSyncExternalStore } from 'react';
+import { ApiContext } from '../context/ApiContext';
+import { galleryImageSource } from '../utils/galleryImageSource';
+import { getAuthToken, getAuthRevision, subscribeAuthChanges } from '../api/client';
 
 const loadedCache = new Set<string>();
 
 export interface CachedImageSource {
   uri: string;
   headers?: Record<string, string>;
+  cacheKey?: string;
 }
 
 export interface UseCachedImageResult {
@@ -18,38 +21,24 @@ export interface UseCachedImageResult {
 }
 
 export function useCachedImage(uri: string): UseCachedImageResult {
-  const [loaded, setLoaded] = useState<boolean>(loadedCache.has(uri));
-  const [error, setError] = useState<any>(null);
-  const startTimeRef = useRef<number>(Date.now());
-
+  const { baseUrl, backupUrl } = useContext(ApiContext);
+  const revision = useSyncExternalStore(subscribeAuthChanges, getAuthRevision, getAuthRevision);
+  const source = useMemo(() => uri ? galleryImageSource(uri, baseUrl, backupUrl, getAuthToken(), revision) : undefined,
+    [uri, baseUrl, backupUrl, revision]);
+  const key = source?.cacheKey ?? uri;
+  const started = useMemo(() => Date.now(), [key]);
+  const [completed, setCompleted] = useState<{ key: string; duration: number }>();
+  const [failure, setFailure] = useState<{ key: string; reason: unknown }>();
+  const loaded = loadedCache.has(key);
   const onLoadEnd = () => {
-    loadedCache.add(uri);
-    setLoaded(true);
+    if (!uri) return;
+    if (loadedCache.size >= 4096) loadedCache.delete(loadedCache.values().next().value!);
+    loadedCache.add(key);
+    setCompleted({ key, duration: Date.now() - started });
   };
-
-  const onError = (e: any) => {
-    setError(e?.nativeEvent || e);
-  };
-
-  const loadDuration: number | null = loaded ? Date.now() - startTimeRef.current : null;
-
-  useEffect(() => {
-    if (uri && loadedCache.has(uri) && !loaded) {
-      setLoaded(true);
-    }
-  }, [uri]);
-
-  const token = getAuthToken();
   return {
-    source: uri ? { uri, ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}) } : undefined,
-    loaded,
-    error,
-    onLoadEnd,
-    onError,
-    loadDuration,
+    source, loaded, error: failure?.key === key ? failure.reason : null, onLoadEnd,
+    onError: e => setFailure({ key, reason: e?.nativeEvent || e }),
+    loadDuration: completed?.key === key ? completed.duration : null,
   };
-}
-
-export function isImageCached(uri: string): boolean {
-  return loadedCache.has(uri);
 }

@@ -92,6 +92,10 @@ function createFilmsApi(http) {
        * Update film item
        */
       update: (id, data) => http.put(`/api/film-items/${id}`, data),
+
+      // entry._id must remain stable across retries. Returns 409 if reused
+      // with different content. Full replacements require shot_logs_expected.
+      appendShotLog: (id, entry) => http.post(`/api/film-items/${id}/shot-logs`, { entry }),
       
       /**
        * Delete film item

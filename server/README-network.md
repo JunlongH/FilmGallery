@@ -93,8 +93,7 @@ FilmGallery Local CA；账户登录后，Bearer 会话也会用于图片请求�
 
 首次启动前可在本机进程环境中临时设置 `FG_ADMIN_USERNAME` 和
 `FG_ADMIN_PASSWORD`，服务器只会把 scrypt 哈希写入 `auth-account.json`，不会
-记录密码。也可以先启动本机服务，再从 loopback 的 `/api/auth/setup` 完成一次性
-初始化。不要把密码写进仓库、Cloudflare 配置或聊天记录。
+记录密码。受管 Electron 可在首次运行时通过应用内界面初始化；独立服务和 NAS 请使用 `server/scripts/setup-account.js`，通过标准输入提供 JSON 账户信息。该命令拒绝覆盖已有账户。不要把密码写进仓库、Cloudflare 配置或聊天记录。
 
 服务器默认只允许 Electron `file://`、本机回环和 Capacitor 来源。若另外部署了
 浏览器前端，使用逗号分隔的 `FG_ALLOWED_ORIGINS` 显式列出来源，例如：

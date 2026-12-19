@@ -14,7 +14,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { rollsDir } = require('../config/paths');
 const { moveFileAsync, copyFileAsyncWithRetry } = require('../utils/file-helpers');
 
 /**
@@ -298,121 +297,6 @@ function computeNegativeRelPaths(folderName, baseName, originalExt) {
   };
 }
 
-// ============================================================================
-// DELETE ROLL HELPERS
-// ============================================================================
-
-const { uploadsDir } = require('../config/paths');
-
-/**
- * Convert a relative path to absolute uploads path.
- * 
- * @param {string|null} relPath - Relative path (e.g., "rolls/1/full/photo.jpg")
- * @returns {string|null} - Absolute path or null
- */
-function toUploadAbsPath(relPath) {
-  if (!relPath) return null;
-  const trimmed = relPath.replace(/^\/+/, '').replace(/^uploads\//, '');
-  return path.join(uploadsDir, trimmed);
-}
-
-/**
- * Safely delete files/folders with guard against deleting outside uploads.
- * 
- * @param {string[]} paths - Array of absolute paths to delete
- */
-function deleteFilesSafe(paths = []) {
-  const unique = Array.from(new Set(paths.filter(Boolean)));
-  for (const p of unique) {
-    try {
-      const abs = path.resolve(p);
-      if (!abs.startsWith(path.resolve(uploadsDir))) continue; // safety guard
-      if (fs.existsSync(abs)) fs.rmSync(abs, { recursive: true, force: true });
-    } catch (err) {
-      console.warn('[RollFileService] Failed to remove path', p, err.message);
-    }
-  }
-}
-
-/**
- * Deduce folder name from roll or photo paths.
- * 
- * @param {Object|null} roll - Roll record
- * @param {Object[]} photos - Array of photo records
- * @param {number} rollId - Roll ID as fallback
- * @returns {string} - Folder name
- */
-function deduceFolderName(roll, photos, rollId) {
-  if (roll?.folderName) return roll.folderName;
-  for (const p of photos || []) {
-    const rel = p.full_rel_path || p.positive_rel_path || p.negative_rel_path || p.thumb_rel_path;
-    if (!rel) continue;
-    const parts = rel.replace(/^\/+/, '').split('/');
-    const idx = parts.indexOf('rolls');
-    if (idx >= 0 && parts[idx + 1]) return parts[idx + 1];
-    if (parts[0]) return parts[0];
-  }
-  return String(rollId);
-}
-
-/**
- * Collect all file paths for a roll's photos.
- * 
- * @param {Object[]} photos - Array of photo records
- * @returns {string[]} - Array of absolute paths
- */
-function collectPhotoFilePaths(photos) {
-  const paths = [];
-  for (const p of photos || []) {
-    paths.push(toUploadAbsPath(p.full_rel_path));
-    paths.push(toUploadAbsPath(p.positive_rel_path));
-    paths.push(toUploadAbsPath(p.negative_rel_path));
-    paths.push(toUploadAbsPath(p.thumb_rel_path));
-    paths.push(toUploadAbsPath(p.positive_thumb_rel_path));
-    paths.push(toUploadAbsPath(p.negative_thumb_rel_path));
-    paths.push(toUploadAbsPath(p.original_rel_path));
-  }
-  return paths.filter(Boolean);
-}
-
-/**
- * Delete all files associated with a roll.
- * 
- * @param {Object} params - Delete parameters
- * @param {Object|null} params.roll - Roll record
- * @param {Object[]} params.photos - Array of photo records
- * @param {number} params.rollId - Roll ID
- */
-function deleteRollFiles({ roll, photos, rollId }) {
-  const folderName = deduceFolderName(roll, photos, rollId);
-  const folderPath = path.join(rollsDir, folderName);
-  const photoPaths = collectPhotoFilePaths(photos);
-
-  // Handle cover image if outside roll folder
-  // IMPORTANT: Skip covers that point to other resource folders (films, equipment, etc.)
-  // These are shared assets and should not be deleted with the roll
-  const cover = roll && (roll.cover_photo || roll.coverPath);
-  if (cover) {
-    // Skip if cover is in a protected folder (films, equipment, cameras, lenses, etc.)
-    const protectedFolders = ['/uploads/films/', '/uploads/equipment/', '/uploads/cameras/', 
-                              '/uploads/lenses/', '/uploads/flashes/', '/uploads/scanners/',
-                              '/uploads/film-backs/'];
-    const isProtected = protectedFolders.some(pf => 
-      cover.includes(pf) || cover.replace(/^\/uploads\//, '').startsWith(pf.replace('/uploads/', ''))
-    );
-    
-    if (!isProtected) {
-      const coverAbs = toUploadAbsPath(cover);
-      if (coverAbs && (!folderPath || !path.resolve(coverAbs).startsWith(path.resolve(folderPath)))) {
-        photoPaths.push(coverAbs);
-      }
-    }
-  }
-
-  // Remove roll folder and files (best-effort)
-  deleteFilesSafe([folderPath, ...photoPaths]);
-}
-
 module.exports = {
   // Core operations
   rmWithRetry,
@@ -429,13 +313,6 @@ module.exports = {
   // Path computation
   computePositiveRelPaths,
   computeNegativeRelPaths,
-  
-  // Delete helpers
-  toUploadAbsPath,
-  deleteFilesSafe,
-  deduceFolderName,
-  collectPhotoFilePaths,
-  deleteRollFiles,
   
   // Constants
   MAX_RETRIES,

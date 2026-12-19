@@ -112,7 +112,7 @@ describe('T.7 — 图像加载单网络请求 (P1-10)', () => {
   test('非 server-decode 路径使用单次 fetch(blob) 而非 new Image() + fetch()', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
     // 应有 fetch(imageUrl) → blob → createObjectURL
-    expect(src).toMatch(/(?:fetch|authFetch)\(imageUrl\)/);
+    expect(src).toMatch(/authFetch\(imageUrl, \{ signal \}\)/);
     expect(src).toMatch(/response\.blob/);
     expect(src).toMatch(/URL\.createObjectURL\(blob\)/);
   });
@@ -120,7 +120,8 @@ describe('T.7 — 图像加载单网络请求 (P1-10)', () => {
   test('EXIF 从同一 blob 解析（不再第二次 fetch）', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
     // 应有 blob.arrayBuffer() 而非 fetch(imageUrl).then(res => res.arrayBuffer())
-    expect(src).toMatch(/blob\.arrayBuffer/);
+    expect(src).toMatch(/prepareFilmSourceBlob\(blob\)/);
+    expect(readClientSrc('services/CpuRenderService.js')).toMatch(/storedJpegParts\(new Uint8Array\(await blob\.arrayBuffer\(\)\)\)/);
     // 不应有独立的 EXIF fetch（旧代码模式）
     expect(src).not.toMatch(/\/\/ Fetch and parse EXIF/);
   });
@@ -130,12 +131,11 @@ describe('T.7 — 图像加载单网络请求 (P1-10)', () => {
 // T.8: 竞态保护 active flag (P1-11)
 // ============================================================================
 describe('T.8 — 非 server-decode 竞态保护 (P1-11)', () => {
-  test('有 active flag + cleanup', () => {
+  test('切换照片会终止源请求并丢弃已取消的结果', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
-    // 非_server-decode 路径（fetch blob 路径）应有 active flag
-    expect(src).toMatch(/let active = true/);
-    expect(src).toMatch(/if\s*\(!active\)\s*return/);
-    expect(src).toMatch(/return\s*\(\)\s*=>\s*\{\s*active\s*=\s*false/);
+    expect(src).toMatch(/new AbortController\(\)/);
+    expect(src).toMatch(/if \(!signal\.aborted\) \{\s*displayedSourceRef\.current\s*=[^;]+;\s*setImage\(img\)/);
+    expect(src).toMatch(/return \(\) => \{\s*controller\.abort\(\)/);
   });
 });
 
@@ -302,24 +302,21 @@ describe('V.6 — handleSave/downloadClientJPEG async (P2-54/55)', () => {
     expect(src).toMatch(/const handleSave\s*=\s*async/);
   });
 
-  test('handleSave 使用 processCanvasWithRenderCoreAsync', () => {
+  test('图库保存从原始源渲染并在交给确认框前核对当前任务', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
-    // handleSave 内应有 await processCanvasWithRenderCoreAsync
-    const saveSection = src.substring(src.indexOf('const handleSave'), src.indexOf('handleHighQualityExport'));
-    expect(saveSection).toMatch(/await processCanvasWithRenderCoreAsync/);
+    const save = src.slice(src.indexOf('const handleSave ='), src.indexOf('const exportToLibrary'));
+    expect(save).toContain('await smartRenderPositive(photoId, params');
+    expect(save).toContain('if (!isCurrent()) return');
+    expect(save).toContain('await onSave(result.blob, isCurrent)');
   });
 
-  test('downloadClientJPEG 改为 async', () => {
+  test('downloads await rendering and save dialogs before starting the second format', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
-    expect(src).toMatch(/const downloadClientJPEG\s*=\s*async/);
-  });
-
-  test('downloadClientJPEG 使用 processCanvasWithRenderCoreAsync', () => {
-    const src = readClientSrc('components/FilmLab/FilmLab.jsx');
-    // downloadClientJPEG 在 handleGpuExport 之后定义
-    const dlStart = src.indexOf('const downloadClientJPEG');
-    const dlSection = src.substring(dlStart);
-    expect(dlSection).toMatch(/await processCanvasWithRenderCoreAsync/);
+    const start = src.indexOf('const handleDownload');
+    const download = src.slice(start, src.indexOf('const handleAutoBase', start));
+    expect(download).toContain('await smartRenderPositive(');
+    expect(download).toContain('await triggerBlobDownload(');
+    expect(download).toContain('await window.__electron.filmLabSaveAs(');
   });
 });
 

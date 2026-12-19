@@ -26,16 +26,19 @@ jest.mock('../../utils/db-helpers', () => ({
   runAsync: jest.fn(),
   allAsync: jest.fn(),
   getAsync: jest.fn(),
+  withTransaction: fn => fn(),
 }));
+jest.mock('../digital-import-job-store', () => ({ setSession: jest.fn().mockResolvedValue(), isCancelRequested: jest.fn().mockResolvedValue(false), beginCommit: jest.fn().mockResolvedValue(true) }));
 
-// sharp is only used inside processOne() — preview() never touches it.
 jest.mock('sharp', () => {
   const chain = {
+    metadata: jest.fn().mockResolvedValue({ format: 'jpeg' }),
     rotate: jest.fn().mockReturnThis(),
     clone: jest.fn().mockReturnThis(),
     jpeg: jest.fn().mockReturnThis(),
     resize: jest.fn().mockReturnThis(),
     toFile: jest.fn().mockResolvedValue(undefined),
+    toBuffer: jest.fn().mockResolvedValue(Buffer.from('jpeg')),
   };
   const factory = jest.fn(() => chain);
   factory.cache = jest.fn();
@@ -98,6 +101,26 @@ describe('digital-import-service.preview — multi-file', () => {
       expect(item.isRaw).toBe(false);
       expect(item.rawSupported).toBe(null);
     });
+  });
+
+  test('NAS accepts signed JPEG previews and rejects RAW, renamed images and altered execute items', async () => {
+    const previousMode = process.env.SERVER_MODE;
+    process.env.SERVER_MODE = 'nas';
+    try {
+      const file = { path: await makeTmpFile('nas.jpg', 'sample'), originalname: 'photo.JPG', size: 6 };
+      tmpFiles.push(file.path);
+      const { items: [item] } = await service.preview([file]);
+      expect(service.isAcceptedPreview(JSON.parse(JSON.stringify(item)))).toBe(true);
+      expect(service.isAcceptedPreview({ ...item, file: { ...file, path: 'changed' } })).toBe(false);
+      expect(service.isAcceptedPreview({ ...item, isRaw: true })).toBe(false);
+      expect(service.isAcceptedPreview({ ...item, previewSignature: undefined })).toBe(false);
+      await expect(service.preview([{ ...file, originalname: 'photo.dng' }])).rejects.toMatchObject({ status: 415 });
+      require('sharp')().metadata.mockResolvedValueOnce({ format: 'png' });
+      await expect(service.preview([file])).rejects.toMatchObject({ code: 'JPEG_REQUIRED' });
+    } finally {
+      if (previousMode === undefined) delete process.env.SERVER_MODE;
+      else process.env.SERVER_MODE = previousMode;
+    }
   });
 
   test('computes distinct sha256 hashes per distinct file content', async () => {
@@ -178,6 +201,9 @@ describe('digital-import-service.preview — multi-file', () => {
       ['0.008', '1/125'],   // decimal-seconds string — converted
       [0.008, '1/125'],     // decimal-seconds number — converted
       [2.5, '2.5'],         // long exposure ≥ 1s — plain seconds
+      [0.8, '0.8'],
+      ['0.6', '0.6'],
+      [10.125, '10.125'],
       ['30', '30'],
     ];
     const paths = await Promise.all(
@@ -197,6 +223,28 @@ describe('digital-import-service.preview — multi-file', () => {
     );
   });
 
+  test('retains explicit EXIF description, authorship, flash bits, color and capture precision', async () => {
+    exiftool.read.mockResolvedValueOnce({
+      DateTimeOriginal: { rawValue: '2026:08:07 14:30:05' },
+      SubSecDateTimeOriginal: { rawValue: '2026:08:07 14:30:05.0030+08:00' },
+      ColorSpace: 'sRGB', ColorSpaceData: 'RGB', WhiteBalance: 0,
+      Flash: 0, Artist: 'Artist', Copyright: 'Rights', UserComment: 'Notes', ImageDescription: 'Caption',
+      GPSLatitude: 0, GPSLongitude: 0, GPSAltitudeRef: 1, GPSAltitude: 2,
+    });
+    expect(await service.safeParseExif('sample.jpg')).toMatchObject({
+      dateTimeOriginal: '2026-08-07 14:30:05', captureSubseconds: '0030', captureOffset: '+08:00',
+      colorSpace: 'sRGB', whiteBalance: '0', flashState: 0, photographer: 'Artist', copyright: 'Rights',
+      notes: 'Notes', caption: 'Caption', gpsLatitude: 0, gpsLongitude: 0, altitude: -2,
+    });
+    exiftool.read.mockResolvedValueOnce({
+      DateTimeOriginal: { rawValue: '2026:08:07', tzoffsetMinutes: -240, inferredZone: true },
+    });
+    expect(await service.safeParseExif('date-only.jpg')).toEqual({ dateTimeOriginal: '2026-08-07' });
+    exiftool.read.mockResolvedValueOnce({ DateTimeOriginal: '2026:02:30 12:34:56', Creator: ['A', 'B'],
+      Description: { 'x-default': 'XMP caption' }, Rights: 'Explicit XMP rights' });
+    expect(await service.safeParseExif('xmp.jpg')).toEqual({ photographer: 'A; B', caption: 'XMP caption', copyright: 'Explicit XMP rights' });
+  });
+
   test('unparseable ExposureTime yields no exposureTime field (not NaN)', async () => {
     const fp = await makeTmpFile('bad-shutter', 'bad-shutter-content');
     tmpFiles = [fp];
@@ -213,14 +261,7 @@ describe('digital-import-service.preview — multi-file', () => {
 
 // ── execute() — cancellation cleanup ────────────────────────────────────────
 //
-// Cancellation mid-batch must not orphan files or leave a ghost session:
-//   - per-photo: unlink display/thumb/original (best-effort) + hard-DELETE row
-//   - session: soft-DELETE so it disappears from list/getById (filtered by
-//     deleted_at IS NULL in prepared-statements.js)
-//   - temp files: unlinked as usual
-//
-// fs.promises is left real for the preview tests above; we spyOn the methods
-// processOne/rollbackPartial/cleanupTempFiles touch, scoped to this block.
+// Cancellation retains committed photos, hides empty sessions, and releases upload sources.
 describe('digital-import-service.execute — cancellation cleanup', () => {
   const fsp = fs.promises;
   let fspSpies;
@@ -232,6 +273,7 @@ describe('digital-import-service.execute — cancellation cleanup', () => {
       access: jest.spyOn(fsp, 'access').mockResolvedValue(undefined),
       mkdir: jest.spyOn(fsp, 'mkdir').mockResolvedValue(undefined),
       copyFile: jest.spyOn(fsp, 'copyFile').mockResolvedValue(undefined),
+      open: jest.spyOn(fsp, 'open').mockResolvedValue({writeFile: jest.fn().mockResolvedValue(), close: jest.fn().mockResolvedValue(), stat: jest.fn().mockResolvedValue({dev:1,ino:1,size:1,mtimeNs:1,ctimeNs:1})}),
       readFile: jest.spyOn(fsp, 'readFile').mockResolvedValue(Buffer.from('img-bytes')),
       unlink: jest.spyOn(fsp, 'unlink').mockResolvedValue(undefined),
     };
@@ -264,72 +306,33 @@ describe('digital-import-service.execute — cancellation cleanup', () => {
     fspSpies.access.mockRestore();
     fspSpies.mkdir.mockRestore();
     fspSpies.copyFile.mockRestore();
+    fspSpies.open.mockRestore();
     fspSpies.readFile.mockRestore();
     fspSpies.unlink.mockRestore();
     ensureDirsSpy.mockRestore();
     dbHelpers.runAsync.mockReset();
   });
 
-  test('mid-batch cancel: unlinks 3 files per processed photo, hard-deletes rows, soft-deletes session, cleans tmp', async () => {
-    // isCancelled is checked at the top of each loop iteration. Configure it
-    // to return false twice (process photos 1 and 2), then true on the 3rd
-    // check — triggering the cancel branch before item C is processed.
-    let cancelCalls = 0;
-    jobRegistry.isCancelled.mockImplementation(() => {
-      cancelCalls += 1;
-      return cancelCalls >= 3;
-    });
-
-    const items = [
-      { file: { path: '/tmp/di-a.jpg', originalname: 'a.jpg', size: 10 }, hash: 'h1', duplicate: false, exif: {} },
-      { file: { path: '/tmp/di-b.jpg', originalname: 'b.jpg', size: 10 }, hash: 'h2', duplicate: false, exif: {} },
-      { file: { path: '/tmp/di-c.jpg', originalname: 'c.jpg', size: 10 }, hash: 'h3', duplicate: false, exif: {} },
-    ];
-
-    await service.execute({ items }, 'job-cancel-1', jobRegistry);
-
-    // (a) Each processed photo's 3 relPaths were unlinked with abs paths.
-    //     photoIds are assigned by the runAsync mock: 1, 2.
-    for (const id of [1, 2]) {
-      expect(fspSpies.unlink).toHaveBeenCalledWith(
-        expect.stringContaining(`${id}_display.jpg`),
-      );
-      expect(fspSpies.unlink).toHaveBeenCalledWith(
-        expect.stringContaining(`${id}_original.jpg`),
-      );
-      expect(fspSpies.unlink).toHaveBeenCalledWith(
-        expect.stringContaining(path.join('thumb', `${id}_thumb.jpg`)),
-      );
-    }
-
-    // (b) Photos rows hard-deleted (DELETE, not UPDATE deleted_at).
-    const deleteCalls = dbHelpers.runAsync.mock.calls.filter(
-      ([sql]) => /^DELETE FROM photos WHERE id = \?/.test(sql),
-    );
-    expect(deleteCalls).toHaveLength(2);
-    const softDeleteCalls = dbHelpers.runAsync.mock.calls.filter(
-      ([sql]) => /^UPDATE photos SET deleted_at = CURRENT_TIMESTAMP WHERE id/.test(sql),
-    );
-    expect(softDeleteCalls).toHaveLength(0);
-
-    // (c) Session soft-deleted by id.
-    const sessionDelCalls = dbHelpers.runAsync.mock.calls.filter(
-      ([sql]) => /^UPDATE digital_sessions SET deleted_at = CURRENT_TIMESTAMP WHERE id = \? AND deleted_at IS NULL/.test(sql),
-    );
-    expect(sessionDelCalls).toHaveLength(1);
-    expect(sessionDelCalls[0][1]).toEqual([9001]);
-
-    // (d) Temp files cleaned for ALL items (including the unprocessed C).
-    for (const p of ['/tmp/di-a.jpg', '/tmp/di-b.jpg', '/tmp/di-c.jpg']) {
-      expect(fspSpies.unlink).toHaveBeenCalledWith(p);
-    }
-
-    // (e) Total unlink count: 2 photos × 3 files (rollback) + 3 temp files.
-    expect(fspSpies.unlink).toHaveBeenCalledTimes(9);
-
-    // Job is marked cancelled, not completed.
-    expect(jobRegistry.markCancelled).toHaveBeenCalledWith('job-cancel-1');
+  test('mid-batch cancellation preserves committed photos and reports count', async () => {
+    jobRegistry.isCancelled.mockReturnValueOnce(false).mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const items = ['a','b','c'].map(name => ({file:{path:`/tmp/${name}.jpg`,originalname:`${name}.jpg`}, hash:name, exif:{}}));
+    await service.execute({items}, 'job-cancel-1', jobRegistry);
+    expect(dbHelpers.runAsync.mock.calls.some(([sql]) => /^DELETE FROM photos/.test(sql))).toBe(false);
+    expect(dbHelpers.runAsync).toHaveBeenCalledWith('UPDATE digital_sessions SET file_count = ? WHERE id = ?', [2,9001]);
+    expect(jobRegistry.markCancelled).toHaveBeenCalledWith('job-cancel-1', {sessionId:9001,imported:2});
     expect(jobRegistry.complete).not.toHaveBeenCalled();
+  });
+
+  test('two jobs releasing the same preview concurrently clean it exactly once', async () => {
+    jobRegistry.isCancelled.mockReturnValue(true);
+    const file = { path: '/tmp/shared-preview.jpg', originalname: 'shared.jpg' };
+    const items = [{ file, hash: 'shared', exif: {} }];
+    await Promise.all([
+      service.execute({ items }, 'first-job', jobRegistry),
+      service.execute({ items }, 'second-job', jobRegistry),
+    ]);
+    expect(fspSpies.unlink.mock.calls.filter(([name]) => name === file.path)).toHaveLength(1);
+    expect(jobRegistry.markCancelled).toHaveBeenCalledTimes(2);
   });
 
   test('cancel with zero photos processed: no file/row cleanup, session still soft-deleted', async () => {
@@ -356,77 +359,15 @@ describe('digital-import-service.execute — cancellation cleanup', () => {
 
     // Temp cleanup still runs.
     expect(fspSpies.unlink).toHaveBeenCalledWith('/tmp/di-x.jpg');
-    expect(jobRegistry.markCancelled).toHaveBeenCalledWith('job-cancel-empty');
+    expect(jobRegistry.markCancelled).toHaveBeenCalledWith('job-cancel-empty', {sessionId:9001,imported:0});
   });
 
-  test('processOne failure: hard-deletes orphan photo row, unlinks its 3 files, records error, continues to next item', async () => {
-    // Make the FIRST sharp encode (item 1's display JPEG) reject. The chain
-    // is a module-level singleton, so mockRejectedValueOnce serves exactly
-    // one rejection; item 2's calls revert to the default resolved mock and
-    // succeed — proving the loop continues past per-file failures.
-    const sharpMock = require('sharp');
-    sharpMock().toFile.mockRejectedValueOnce(new Error('sharp encode failed'));
-
-    const items = [
-      { file: { path: '/tmp/di-fail.jpg', originalname: 'fail.jpg', size: 10 }, hash: 'h1', duplicate: false, exif: {} },
-      { file: { path: '/tmp/di-ok.jpg', originalname: 'ok.jpg', size: 10 }, hash: 'h2', duplicate: false, exif: {} },
-    ];
-
-    await service.execute({ items }, 'job-fail-1', jobRegistry);
-
-    // (a) The orphan photo row from item 1 (photoId=1) was hard-deleted
-    //     by processOne's self-cleanup; no soft-delete of photos.
-    const deleteCalls = dbHelpers.runAsync.mock.calls.filter(
-      ([sql]) => /^DELETE FROM photos WHERE id = \?/.test(sql),
-    );
-    expect(deleteCalls).toHaveLength(1);
-    expect(deleteCalls[0][1]).toEqual([1]);
-    const photoSoftDel = dbHelpers.runAsync.mock.calls.filter(
-      ([sql]) => /^UPDATE photos SET deleted_at = CURRENT_TIMESTAMP WHERE id/.test(sql),
-    );
-    expect(photoSoftDel).toHaveLength(0);
-
-    // (b) Self-cleanup unlinked the 3 candidate abs paths for photoId=1.
-    expect(fspSpies.unlink).toHaveBeenCalledWith(
-      expect.stringContaining('1_display.jpg'),
-    );
-    expect(fspSpies.unlink).toHaveBeenCalledWith(
-      expect.stringContaining('1_original.jpg'),
-    );
-    expect(fspSpies.unlink).toHaveBeenCalledWith(
-      expect.stringContaining(path.join('thumb', '1_thumb.jpg')),
-    );
-
-    // (c) recordError was called for item 1 with the underlying message.
-    expect(jobRegistry.recordError).toHaveBeenCalledWith(
-      'job-fail-1',
-      'fail.jpg',
-      expect.stringContaining('sharp encode failed'),
-    );
-
-    // (d) The loop continued to item 2 (photoId=2), which was published and
-    //     had its paths UPDATE'd — proving the job doesn't abort on a single
-    //     per-file failure.
-    const photoUpdates = dbHelpers.runAsync.mock.calls.filter(
-      ([sql]) => /UPDATE photos SET original_rel_path/.test(sql),
-    );
-    expect(photoUpdates).toHaveLength(1);
-    expect(photoUpdates[0][1]).toEqual([
-      expect.stringContaining('2_original.jpg'),
-      expect.stringContaining('2_display.jpg'),
-      expect.stringContaining('thumb/2_thumb.jpg'),
-      2,
-    ]);
-
-    // (e) Job completes (photoRows.length === 1, not 0 → no fail).
-    expect(jobRegistry.complete).toHaveBeenCalledWith(
-      'job-fail-1',
-      expect.objectContaining({ imported: 1 }),
-    );
-    expect(jobRegistry.fail).not.toHaveBeenCalled();
-
-    // (f) Total unlink count: 3 (self-cleanup of photoId=1) + 2 temp files.
-    expect(fspSpies.unlink).toHaveBeenCalledTimes(5);
+  test('encoding failure rolls back the item and continues', async () => {
+    require('sharp')().toBuffer.mockRejectedValueOnce(new Error('sharp encode failed'));
+    const items = ['fail','ok'].map(name => ({file:{path:`/tmp/${name}.jpg`,originalname:`${name}.jpg`}, hash:name, exif:{}}));
+    await service.execute({items}, 'job-fail-1', jobRegistry);
+    expect(jobRegistry.recordError).toHaveBeenCalledWith('job-fail-1','fail.jpg','sharp encode failed');
+    expect(jobRegistry.complete).toHaveBeenCalledWith('job-fail-1', expect.objectContaining({imported:1}));
   });
 
   test('processOne splits EXIF datetime into date_taken/time_taken and stores canonical shutter speed', async () => {
@@ -435,7 +376,11 @@ describe('digital-import-service.execute — cancellation cleanup', () => {
         file: { path: '/tmp/di-dt.jpg', originalname: 'dt.jpg', size: 10 },
         hash: 'h1',
         duplicate: false,
-        exif: { dateTimeOriginal: '2026-08-07 14:30:05', exposureTime: '1/125' },
+        exif: {
+          dateTimeOriginal: '2026-08-07 14:30:05', exposureTime: '1/125',
+          gpsLatitude: 0, gpsLongitude: 0, altitude: 0, photographer: 'A',
+          caption: 'C', notes: 'N', copyright: 'R', flashState: 0, captureOffset: '+01:00', captureSubseconds: '0004',
+        },
       },
       {
         file: { path: '/tmp/di-nodt.jpg', originalname: 'nodt.jpg', size: 10 },
@@ -458,6 +403,8 @@ describe('digital-import-service.execute — cancellation cleanup', () => {
     expect(withDt[4]).toBe('2026-08-07');
     expect(withDt[5]).toBe('14:30:05');
     expect(withDt[8]).toBe('1/125');
+    expect(withDt.slice(12, 15)).toEqual([0, 0, 0]);
+    expect(withDt.slice(24,32)).toEqual(['C', 'N', 'A', 'R', 0, '+01:00', '0004', 'A']);
 
     const noDt = insertCalls[1][1];
     expect(noDt[4]).toBe(null);

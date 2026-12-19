@@ -1,11 +1,17 @@
-import colorSpace from './color-space.mjs';
-import exposure from './exposure.mjs';
-import toneCurves from './tone-curves.mjs';
+import shared from './index.js';
 
-const _sharedExports = {
-    ...colorSpace,
-    ...exposure,
-    ...toneCurves
-};
+export const {
+  applyExposure,
+  applyGamma,
+  applyWhiteBalance,
+  evToGain,
+  filmicACES,
+  highlightRollOff,
+  linearToSrgb,
+  reinhard,
+  reinhardExtended,
+  removeGamma,
+  srgbToLinear,
+} = shared;
 
-export default _sharedExports;
+export default shared;

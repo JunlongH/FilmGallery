@@ -13,7 +13,7 @@ function createPhotosApi(http) {
     /**
      * Search photos with filters
      */
-    search: (filters = {}) => http.get('/api/photos/search', filters),
+    search: (filters = {}) => http.get('/api/photos', filters),
     
     /**
      * Get single photo by ID (server route: GET /api/photos/single/:id)

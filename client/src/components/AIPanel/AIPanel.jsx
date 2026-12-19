@@ -4,7 +4,7 @@ import { Button, Input, Tooltip, Spinner, Chip, Popover, PopoverTrigger, Popover
 import {
   Bot, Send, Trash2, X, History, Plus, ArrowLeft, MessageSquare,
   Image as ImageIcon, ImageOff, Zap, ChevronDown, Cpu,
-  Camera, Database, SlidersHorizontal,
+  Camera, Database, SlidersHorizontal, Search,
 } from 'lucide-react';
 import { useAIPanel } from './AIPanelContext';
 import { useAIContext } from '../../hooks/useAIContext';
@@ -14,6 +14,7 @@ import {
   getPromptShortcuts, getPromptTemplates, getConfiguredModels,
 } from '../../api/ai';
 import MessageBubble from './MessageBubble';
+import AgentUiPanel from './AgentUiPanel';
 
 const TEMPLATE_ICONS = {
   bot: Bot,
@@ -23,7 +24,7 @@ const TEMPLATE_ICONS = {
 };
 
 export default function AIPanel() {
-  const { isOpen, closePanel, panelWidth, setPanelWidth, conversationId, setConversationId, overlayContext } = useAIPanel();
+  const { isOpen, closePanel, panelWidth, setPanelWidth, conversationId, setConversationId, overlayContext, setFilmLabActionHost } = useAIPanel();
   const routeContext = useAIContext();
   // Memoise so useCallback deps (handleSend, handleShortcut) don't change every
   // render. Spreading without memoisation produced a new object identity each
@@ -33,9 +34,11 @@ export default function AIPanel() {
     [routeContext, overlayContext]
   );
   const [inputText, setInputText] = useState('');
+  const [panelMode, setPanelMode] = useState('chat');
   const [showHistory, setShowHistory] = useState(false);
   const [historyList, setHistoryList] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState('');
   const [attachPhoto, setAttachPhoto] = useState(false);
   const [shortcuts, setShortcuts] = useState([]);
   const [templates, setTemplates] = useState([]);
@@ -144,12 +147,11 @@ export default function AIPanel() {
 
   // 自动滚动到底部
   useEffect(() => {
-    if (scrollContainerRef.current) {
-      requestAnimationFrame(() => {
-        scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
-      });
-    }
-  }, [messages]);
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const frame = requestAnimationFrame(() => { container.scrollTop = container.scrollHeight; });
+    return () => cancelAnimationFrame(frame);
+  }, [messages, panelMode, isOpen]);
 
   // 打开时聚焦输入框
   useEffect(() => {
@@ -203,10 +205,10 @@ export default function AIPanel() {
 
   // ─── 历史记录 ───
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (search = '') => {
     setHistoryLoading(true);
     try {
-      const list = await getConversations();
+      const list = await getConversations(search);
       setHistoryList(Array.isArray(list) ? list : []);
     } catch (err) {
       console.error('[AIPanel] 加载历史失败:', err);
@@ -216,10 +218,15 @@ export default function AIPanel() {
     }
   }, []);
 
+  useEffect(() => {
+    if (!showHistory) return undefined;
+    const timer = setTimeout(() => loadHistory(historyQuery.trim()), historyQuery ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [showHistory, historyQuery, loadHistory]);
+
   const handleToggleHistory = useCallback(() => {
-    if (!showHistory) loadHistory();
     setShowHistory(v => !v);
-  }, [showHistory, loadHistory]);
+  }, []);
 
   const handleSelectConversation = useCallback(async (conv) => {
     setConversationId(conv.id);
@@ -288,7 +295,7 @@ export default function AIPanel() {
               </>
             )}
 
-            {!showHistory && (
+            {!showHistory && panelMode === 'chat' && (
               <>
                 <Tooltip content="历史对话" size="sm">
                   <Button isIconOnly variant="light" size="sm" radius="lg"
@@ -322,8 +329,15 @@ export default function AIPanel() {
             </Tooltip>
           </div>
 
+          <div role="group" aria-label="助手模式" className="flex gap-1 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800">
+            <Button size="sm" variant={panelMode === 'chat' ? 'solid' : 'light'} aria-pressed={panelMode === 'chat'}
+              onPress={() => setPanelMode('chat')}>对话</Button>
+            <Button size="sm" variant={panelMode === 'ui' ? 'solid' : 'light'} aria-pressed={panelMode === 'ui'}
+              onPress={() => { setShowHistory(false); setPanelMode('ui'); }}>界面操作</Button>
+          </div>
+
           {/* 模板 + 模型选择器（非历史模式时显示） */}
-          {!showHistory && (
+          {!showHistory && panelMode === 'chat' && (
             <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-zinc-100 dark:border-zinc-800/50 flex-shrink-0">
               {/* 模板选择器 */}
               <Popover placement="bottom-start">
@@ -418,12 +432,18 @@ export default function AIPanel() {
           )}
 
           {/* 历史对话列表 */}
-          {showHistory ? (
+          {panelMode === 'ui' ? <>
+            <AgentUiPanel />
+            {aiContext.viewMode === 'filmlab' && <div data-filmlab-ui-mode ref={setFilmLabActionHost} className="px-3 pb-3" />}
+          </> : showHistory ? (
             <div className="flex-1 overflow-y-auto custom-scrollbar">
+              <div className="px-3 py-2">
+                <Input size="sm" value={historyQuery} onValueChange={setHistoryQuery} placeholder="搜索标题或消息" startContent={<Search className="w-4 h-4 text-zinc-400" />} aria-label="搜索历史对话" />
+              </div>
               {historyLoading ? (
                 <div className="flex items-center justify-center h-32"><Spinner size="sm" /></div>
               ) : historyList.length === 0 ? (
-                <div className="flex flex-col items-center justify-center h-32 text-sm text-zinc-400">暂无历史对话</div>
+                <div className="flex flex-col items-center justify-center h-32 text-sm text-zinc-400">{historyQuery.trim() ? '没有匹配的对话' : '暂无历史对话'}</div>
               ) : (
                 <div className="py-1">
                   {historyList.map(conv => (
@@ -436,6 +456,7 @@ export default function AIPanel() {
                         <p className="text-xs text-zinc-400 dark:text-zinc-500">
                           {conv.message_count || 0} 条消息 · {new Date(conv.updated_at).toLocaleDateString('zh-CN')}
                         </p>
+                        {conv.summary && <p className="text-xs text-zinc-400 dark:text-zinc-500 truncate">{conv.summary}</p>}
                       </div>
                       <Button isIconOnly variant="light" size="sm" radius="lg"
                         onPress={(e) => handleDeleteConversation(e, conv.id)}
@@ -501,6 +522,7 @@ export default function AIPanel() {
 
               {/* 输入区 */}
               <div className="px-3 py-3 border-t border-zinc-200 dark:border-zinc-800 flex-shrink-0">
+                {aiContext.viewMode === 'filmlab' && <div ref={setFilmLabActionHost} />}
                 {/* 附件指示 */}
                 {isInPhotoView && (
                   <div className="flex items-center gap-1.5 mb-2">

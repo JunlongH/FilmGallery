@@ -17,22 +17,46 @@ import {
   FlatList,
   TouchableOpacity,
   ActivityIndicator,
-  ScrollView,
   KeyboardAvoidingView,
   Platform,
+  Alert,
+  Image,
 } from 'react-native';
 import { useTheme, Button, TextInput, ProgressBar, RadioButton } from 'react-native-paper';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import * as ImagePicker from 'expo-image-picker';
+import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { ApiContext } from '../../context/ApiContext';
 import { api } from '../../api/client';
 import { useApiQuery } from '../../hooks/useApiQuery';
 import { invalidateQueries } from '../../api/queryCache';
+import { overviewPhotoPrefix } from '../../api/stats';
 import { useT, getLanguage } from '../../i18n';
 import { Icon } from '../../components/ui';
 import { parseLocalDate } from '../../utils/date';
 
-type Phase = 'idle' | 'previewing' | 'reviewing' | 'importing' | 'done' | 'error';
+// A cancelled worker may still be processing a file. Refresh once the server
+// reaches a terminal state, even if the screen has already been unmounted.
+function refreshAfterCancellation(jobId: string, refresh: () => void): void {
+  let remaining = 120;
+  const poll = async () => {
+    try {
+      const job = await api.digitalImport.progress(jobId);
+      if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled' || job.status === 'interrupted') {
+        refresh();
+        return;
+      }
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) { refresh(); return; }
+    }
+    if (--remaining > 0) setTimeout(poll, 1000);
+    else refresh();
+  };
+  setTimeout(poll, 1000);
+}
+
+type Phase = 'idle' | 'previewing' | 'reviewing' | 'importing' | 'done' | 'cancelled' | 'interrupted' | 'error';
 
 interface PreviewFile {
   path: string;
@@ -40,6 +64,7 @@ interface PreviewFile {
   size?: number;
 }
 interface PreviewItem {
+  localUri?: string;
   file: PreviewFile;
   hash: string;
   duplicate: boolean;
@@ -59,11 +84,12 @@ interface PreviewResponse {
   exif_summary?: ExifSummary;
 }
 interface ProgressResponse {
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
   total: number;
   done: number;
   failed: number;
   errors?: Array<{ file?: string; error?: string }>;
+  result?: { sessionId?: number; imported?: number };
 }
 
 interface AlbumOption {
@@ -71,6 +97,39 @@ interface AlbumOption {
   title: string;
   parent_id?: number | null;
   photo_count?: number;
+}
+
+function importErrorMessage(error: unknown, t: ReturnType<typeof useT>) {
+  const err = error as { status?: number; message?: string; body?: { code?: string } } | null;
+  if (err?.status === 401) return t('digital.import.signIn');
+  if (err?.status === 413) return t('digital.import.tooLarge');
+  if (err?.body?.code === 'JPEG_REQUIRED') return t('digital.import.jpegOnly');
+  if (err?.body?.code === 'PREVIEW_EXPIRED') return t('digital.import.previewExpired');
+  if (err?.body?.code === 'E_NAS_NO_COMPUTE') return t('digital.import.unavailable');
+  if (err?.status === 503) return t('digital.import.serviceUnavailable');
+  return err?.message;
+}
+
+async function pickImportPhotos(jpegOnly: boolean) {
+  if (Platform.OS === 'android') {
+    const result = await DocumentPicker.getDocumentAsync({
+      type: jpegOnly ? 'image/jpeg' : 'image/*',
+      multiple: true,
+      copyToCacheDirectory: true,
+    });
+    return result.assets?.map(asset => ({
+      uri: asset.uri,
+      fileName: asset.name,
+      mimeType: asset.mimeType,
+    })) ?? [];
+  }
+  const result = await ImagePicker.launchImageLibraryAsync({
+    mediaTypes: ['images'],
+    allowsMultipleSelection: true,
+    selectionLimit: 0,
+    quality: 1,
+  });
+  return result.assets ?? [];
 }
 
 export default function DigitalImportScreen() {
@@ -86,6 +145,19 @@ export default function DigitalImportScreen() {
   const [uploadPct, setUploadPct] = useState(0);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const pickInProgress = useRef(false);
+  const allowLeave = useRef(false);
+  const pickerCopies = useRef(new Set<string>());
+  const mounted = useRef(true);
+  const releasePickerCopies = useCallback((uris: Iterable<string>) => {
+    for (const uri of uris) {
+      if (pickerCopies.current.delete(uri)) void Promise.resolve(FileSystem.deleteAsync(uri, { idempotent: true })).catch(() => {});
+    }
+  }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; releasePickerCopies(Array.from(pickerCopies.current)); };
+  }, [releasePickerCopies]);
 
   const [selectedAlbumId, setSelectedAlbumId] = useState<number | null>(
     typeof routeAlbumId === 'number' ? routeAlbumId : null,
@@ -97,6 +169,7 @@ export default function DigitalImportScreen() {
   const [importError, setImportError] = useState<string | null>(null);
   const [errorIsPartial, setErrorIsPartial] = useState(false);
   const [importedCount, setImportedCount] = useState(0);
+  const [cancelRequested, setCancelRequested] = useState(false);
 
   const albumsKey = baseUrl ? `digitalAlbums@${baseUrl}` : null;
   const albumsQuery = useApiQuery<AlbumOption[]>(
@@ -104,6 +177,11 @@ export default function DigitalImportScreen() {
     () => api.http.get('/api/albums', { include_deleted: false }),
   );
   const albums = useMemo(() => albumsQuery.data ?? [], [albumsQuery.data]);
+  const { data: server } = useApiQuery<{ mode?: string; capabilities?: { jpegImport?: boolean; compute?: boolean } }>(
+    baseUrl ? `digitalImportCapabilities@${baseUrl}` : null, () => api.http.get('/api/discover'),
+  );
+  const importAvailable = server?.capabilities?.jpegImport ?? server?.capabilities?.compute ?? (server?.mode !== 'nas');
+  const jpegOnly = server?.mode === 'nas' && importAvailable;
 
   useEffect(() => {
     navigation.setOptions({ title: t('digital.import.title') });
@@ -115,19 +193,26 @@ export default function DigitalImportScreen() {
     setUploadPct(Math.max(0, Math.min(100, Math.round(pct))));
   }, []);
 
-  const handlePick = useCallback(async () => {
-    if (phase === 'previewing' || phase === 'importing') return;
+  const handlePick = useCallback(async (append = false) => {
+    if (pickInProgress.current || phase === 'previewing' || phase === 'importing') return;
+    pickInProgress.current = true;
     setPreviewError(null);
     setPhase('previewing');
     setUploadPct(0);
+    let cachedPhotos: string[] = [];
     try {
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        allowsMultipleSelection: true,
-        selectionLimit: 0,
-        quality: 1,
-      });
-      if (result.canceled || !result.assets || result.assets.length === 0) {
+      const assets = await pickImportPhotos(jpegOnly);
+      if (Platform.OS === 'android' && FileSystem.cacheDirectory) {
+        const pickerCache = FileSystem.cacheDirectory + 'DocumentPicker/';
+        cachedPhotos = assets.map(asset => asset.uri).filter(uri => {
+          if (!uri.startsWith(pickerCache)) return false;
+          const name = uri.slice(pickerCache.length);
+          try { return !!name && !/[\\/]/.test(decodeURIComponent(name)) && !['.', '..'].includes(decodeURIComponent(name)); } catch { return false; }
+        });
+        cachedPhotos.forEach(uri => pickerCopies.current.add(uri));
+      }
+      if (!mounted.current) { releasePickerCopies(cachedPhotos); return; }
+      if (assets.length === 0) {
         setPhase(preview ? 'reviewing' : 'idle');
         return;
       }
@@ -135,12 +220,17 @@ export default function DigitalImportScreen() {
       // path is slow, and a single batched request easily outlives the client
       // timeout for a handful of full-quality photos; per-file requests keep
       // every upload small enough to survive it.
-      const assets = result.assets;
+      if (jpegOnly && assets.some(asset => asset.fileName
+        ? !/\.jpe?g$/i.test(asset.fileName)
+        : asset.mimeType?.startsWith('image/') && asset.mimeType !== 'image/jpeg')) {
+        throw new Error(t('digital.import.jpegOnly'));
+      }
       const allItems: PreviewItem[] = [];
       let duplicates = 0;
       let raws = 0;
       let lastSummary: ExifSummary | undefined;
       for (let i = 0; i < assets.length; i++) {
+        if (!mounted.current) return;
         const asset = assets[i];
         const makeForm = () => {
           const form = new FormData();
@@ -158,11 +248,12 @@ export default function DigitalImportScreen() {
               onUploadProgress(((i + pct / 100) / assets.length) * 100);
             });
           } catch (e) {
-            if (attempt === 1) throw e;
+            if (attempt === 1 || (e as { status?: number })?.status) throw e;
           }
         }
+        if (!mounted.current) return;
         if (!res) throw new Error(t('digital.import.errorPreview'));
-        allItems.push(...res.items);
+        allItems.push(...res.items.map(item => ({ ...item, localUri: asset.uri })));
         duplicates += res.duplicates;
         raws += res.raws;
         if (res.exif_summary) lastSummary = res.exif_summary;
@@ -174,48 +265,76 @@ export default function DigitalImportScreen() {
         raws,
         exif_summary: lastSummary,
       };
-      setPreview(res);
+      if (!mounted.current) return;
+      const nextPreview = append && preview ? { ...res, items: [...preview.items, ...res.items], total: preview.total + res.total, duplicates: preview.duplicates + res.duplicates, raws: preview.raws + res.raws } : res;
+      const referenced = new Set(nextPreview.items.map(item => item.localUri));
+      releasePickerCopies(Array.from(pickerCopies.current).filter(uri => !referenced.has(uri)));
+      cachedPhotos = [];
+      setPreview(nextPreview);
       setPreviewError(null);
       setPhase('reviewing');
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e ?? '');
+      if (!mounted.current) return;
+      const msg = importErrorMessage(e, t);
       console.warn('[DigitalImport] preview failed:', msg || e);
       setPreviewError(msg || t('digital.import.errorPreview'));
       setPhase(preview ? 'reviewing' : 'idle');
+    } finally {
+      const existing = new Set((preview?.items ?? []).map(item => item.localUri));
+      releasePickerCopies(cachedPhotos.filter(uri => !existing.has(uri)));
+      pickInProgress.current = false;
     }
-  }, [phase, preview, onUploadProgress, t]);
+  }, [phase, preview, jpegOnly, onUploadProgress, releasePickerCopies, t]);
+
+  useEffect(() => navigation.addListener('beforeRemove', (event: any) => {
+    if (allowLeave.current || phase !== 'reviewing' && phase !== 'previewing' && phase !== 'importing') return;
+    event.preventDefault();
+    Alert.alert(t('digital.import.leaveTitle'), t('digital.import.leaveBody'), [
+      { text: t('digital.import.stay'), style: 'cancel' },
+      { text: t('digital.import.leave'), style: 'destructive', onPress: () => { allowLeave.current = true; navigation.dispatch(event.data.action); } },
+    ]);
+  }), [navigation, phase, t]);
 
   // ── Phase 2: execute + poll ──────────────────────────────────────────────
 
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollingJob = useRef<string | null>(null);
   const cancelledRef = useRef(false);
 
   const stopPolling = useCallback(() => {
+    pollingJob.current = null;
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      clearTimeout(pollRef.current);
       pollRef.current = null;
     }
   }, []);
 
   const refreshDigitalQueries = useCallback(() => {
+    invalidateQueries(overviewPhotoPrefix(baseUrl, 'digital'));
     invalidateQueries(`digitalPhotos@`);
+    invalidateQueries(`digitalFacets@`);
     invalidateQueries(`digitalPhotosAggregate@`);
     invalidateQueries(`digitalAlbumPhotos@`);
     invalidateQueries(`digitalAlbums@`);
-  }, []);
+  }, [baseUrl]);
 
   const finishJob = useCallback(
     (finalState: ProgressResponse | null, errorBody?: string) => {
       stopPolling();
-      if (cancelledRef.current) {
-        // user-cancelled: bounce back to caller silently
+      const failedCount = finalState?.failed ?? 0;
+      const doneCount = finalState?.result?.imported ?? finalState?.done ?? 0;
+      setImportedCount(doneCount);
+      if (finalState?.status === 'cancelled') {
         refreshDigitalQueries();
-        if (navigation.canGoBack()) navigation.goBack();
+        setPhase('cancelled');
         return;
       }
-      const failedCount = finalState?.failed ?? 0;
-      const doneCount = finalState?.done ?? 0;
-      setImportedCount(doneCount);
+      if (finalState?.status === 'interrupted') {
+        refreshDigitalQueries();
+        setImportError(t('digital.import.interruptedBody', { count: doneCount }));
+        setPhase('interrupted');
+        return;
+      }
       if (finalState?.status === 'completed' && failedCount === 0) {
         refreshDigitalQueries();
         setPhase('done');
@@ -225,7 +344,7 @@ export default function DigitalImportScreen() {
         setErrorIsPartial(true);
         setPhase('error');
       } else {
-        setImportError(errorBody || t('digital.import.failedTitle'));
+        setImportError(errorBody || finalState?.errors?.[0]?.error || t('digital.import.failedTitle'));
         setErrorIsPartial(false);
         setPhase('error');
       }
@@ -236,19 +355,34 @@ export default function DigitalImportScreen() {
   const startPolling = useCallback(
     (id: string) => {
       stopPolling();
-      pollRef.current = setInterval(async () => {
+      pollingJob.current = id;
+      const poll = async () => {
         try {
           const p: ProgressResponse = await api.digitalImport.progress(id);
+          if (pollingJob.current !== id) return;
           setProgress(p);
-          if (p.status === 'completed' || p.status === 'failed' || p.status === 'cancelled') {
+          if (p.status === 'completed' || p.status === 'failed' || p.status === 'cancelled' || p.status === 'interrupted') {
             finishJob(p);
+            return;
           }
-        } catch {
-          // Network blip: keep polling — the next tick may recover.
+        } catch (e) {
+          if (pollingJob.current !== id) return;
+          const status = (e as { status?: number })?.status;
+          if (status === 404) {
+            refreshDigitalQueries();
+            finishJob(null, t('digital.import.jobMissing'));
+            return;
+          }
+          if (status === 401 || status === 403) {
+            finishJob(null, importErrorMessage(e, t));
+            return;
+          }
         }
-      }, 1000);
+        pollRef.current = setTimeout(poll, 1000);
+      };
+      pollRef.current = setTimeout(poll, 1000);
     },
-    [finishJob, stopPolling],
+    [finishJob, refreshDigitalQueries, stopPolling, t],
   );
 
   const handleImport = useCallback(async () => {
@@ -260,6 +394,7 @@ export default function DigitalImportScreen() {
     }
     setPhase('importing');
     setImportError(null);
+    setCancelRequested(false);
     setErrorIsPartial(false);
     setProgress(null);
     cancelledRef.current = false;
@@ -270,29 +405,37 @@ export default function DigitalImportScreen() {
       if (selectedAlbumId != null) payload.album_id = selectedAlbumId;
       if (sessionTitle.trim()) payload.session_title = sessionTitle.trim();
       const res: { jobId: string } = await api.digitalImport.execute(payload);
+      if (cancelledRef.current) {
+        await api.digitalImport.cancel(res.jobId).catch(() => {});
+        refreshDigitalQueries();
+        refreshAfterCancellation(res.jobId, refreshDigitalQueries);
+        return;
+      }
+      jobIdRef.current = res.jobId;
+      phaseRef.current = 'importing';
       setJobId(res.jobId);
       startPolling(res.jobId);
     } catch (e: any) {
-      const msg = (e && (e as Error).message) || t('digital.import.errorExecute');
+      const msg = importErrorMessage(e, t) || t('digital.import.errorExecute');
       setImportError(msg);
       setErrorIsPartial(false);
       setPhase('error');
     }
-  }, [preview, selectedAlbumId, sessionTitle, startPolling, t]);
+  }, [preview, selectedAlbumId, sessionTitle, startPolling, refreshDigitalQueries, t]);
 
   const handleCancelJob = useCallback(async () => {
     if (!jobId) return;
-    cancelledRef.current = true;
-    stopPolling();
+    setCancelRequested(true);
     try {
       await api.digitalImport.cancel(jobId);
-    } catch {
-      // best-effort
+    } catch (e) {
+      setImportError(importErrorMessage(e, t) || t('digital.import.errorExecute'));
+      setCancelRequested(false);
+      return;
     }
-    setImportError(t('digital.import.jobCancelled'));
-    setErrorIsPartial(false);
-    setPhase('error');
-  }, [jobId, stopPolling, t]);
+    // The cancel endpoint only acknowledges the request. Keep polling until
+    // the worker reports its terminal status and committed photo count.
+  }, [jobId, t]);
 
   // Cancel any in-flight job on unmount (back gesture / navigation pop).
   const jobIdRef = useRef<string | null>(null);
@@ -307,7 +450,11 @@ export default function DigitalImportScreen() {
       stopPolling();
       // We can't reliably await inside cleanup; fire-and-forget the cancel.
       if (jobIdRef.current && phaseRef.current === 'importing') {
-        api.digitalImport.cancel(jobIdRef.current).catch(() => {});
+        const id = jobIdRef.current;
+        api.digitalImport.cancel(id).catch(() => {}).finally(() => {
+          refreshDigitalQueries();
+          refreshAfterCancellation(id, refreshDigitalQueries);
+        });
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -335,7 +482,9 @@ export default function DigitalImportScreen() {
     <View style={styles.empty}>
       <Icon name="upload" size={44} color={theme.colors.onSurfaceVariant} />
       <Text style={[styles.emptyTitle, onSurface]}>{t('digital.import.title')}</Text>
-      <Text style={[styles.emptyBody, onSurfaceVariant]}>{t('digital.import.emptyHint')}</Text>
+      <Text style={[styles.emptyBody, onSurfaceVariant]}>
+        {t(!importAvailable ? 'digital.import.unavailable' : jpegOnly ? 'digital.import.jpegOnly' : 'digital.import.emptyHint')}
+      </Text>
       {previewError ? (
         <Text style={[styles.previewErrorText, { color: theme.colors.error }]}>
           {previewError}
@@ -344,9 +493,9 @@ export default function DigitalImportScreen() {
       <Button
         mode="contained"
         icon="image"
-        onPress={handlePick}
+        onPress={() => handlePick(false)}
         loading={phase === 'previewing'}
-        disabled={busy}
+        disabled={busy || !importAvailable}
         style={styles.ctaBtn}
       >
         {t('digital.import.pick')}
@@ -401,112 +550,100 @@ export default function DigitalImportScreen() {
       style={styles.body}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <ScrollView
+      <FlatList
+        style={styles.body}
         contentContainerStyle={styles.bodyContent}
         keyboardShouldPersistTaps="handled"
-      >
-        {/* Preview error banner (e.g. re-pick failed while reviewing) */}
-        {previewError ? (
-          <View style={[styles.card, { backgroundColor: theme.colors.errorContainer }]}>
-            <Text style={[styles.previewErrorText, { color: theme.colors.onErrorContainer }]}>
-              {previewError}
+        data={preview?.items ?? []}
+        keyExtractor={(item, index) => `${item.hash || item.file.originalname}-${index}`}
+        ListHeaderComponent={<View style={styles.reviewHeader}>
+          {/* Preview error banner (e.g. re-pick failed while reviewing) */}
+          {previewError ? (
+            <View style={[styles.card, { backgroundColor: theme.colors.errorContainer }]}>
+              <Text style={[styles.previewErrorText, { color: theme.colors.onErrorContainer }]}>
+                {previewError}
+              </Text>
+            </View>
+          ) : null}
+
+          {/* Summary */}
+          <View style={[styles.card, surfaceBg]}>
+            <Text style={[styles.summaryTitle, onSurface]}>
+              {t('digital.import.summaryTotal', { count: preview?.total ?? 0 })}
             </Text>
+            {duplicateCount > 0 && (
+              <Text style={[styles.summaryNote, { color: theme.colors.secondary }]}>
+                {t('digital.import.duplicatesNote', { count: duplicateCount })}
+              </Text>
+            )}
+            {dateRange ? (
+              <Text style={[styles.summaryNote, onSurfaceVariant]}>
+                {t('digital.import.dateRange', {
+                  start: formatDate(dateRange.start),
+                  end: formatDate(dateRange.end),
+                })}
+              </Text>
+            ) : (
+              <Text style={[styles.summaryNote, onSurfaceVariant]}>
+                {t('digital.import.noExifDate')}
+              </Text>
+            )}
           </View>
-        ) : null}
+          {/* Album + session */}
+          {renderAlbumSelector()}
 
-        {/* Summary */}
-        <View style={[styles.card, surfaceBg]}>
-          <Text style={[styles.summaryTitle, onSurface]}>
-            {t('digital.import.summaryTotal', { count: preview?.total ?? 0 })}
-          </Text>
-          {duplicateCount > 0 && (
-            <Text style={[styles.summaryNote, { color: theme.colors.secondary }]}>
-              {t('digital.import.duplicatesNote', { count: duplicateCount })}
+          <View style={[styles.card, surfaceBg]}>
+            <Text style={[styles.sectionLabel, onSurfaceVariant]}>
+              {t('digital.import.sessionTitle')}
             </Text>
-          )}
-          {dateRange ? (
-            <Text style={[styles.summaryNote, onSurfaceVariant]}>
-              {t('digital.import.dateRange', {
-                start: formatDate(dateRange.start),
-                end: formatDate(dateRange.end),
-              })}
+            <TextInput
+              mode="outlined"
+              value={sessionTitle}
+              onChangeText={setSessionTitle}
+              placeholder={t('digital.import.sessionPlaceholder')}
+              style={styles.sessionInput}
+            />
+          </View>
+          <View style={styles.actionRow}>
+            <Button mode="outlined" compact style={styles.secondaryBtn} onPress={() => handlePick(true)} disabled={busy}>{t('digital.import.append')}</Button>
+            <Button mode="outlined" compact style={styles.secondaryBtn} onPress={() => handlePick(false)} disabled={busy}>{t('digital.import.replace')}</Button>
+          </View>
+        </View>}
+        renderItem={({ item, index }) => (
+          <View style={[styles.fileRow, { borderBottomColor: theme.colors.outlineVariant }]}>
+            {item.localUri ? <Image source={{ uri: item.localUri }} style={styles.thumbnail} /> : <Icon
+              name={item.duplicate ? 'check' : 'image'}
+              size={16}
+              color={item.duplicate ? theme.colors.secondary : theme.colors.onSurfaceVariant}
+            />}
+            <Text
+              style={[styles.fileName, item.duplicate ? onSurfaceVariant : onSurface]}
+              numberOfLines={1}
+            >
+              {item.file.originalname}
             </Text>
-          ) : (
-            <Text style={[styles.summaryNote, onSurfaceVariant]}>
-              {t('digital.import.noExifDate')}
-            </Text>
-          )}
-        </View>
-
-        {/* File list */}
-        <View style={[styles.card, surfaceBg, styles.fileListCard]}>
-          <FlatList
-            data={preview?.items ?? []}
-            keyExtractor={(item, i) => `${item.hash || i}`}
-            scrollEnabled={false}
-            renderItem={({ item }) => (
-              <View style={[styles.fileRow, { borderBottomColor: theme.colors.outline + '20' }]}>
-                <Icon
-                  name={item.duplicate ? 'check' : 'image'}
-                  size={16}
-                  color={item.duplicate ? theme.colors.secondary : theme.colors.onSurfaceVariant}
-                />
-                <Text
-                  style={[styles.fileName, item.duplicate ? onSurfaceVariant : onSurface]}
-                  numberOfLines={1}
-                >
-                  {item.file.originalname}
+            <Button compact onPress={() => {
+              if (!preview) return;
+              const items = preview.items.filter((_, i) => i !== index);
+              const uri = item.localUri;
+              if (uri && !items.some(other => other.localUri === uri)) releasePickerCopies([uri]);
+              setPreview({ ...preview, items, total: items.length, duplicates: items.filter(i => i.duplicate).length });
+            }}>{t('digital.import.remove')}</Button>
+            {item.duplicate && (
+              <View style={[styles.dupBadge, { backgroundColor: theme.colors.secondaryContainer }]}>
+                <Text style={[styles.dupBadgeText, { color: theme.colors.secondary }]}>
+                  {t('digital.import.duplicateBadge')}
                 </Text>
-                {item.duplicate && (
-                  <View style={[styles.dupBadge, { backgroundColor: theme.colors.secondaryContainer }]}>
-                    <Text style={[styles.dupBadgeText, { color: theme.colors.secondary }]}>
-                      {t('digital.import.duplicateBadge')}
-                    </Text>
-                  </View>
-                )}
               </View>
             )}
-          />
-        </View>
-
-        {/* Album + session */}
-        {renderAlbumSelector()}
-
-        <View style={[styles.card, surfaceBg]}>
-          <Text style={[styles.sectionLabel, onSurfaceVariant]}>
-            {t('digital.import.sessionTitle')}
-          </Text>
-          <TextInput
-            mode="outlined"
-            value={sessionTitle}
-            onChangeText={setSessionTitle}
-            placeholder={t('digital.import.sessionPlaceholder')}
-            style={styles.sessionInput}
-          />
-        </View>
-
-        {/* Actions */}
-        <View style={styles.actionRow}>
-          <Button
-            mode="outlined"
-            onPress={handlePick}
-            disabled={busy}
-            style={styles.secondaryBtn}
-            contentStyle={styles.actionBtnContent}
-          >
-            {t('digital.import.pick')}
-          </Button>
-          <Button
-            mode="contained"
-            onPress={handleImport}
-            disabled={busy || importableCount === 0}
-            style={styles.primaryBtn}
-            contentStyle={styles.actionBtnContent}
-          >
-            {t('digital.import.submit', { count: importableCount })}
-          </Button>
-        </View>
-      </ScrollView>
+          </View>
+        )}
+      />
+      <View style={[styles.submitBar, { borderColor: theme.colors.outlineVariant, backgroundColor: theme.colors.surface }]}>
+        <Button mode="contained" onPress={handleImport} disabled={busy || importableCount === 0}>
+          {t('digital.import.submit', { count: importableCount })}
+        </Button>
+      </View>
     </KeyboardAvoidingView>
   );
 
@@ -528,13 +665,15 @@ export default function DigitalImportScreen() {
           color={theme.colors.primary}
           style={styles.progressBar}
         />
+        {importError ? <Text style={[styles.summaryNote, { color: theme.colors.error }]}>{importError}</Text> : null}
         <Button
           mode="text"
           onPress={handleCancelJob}
+          disabled={cancelRequested}
           textColor={theme.colors.error}
           style={{ marginTop: 16 }}
         >
-          {t('digital.import.cancelJob')}
+          {cancelRequested ? t('digital.import.cancelling') : t('digital.import.cancelJob')}
         </Button>
       </View>
     );
@@ -560,12 +699,12 @@ export default function DigitalImportScreen() {
 
   const renderDone = () => (
     <View style={styles.centeredCard}>
-      <Icon name="success" size={48} color={theme.colors.secondary} />
+      <Icon name={phase === 'done' ? 'success' : phase === 'interrupted' ? 'alert' : 'success'} size={48} color={phase === 'interrupted' ? theme.colors.error : theme.colors.secondary} />
       <Text style={[styles.statusTitle, onSurface, { marginTop: 12 }]}>
-        {t('digital.import.successTitle')}
+        {t(phase === 'cancelled' ? 'digital.import.cancelledTitle' : phase === 'interrupted' ? 'digital.import.interruptedTitle' : 'digital.import.successTitle')}
       </Text>
       <Text style={[styles.summaryNote, onSurfaceVariant, { marginTop: 4 }]}>
-        {t('digital.import.successBody', { count: importedCount })}
+        {phase === 'interrupted' ? importError : phase === 'cancelled' ? t('digital.import.cancelledBody', { count: importedCount }) : t('digital.import.successBody', { count: importedCount })}
       </Text>
       <Button
         mode="contained"
@@ -603,7 +742,7 @@ export default function DigitalImportScreen() {
   let content: React.ReactNode;
   if (phase === 'previewing') content = renderPreviewing();
   else if (phase === 'importing') content = renderImporting();
-  else if (phase === 'done') content = renderDone();
+  else if (phase === 'done' || phase === 'cancelled' || phase === 'interrupted') content = renderDone();
   else if (phase === 'error') content = renderError();
   else if (preview && phase === 'reviewing') content = renderReviewing();
   else content = renderEmpty();
@@ -639,8 +778,7 @@ const styles = StyleSheet.create({
   },
   bodyContent: {
     padding: 12,
-    gap: 12,
-    paddingBottom: 40,
+    paddingBottom: 16,
   },
   centeredCard: {
     flex: 1,
@@ -655,8 +793,8 @@ const styles = StyleSheet.create({
     padding: 24,
   },
   emptyTitle: {
-    fontSize: 18,
-    fontWeight: '700',
+    fontSize: 19,
+    fontFamily: 'serif',
     marginTop: 16,
   },
   emptyBody: {
@@ -675,12 +813,12 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     padding: 14,
   },
-  fileListCard: {
-    maxHeight: 280,
-  },
+  reviewHeader: { gap: 10, marginBottom: 10 },
+  thumbnail: { width: 40, height: 40, borderRadius: 4 },
+  submitBar: { borderTopWidth: StyleSheet.hairlineWidth, padding: 12 },
   summaryTitle: {
-    fontSize: 17,
-    fontWeight: '700',
+    fontSize: 16,
+    fontWeight: '600',
   },
   summaryNote: {
     fontSize: 13,
@@ -743,16 +881,8 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingBottom: 4,
   },
-  primaryBtn: {
-    flex: 1,
-  },
   secondaryBtn: {
     flex: 1,
-  },
-  actionBtnContent: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   ctaBtn: {
     marginTop: 24,

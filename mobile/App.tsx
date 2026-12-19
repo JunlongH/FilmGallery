@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { View, StyleSheet } from 'react-native';
+import { Platform, StyleSheet, useColorScheme, View } from 'react-native';
 import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { Provider as PaperProvider, useTheme } from 'react-native-paper';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -29,7 +29,8 @@ import PairingScreen from './src/screens/settings/PairingScreen';
 import PhotoViewScreen from './src/screens/viewing/PhotoViewScreen';
 import FilmsScreen from './src/screens/library/FilmsScreen';
 import FavoritesScreen from './src/screens/library/FavoritesScreen';
-import ThemesScreen from './src/screens/library/ThemesScreen';
+import RecentlyDeletedScreen from './src/screens/library/RecentlyDeletedScreen';
+import CollectionsAlbumsScreen from './src/screens/albums/CollectionsAlbumsScreen';
 import NegativeScreen from './src/screens/library/NegativeScreen';
 import TagDetailScreen from './src/screens/library/TagDetailScreen';
 import FilmRollsScreen from './src/screens/library/FilmRollsScreen';
@@ -45,10 +46,11 @@ import LocationDiagnosticScreen from './src/screens/settings/LocationDiagnosticS
 import AISettingsScreen from './src/screens/settings/AISettingsScreen';
 import LocationPickerScreen from './src/screens/location/LocationPickerScreen';
 import { LocationPickerProvider } from './src/context/LocationPickerContext';
-import { AppModeProvider } from './src/context/AppModeContext';
+import { AppModeProvider, useAppMode } from './src/context/AppModeContext';
 import { ApiContext } from './src/context/ApiContext';
 import { configureApi, loadAuthToken, setApiOnUnauthorized } from './src/api/client';
 import appTheme, { appDarkTheme } from './src/theme';
+import { useGalleryPalette } from './src/theme/gallery';
 import type { MapProvider } from './src/context/ApiContext';
 import { initLanguage, useT } from './src/i18n';
 
@@ -65,9 +67,12 @@ const DEFAULT_SERVER_URL = 'https://filmgallery.cloud';
 
 const stackScreenOptions = (theme: any) =>
   ({
-    headerStyle: { backgroundColor: theme.colors.surface },
+    statusBarStyle: theme.dark ? 'light' : 'dark',
+    navigationBarColor: theme.colors.background,
+    headerShadowVisible: false,
+    headerStyle: { backgroundColor: theme.colors.background },
     headerTintColor: theme.colors.primary,
-    headerTitleStyle: { fontWeight: '600' as const, letterSpacing: 0.3 },
+    headerTitleStyle: { color: theme.colors.onSurface, fontFamily: Platform.select({ ios: 'Georgia', android: 'serif' }), fontWeight: '500' as const, fontSize: 21 },
     contentStyle: { backgroundColor: theme.colors.background },
   }) as any;
 
@@ -81,6 +86,7 @@ const styles = StyleSheet.create({
 
 function OverviewStackScreen() {
   const theme = useTheme();
+  const gallery = useGalleryPalette();
   const t = useT();
   return (
     <OverviewStack.Navigator screenOptions={stackScreenOptions(theme)}>
@@ -89,13 +95,12 @@ function OverviewStackScreen() {
         component={OverviewScreen}
         options={{
           title: t('tab.overview'),
-          headerTitle: t('overview.title'),
-          headerRight: () => (
-            <View style={styles.headerRightRow}>
-              <ModeHeaderToggle />
-              <HeaderRight showQuickMeter={true} showSettings={true} showAI={true} />
-            </View>
-          ),
+          headerTitle: 'FilmGallery',
+          headerTitleAlign: 'left',
+          headerShadowVisible: false,
+          headerStyle: { backgroundColor: gallery.background },
+          headerTitleStyle: { fontFamily: Platform.select({ ios: 'Georgia', android: 'serif' }), fontWeight: '500', fontSize: 25, color: gallery.text },
+          headerRight: () => <ModeHeaderToggle labelled />,
         }}
       />
     </OverviewStack.Navigator>
@@ -103,6 +108,7 @@ function OverviewStackScreen() {
 }
 
 function TimelineStackScreen() {
+  const { mode } = useAppMode();
   const theme = useTheme();
   const t = useT();
   return (
@@ -112,11 +118,10 @@ function TimelineStackScreen() {
         component={HomeScreen}
         options={{
           title: t('tab.timeline'),
-          headerTitle: 'Film Gallery',
           headerRight: () => (
             <View style={styles.headerRightRow}>
               <ModeHeaderToggle />
-              <HeaderRight showQuickMeter={true} showSettings={true} showAI={true} />
+              <HeaderRight showQuickMeter={mode === 'film'} showSettings={false} showAI />
             </View>
           ),
         }}
@@ -162,13 +167,6 @@ function AlbumsStackScreen() {
           ),
         }}
       />
-      <AlbumsStack.Screen
-        name="DigitalAlbumDetail"
-        component={DigitalAlbumDetailScreen}
-        options={({ route }) => ({
-          title: (route.params as any)?.title || t('digital.albumDetailTitle'),
-        })}
-      />
     </AlbumsStack.Navigator>
   );
 }
@@ -197,9 +195,10 @@ function LibraryStackScreen() {
         component={FavoritesScreen}
         options={{ title: t('title.favorites') }}
       />
+      <LibraryStack.Screen name="RecentlyDeleted" component={RecentlyDeletedScreen} options={{ title: t('library.recentlyDeleted') }} />
       <LibraryStack.Screen
         name="Collections"
-        component={ThemesScreen}
+        component={CollectionsAlbumsScreen}
         options={{ title: t('title.collections') }}
       />
       <LibraryStack.Screen
@@ -246,15 +245,9 @@ function LibraryStackScreen() {
   );
 }
 
-/**
- * Main 3-Tab Navigation
- *
- * Timeline - Photo rolls in chronological order
- * Map - Geographic view of photos
- * Library - Favorites, Collections, Equipment, etc.
- */
 function HomeTabs() {
-  const theme = useTheme();
+  const gallery = useGalleryPalette();
+  const insets = useSafeAreaInsets();
   const t = useT();
   return (
     <Tab.Navigator
@@ -263,7 +256,7 @@ function HomeTabs() {
           let iconName: keyof typeof MaterialCommunityIcons.glyphMap;
           switch (route.name) {
             case 'Overview':
-              iconName = focused ? 'view-dashboard' : 'view-dashboard-outline';
+              iconName = focused ? 'home' : 'home-outline';
               break;
             case 'Timeline':
               iconName = focused ? 'movie-open' : 'movie-open-outline';
@@ -282,15 +275,15 @@ function HomeTabs() {
           }
           return <MaterialCommunityIcons name={iconName} size={size - 2} color={color} />;
         },
-        tabBarActiveTintColor: theme.colors.primary,
-        tabBarInactiveTintColor: theme.colors.onSurfaceVariant,
+        tabBarActiveTintColor: gallery.accent,
+        tabBarInactiveTintColor: gallery.secondary,
         tabBarStyle: {
-          backgroundColor: theme.colors.surface,
-          borderTopColor: theme.colors.outline + '30',
-          borderTopWidth: 1,
-          height: 70,
-          paddingBottom: 16,
-          paddingTop: 8,
+          backgroundColor: gallery.background,
+          borderTopColor: gallery.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          height: 56 + insets.bottom,
+          paddingBottom: Math.max(4, insets.bottom),
+          paddingTop: 5,
           elevation: 0,
           shadowOpacity: 0,
         },
@@ -316,10 +309,15 @@ function HomeTabs() {
 }
 
 export default function App() {
-  const [baseUrl, setBaseUrl] = useState<string>(DEFAULT_SERVER_URL);
-  const [backupUrl, setBackupUrl] = useState<string>('');
+  const [{ baseUrl, backupUrl }, setServers] = useState({ baseUrl: DEFAULT_SERVER_URL, backupUrl: '' });
+  const setServerUrls = React.useCallback((primary: string, backup: string) => {
+    configureApi(primary, backup);
+    setServers({ baseUrl: primary, backupUrl: backup });
+  }, []);
   const [loading, setLoading] = useState<boolean>(true);
-  const [darkMode, setDarkMode] = useState<boolean>(false);
+  const systemAppearance = useColorScheme();
+  const [darkOverride, setDarkMode] = useState<boolean | null>(null);
+  const darkMode = darkOverride ?? (systemAppearance === 'dark');
   const [mapProvider, setMapProvider] = useState<MapProvider>('osm');
   const [amapKey, setAmapKey] = useState<string>('');
 
@@ -338,35 +336,24 @@ export default function App() {
       initLanguage(),
     ]).then(async ([url, backup, themeDark, savedProvider, savedAmapKey]) => {
       const serverUrl = url || DEFAULT_SERVER_URL;
-      configureApi(serverUrl, backup || '', { retry: { maxRetries: 2, delayMs: 1000, backoff: 'linear' } });
+      setServerUrls(serverUrl, backup || '');
       // Phase 2B: restore auth token + wire 401 → pairing screen
       await loadAuthToken();
       setApiOnUnauthorized(() => {
         navigationRef.current?.navigate('Pairing');
       });
-      setBaseUrl(serverUrl);
-      if (backup) setBackupUrl(backup);
-      if (themeDark === 'true') setDarkMode(true);
+      if (themeDark === 'true' || themeDark === 'false') setDarkMode(themeDark === 'true');
       if (savedProvider === 'osm' || savedProvider === 'amap') setMapProvider(savedProvider);
       if (savedAmapKey) setAmapKey(savedAmapKey);
       setLoading(false);
     });
-  }, []);
-
-  useEffect(() => {
-    if (!loading && baseUrl) {
-      configureApi(baseUrl, backupUrl);
-      // Phase 2B: re-apply auth token after client re-creation
-      loadAuthToken();
-    }
-  }, [loading, baseUrl, backupUrl]);
+  }, [setServerUrls]);
 
   const apiContextValue = useMemo(
     () => ({
       baseUrl,
-      setBaseUrl,
       backupUrl,
-      setBackupUrl,
+      setServerUrls,
       darkMode,
       setDarkMode,
       mapProvider,
@@ -374,7 +361,7 @@ export default function App() {
       amapKey,
       setAmapKey,
     }),
-    [baseUrl, backupUrl, darkMode, mapProvider, amapKey],
+    [baseUrl, backupUrl, setServerUrls, darkMode, mapProvider, amapKey],
   );
 
   if (loading) return null;
@@ -391,12 +378,7 @@ export default function App() {
             <LocationPickerProvider>
             <RootStack.Navigator
               initialRouteName="Main"
-              screenOptions={{
-                headerStyle: { backgroundColor: themeToUse.colors.surface },
-                headerTintColor: themeToUse.colors.primary,
-                headerTitleStyle: { fontWeight: '600' as const, letterSpacing: 0.3 },
-                contentStyle: { backgroundColor: themeToUse.colors.background },
-              } as any}
+              screenOptions={stackScreenOptions(themeToUse)}
             >
               <RootStack.Screen
                 name="Main"
@@ -405,9 +387,14 @@ export default function App() {
               />
               {/* Shared detail screens (reachable from any tab) */}
               <RootStack.Screen
+                name="DigitalAlbumDetail"
+                component={DigitalAlbumDetailScreen}
+                options={{ title: t('tab.albums') }}
+              />
+              <RootStack.Screen
                 name="RollDetail"
                 component={RollDetailScreen}
-                options={({ route }) => ({ title: (route.params as any)?.rollName || t('title.rollDetails') })}
+                options={{ title: t('title.filmRolls') }}
               />
               <RootStack.Screen
                 name="TagDetail"
@@ -423,7 +410,7 @@ export default function App() {
               <RootStack.Screen
                 name="PhotoView"
                 component={PhotoViewScreen}
-                options={{ title: t('title.photo'), headerShown: false, presentation: 'fullScreenModal' }}
+                options={{ title: t('title.photo'), headerShown: false, presentation: 'fullScreenModal', statusBarStyle: 'light', navigationBarColor: '#141311' }}
               />
               <RootStack.Screen
                 name="ShotLog"
@@ -434,22 +421,22 @@ export default function App() {
               <RootStack.Screen
                 name="Settings"
                 component={SettingsScreen}
-                options={{ title: '设置' }}
+                options={{ title: t('title.settings') }}
               />
               <RootStack.Screen
                 name="AISettings"
                 component={AISettingsScreen}
-                options={{ title: 'AI 助手' }}
+                options={{ title: t('settings.aiAssistant') }}
               />
               <RootStack.Screen
                 name="LocationDiagnostic"
                 component={LocationDiagnosticScreen}
-                options={{ title: '位置诊断' }}
+                options={{ title: t('settings.locationDiag') }}
               />
               <RootStack.Screen
                 name="Pairing"
                 component={PairingScreen}
-                options={{ title: '设备配对' }}
+                options={{ title: t('settings.pairing') }}
               />
               <RootStack.Screen
                 name="LocationPicker"

@@ -7,13 +7,15 @@
 
 const path = require('path');
 const fs = require('fs');
-const sharp = require('sharp');
-sharp.cache(false);
+const { Readable } = require('node:stream');
 
 const db = require('../db');
 const { uploadsDir } = require('../config/paths');
 const { buildPipeline } = require('./filmlab-service');
-const { RenderCore, EXPORT_MAX_WIDTH, PREVIEW_MAX_WIDTH_SERVER } = require('../../packages/shared');
+const { storePositive } = require('./positive-storage');
+const { sharpFrom16Bit, sharpFromSrgb8, readRenderPixels } = require('./render-16bit');
+const renderPool = require('./render-worker-pool');
+const { getStrictSourcePath, getEffectiveInverted } = require('../../packages/shared');
 
 // ============================================================================
 // 照片查询
@@ -30,7 +32,7 @@ async function getPhotoRecord(photoId) {
       SELECT p.*, r.title as roll_title, r.film_type
       FROM photos p
       JOIN rolls r ON p.roll_id = r.id
-      WHERE p.id = ?
+      WHERE p.id = ? AND p.deleted_at IS NULL
     `;
     db.get(sql, [photoId], (err, row) => {
       if (err) reject(err);
@@ -44,8 +46,9 @@ async function getPhotoRecord(photoId) {
  * @param {Object} photo - 照片记录
  * @returns {string|null}
  */
-function getSourcePath(photo) {
-  const relSource = photo.original_rel_path || photo.negative_rel_path || photo.positive_rel_path || photo.full_rel_path;
+function getSourcePath(photo, sourceType) {
+  const original = getStrictSourcePath(photo, sourceType || 'original').path;
+  const relSource = sourceType ? original : original || photo.positive_rel_path;
   if (!relSource) return null;
   const abs = path.join(uploadsDir, relSource);
   return fs.existsSync(abs) ? abs : null;
@@ -75,128 +78,36 @@ async function renderPhoto(options) {
   } = options;
 
   // 获取照片记录
-  const photo = await getPhotoRecord(photoId);
+  const photo = options.photo || await getPhotoRecord(photoId);
   if (!photo) {
     throw new Error(`Photo not found: ${photoId}`);
   }
 
   // 获取源文件
-  const sourcePath = getSourcePath(photo);
+  const sourcePath = getSourcePath(photo, params.sourceType);
   if (!sourcePath) {
     throw new Error(`Source file not found for photo: ${photoId}`);
   }
 
   // 构建几何变换管道 (旋转、裁剪、缩放)
-  let img = await buildPipeline(sourcePath, params, {
-    maxWidth: maxWidth || EXPORT_MAX_WIDTH,
+  const img = await buildPipeline(sourcePath, params, {
+    maxWidth,
     cropRect: params.cropRect || null,
     toneAndCurvesInJs: true,
-    skipColorOps: true
+    skipColorOps: true, ignoreIcc: true,
   });
 
-  // 获取原始像素数据
-  // sharp 在仅应用几何变换（rotate/resize/crop）时会保留源数据的原始位深。
-  // 当输入为 16-bit TIFF（RAW 解码产物）时，.raw() 输出也是 16-bit。
-  // 通过 buffer 大小检测实际位深（比依赖 info.depth 更可靠）。
-  const { data, info } = await img.raw().toBuffer({ resolveWithObject: true });
-  const width = info.width;
-  const height = info.height;
-  const channels = info.channels;
-  
-  // Inspect actual bit depth from data size
-  const is16BitInput = (data.length === width * height * channels * 2);
-  if (is16BitInput) {
-    console.log(`[RenderService] High bit-depth source detected (${width}x${height}, 16-bit), processing with float pipeline`);
-  }
-
-  // 使用 RenderCore 处理颜色
-  const core = new RenderCore(params);
-  core.prepareLUTs();
-
-  // 根据输出格式选择处理方式
-  let outputBuffer;
-
-  if (format === 'tiff16') {
-    // 16-bit TIFF Export - Float Pipeline for maximum quality
-    const raw16 = Buffer.allocUnsafe(width * height * 3 * 2);
-    let j16 = 0;
-
-    const step = is16BitInput ? channels * 2 : channels;
-    
-    for (let i = 0; i < data.length; i += step) {
-      let r, g, b;
-      
-      // Read Input (Normalize to 0.0–1.0)
-      // Input data is sRGB gamma-encoded (from JPEG or libraw default).
-      // processPixelFloat expects sRGB input to match GPU shader behavior.
-      if (is16BitInput) {
-          const r16 = data[i] | (data[i+1] << 8);
-          const g16 = data[i+2] | (data[i+3] << 8);
-          const b16 = data[i+4] | (data[i+5] << 8);
-          r = r16 / 65535.0;
-          g = g16 / 65535.0;
-          b = b16 / 65535.0;
-      } else {
-          r = data[i] / 255.0;
-          g = data[i+1] / 255.0;
-          b = data[i+2] / 255.0;
-      }
-
-      // Float Processing (no linearization — matches GPU texture sampling)
-      const [rF, gF, bF] = core.processPixelFloat(r, g, b);
-
-      // Output scale to 16-bit (0-65535)
-      const rOut = Math.min(65535, Math.max(0, Math.round(rF * 65535)));
-      const gOut = Math.min(65535, Math.max(0, Math.round(gF * 65535)));
-      const bOut = Math.min(65535, Math.max(0, Math.round(bF * 65535)));
-
-      // Write 16-bit LE
-      raw16[j16++] = rOut & 0xFF;
-      raw16[j16++] = (rOut >> 8) & 0xFF;
-      raw16[j16++] = gOut & 0xFF;
-      raw16[j16++] = (gOut >> 8) & 0xFF;
-      raw16[j16++] = bOut & 0xFF;
-      raw16[j16++] = (bOut >> 8) & 0xFF;
-    }
-
-    outputBuffer = await sharp(raw16, { raw: { width, height, channels: 3, depth: 'ushort' } })
-      .tiff({ compression: 'lzw', bitdepth: 16 })
-      .toBuffer();
-  } else {
-    // 8-bit JPEG — Float pipeline for CPU/GPU consistency
-    // Even though output is 8-bit, using processPixelFloat ensures identical
-    // results to the GPU shader (which also operates at float precision internally).
-    
-    const out = Buffer.allocUnsafe(width * height * 3);
-    const step = is16BitInput ? channels * 2 : channels;
-    
-    for (let i = 0, j = 0; i < data.length; i += step, j += 3) {
-      let r, g, b;
-      
-      if (is16BitInput) {
-          const r16 = data[i] | (data[i+1] << 8);
-          const g16 = data[i+2] | (data[i+3] << 8);
-          const b16 = data[i+4] | (data[i+5] << 8);
-          r = r16 / 65535.0;
-          g = g16 / 65535.0;
-          b = b16 / 65535.0;
-      } else {
-          r = data[i] / 255.0;
-          g = data[i+1] / 255.0;
-          b = data[i+2] / 255.0;
-      }
-      
-      const [rF, gF, bF] = core.processPixelFloat(r, g, b);
-
-      out[j] = Math.min(255, Math.max(0, Math.round(rF * 255)));
-      out[j + 1] = Math.min(255, Math.max(0, Math.round(gF * 255)));
-      out[j + 2] = Math.min(255, Math.max(0, Math.round(bF * 255)));
-    }
-
-    outputBuffer = await sharp(out, { raw: { width, height, channels: 3 } })
-      .jpeg({ quality })
-      .toBuffer();
-  }
+  const { data, info, is16bit } = await readRenderPixels(img);
+  const { width, height, channels } = info;
+  const sourceType = params.sourceType || (getStrictSourcePath(photo, 'original').path ? 'original' : 'positive');
+  const { jpeg8, tiff16 } = await renderPool.processImage(data, {
+    width, height, channels, is16bit, wantTiff16: format === 'tiff16',
+    params: { ...params, inverted: getEffectiveInverted(sourceType, params.inverted) },
+  });
+  const output = tiff16
+    ? sharpFrom16Bit(tiff16, { width, height, channels: 3 }).tiff({ compression: 'lzw' })
+    : sharpFromSrgb8(jpeg8, { width, height, channels: 3 }).jpeg({ quality });
+  const outputBuffer = await output.toBuffer();
 
   return {
     buffer: outputBuffer,
@@ -219,58 +130,11 @@ async function renderToLibrary(photoId, params) {
     throw new Error(`Photo not found: ${photoId}`);
   }
 
-  // 渲染照片
-  const result = await renderPhoto({
-    photoId,
-    params,
-    format: 'jpeg',
-    quality: 95
+  const { buffer } = await renderPhoto({ photoId, photo, params, format: 'jpeg', quality: 95 });
+  const stored = await storePositive(photo, Readable.from([buffer]), {
+    updateFull: !!(photo.original_rel_path || photo.negative_rel_path),
   });
-
-  // 确定输出目录
-  const rollDir = path.join(uploadsDir, 'rolls', String(photo.roll_id), 'full');
-  if (!fs.existsSync(rollDir)) {
-    fs.mkdirSync(rollDir, { recursive: true });
-  }
-
-  // 确定文件名
-  const ext = '.jpg';
-  const base = path.basename(photo.filename || 'image.jpg', path.extname(photo.filename || '.jpg'));
-  const newName = base.includes('_pos') ? `${base}${ext}` : `${base}_pos${ext}`;
-  const outPath = path.join(rollDir, newName);
-
-  // 保存正片
-  fs.writeFileSync(outPath, result.buffer);
-  const relOut = path.relative(uploadsDir, outPath).replace(/\\/g, '/');
-
-  // 生成缩略图
-  const thumbDir = path.join(uploadsDir, 'rolls', String(photo.roll_id), 'thumb');
-  if (!fs.existsSync(thumbDir)) {
-    fs.mkdirSync(thumbDir, { recursive: true });
-  }
-  const thumbName = `${base}_thumb.jpg`;
-  const thumbPath = path.join(thumbDir, thumbName);
-  
-  await sharp(result.buffer)
-    .resize({ width: 400, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality: 80 })
-    .toFile(thumbPath);
-  
-  const relThumb = path.relative(uploadsDir, thumbPath).replace(/\\/g, '/');
-
-  // 更新数据库
-  await new Promise((resolve, reject) => {
-    db.run(
-      'UPDATE photos SET positive_rel_path = ?, positive_thumb_rel_path = ?, full_rel_path = ?, filename = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      [relOut, relThumb, relOut, newName, photoId],
-      (err) => err ? reject(err) : resolve()
-    );
-  });
-
-  return {
-    positivePath: relOut,
-    thumbPath: relThumb
-  };
+  return { positivePath: stored.positive_rel_path, thumbPath: stored.positive_thumb_rel_path };
 }
 
 /**
@@ -286,7 +150,8 @@ async function renderToDirectory(photoId, params, outputDir, filename = null, op
   const {
     format = 'jpeg',
     quality = 95,
-    maxWidth = null
+    maxWidth = null,
+    exclusive = false
   } = options;
 
   // 获取照片记录
@@ -297,11 +162,7 @@ async function renderToDirectory(photoId, params, outputDir, filename = null, op
 
   // 渲染照片
   const result = await renderPhoto({
-    photoId,
-    params,
-    format,
-    quality,
-    maxWidth
+    photoId, photo, params, format, quality, maxWidth,
   });
 
   // 确保输出目录存在
@@ -322,7 +183,7 @@ async function renderToDirectory(photoId, params, outputDir, filename = null, op
   const outPath = path.join(outputDir, outName);
 
   // 保存文件
-  fs.writeFileSync(outPath, result.buffer);
+  fs.writeFileSync(outPath, result.buffer, exclusive ? { flag: 'wx' } : undefined);
 
   return {
     outputPath: outPath

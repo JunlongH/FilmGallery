@@ -64,6 +64,7 @@ export default function Settings() {
       const dir = await window.__electron?.pickUploadsRoot?.();
       if (!dir) return; // cancelled
       
+      window.dispatchEvent(new Event('fg-server-changing'));
       const res = await window.__electron?.setUploadsRoot?.(dir);
       if (res && res.ok) {
         setConfig(res.config || {});
@@ -81,6 +82,7 @@ export default function Settings() {
       const dir = await window.__electron?.pickDataRoot?.();
       if (!dir) return; // cancelled
       
+      window.dispatchEvent(new Event('fg-server-changing'));
       const res = await window.__electron?.setDataRoot?.(dir);
       if (res && res.ok) {
         setConfig(res.config || {});

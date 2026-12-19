@@ -8,6 +8,7 @@
  */
 
 const path = require('path');
+const { parseStamp } = require('../utils/capture-time');
 
 // Lazy load exiftool to avoid startup overhead
 let exiftool = null;
@@ -244,7 +245,7 @@ function calculateEffectiveDpi(tags) {
   const unit = tags.ResolutionUnit || 2;
   let dpi = xRes;
 
-  if (unit === 3) {
+  if (['3', 'cm', 'centimeter', 'centimeters'].includes(String(unit).toLowerCase())) {
     // Convert from dots per centimeter to DPI
     dpi = Math.round(xRes * 2.54);
   }
@@ -321,18 +322,21 @@ function matchScannerToEquipment(scannerInfo, scanners) {
  */
 function formatForDatabase(scannerInfo) {
   let scanDate = null;
-  if (scannerInfo.dateTime) {
-    try {
-      const d = new Date(scannerInfo.dateTime);
-      if (!isNaN(d.getTime())) {
-        scanDate = d.toISOString();
-      }
-    } catch (_) { /* ignore unparseable dates */ }
+  const value = scannerInfo.dateTime;
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    scanDate = value.toISOString();
+  } else {
+    const raw = value?.rawValue ?? value;
+    if (typeof raw === 'string') {
+      const normalized = raw.trim().replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3').replace(' ', 'T');
+      if (parseStamp(normalized)) scanDate = normalized;
+    }
   }
 
   return {
     source_make: scannerInfo.make || null,
     source_model: scannerInfo.model || null,
+    source_lens: scannerInfo.lensModel || null,
     source_software: scannerInfo.software || null,
     scan_resolution: scannerInfo.effectiveDpi || null,
     scan_date: scanDate,

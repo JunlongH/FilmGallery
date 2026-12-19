@@ -7,7 +7,8 @@
  * 避免恶意数据库内容篡改对话上下文
  */
 function sanitizeToolResult(jsonStr) {
-  return `<database_result>\n${jsonStr}\n</database_result>`;
+  const escaped = String(jsonStr).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return `<database_result>\n${escaped}\n</database_result>`;
 }
 
 /**

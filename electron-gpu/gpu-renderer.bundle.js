@@ -692,14 +692,15 @@ float applyFilmCurve(float value, float gamma, float dMin, float dMax,
   float dRange = max(dMax - dMin, 1e-6);
   float densityNorm = clamp((density - dMin) / dRange, 0.0, 1.0);
 
+  float safeGamma = gamma >= 0.1 ? gamma : 0.6;
   float gammaApplied;
   if (toe <= 0.0 && shoulder <= 0.0) {
-    gammaApplied = pow(densityNorm, gamma);
+    gammaApplied = pow(densityNorm, safeGamma);
   } else {
-    gammaApplied = threeSegGamma(densityNorm, gamma, toe, shoulder);
+    gammaApplied = threeSegGamma(densityNorm, safeGamma, toe, shoulder);
   }
 
-  float adjustedDensity = dMin + gammaApplied * (dMax - dMin);
+  float adjustedDensity = dMin + gammaApplied * dRange;
   float outputT = pow(10.0, -adjustedDensity);
   return clamp(outputT, 0.0, 1.0);
 }
@@ -748,6 +749,7 @@ vec3 applyHighlightsShadows(vec3 c) {
   }
 
   if (hFactor != 0.0) {
+    cc = clamp(c, 0.0, 1.0);
     c += hFactor * pow(cc, vec3(2.0)) * (1.0 - cc) * 4.0;
   }
 
@@ -793,7 +795,7 @@ vec3 applyHighlightRollOff(vec3 c) {
 // ============================================================================
 
 float sampleCurve(sampler2D t, float v) {
-  return texture2D(t, vec2(v, 0.5)).r;
+  return texture2D(t, vec2((v * 255.0 + 0.5) / 256.0, 0.5)).r;
 }
 
 vec3 applyCurvesLUT(vec3 c) {
@@ -1206,6 +1208,22 @@ uniform float u_splitBalance;
           precision = "mediump"
         } = options;
         const useNativeLUT3D = options.useNativeLUT3D !== void 0 ? options.useNativeLUT3D : isGL2;
+        const compositeCurveGLSL = useCompositeCurve ? `
+uniform highp sampler2D u_toneCurveTex;
+uniform float u_toneCurveSize;
+uniform bool u_manualCurveInterpolation;
+
+vec4 sampleCompositeCurve(float value) {
+  float position = value * (u_toneCurveSize - 1.0);
+  if (u_manualCurveInterpolation) {
+    float lower = floor(position);
+    vec4 a = texture2D(u_toneCurveTex, vec2((lower + 0.5) / u_toneCurveSize, 0.5));
+    vec4 b = texture2D(u_toneCurveTex, vec2((lower + 1.5) / u_toneCurveSize, 0.5));
+    return mix(a, b, fract(position));
+  }
+  return texture2D(u_toneCurveTex, vec2((position + 0.5) / u_toneCurveSize, 0.5));
+}
+` : "";
         if (isGL2) {
           return `#version 300 es
 precision highp float;
@@ -1222,10 +1240,7 @@ uniform sampler3D u_lut3dTex;
 uniform float u_hasLut3d;
 uniform float u_lut3dSize;
 ` : ""}
-${useCompositeCurve ? `
-// Composite curve texture (gpu-renderer path: R,G,B channels = per-channel curves)
-uniform sampler2D u_toneCurveTex;
-` : ""}
+${compositeCurveGLSL}
 
 ${uniforms.UNIFORMS_GLSL}
 ${colorMath.COLOR_MATH_GLSL}
@@ -1243,6 +1258,7 @@ ${buildMainFunction({ isGL2: true, useCompositeCurve, useNativeLUT3D })}
           return `
 precision ${precision} float;
 varying vec2 v_uv;
+${compositeCurveGLSL}
 
 ${uniforms.UNIFORMS_GLSL}
 ${colorMath.COLOR_MATH_GLSL}
@@ -1254,7 +1270,7 @@ ${lut3d.LUT3D_GLSL}
 ${hslAdjust.HSL_ADJUST_GLSL}
 ${saturation.getSaturationGLSL()}
 ${splitTone.SPLIT_TONE_GLSL}
-${buildMainFunction({ isGL2: false })}
+${buildMainFunction({ isGL2: false, useCompositeCurve })}
 `;
         }
       }
@@ -1265,16 +1281,23 @@ ${buildMainFunction({ isGL2: false })}
         const FRAG_OUT = isGL2 ? "fragColor" : "gl_FragColor";
         const curveSampling = useCompositeCurve ? `
     // Composite curve texture: R,G,B channels contain per-channel curve data
-    c.r = ${TEX}(u_toneCurveTex, vec2(c.r, 0.5)).r;
-    c.g = ${TEX}(u_toneCurveTex, vec2(c.g, 0.5)).g;
-    c.b = ${TEX}(u_toneCurveTex, vec2(c.b, 0.5)).b;
+    c.r = sampleCompositeCurve(c.r).r;
+    c.g = sampleCompositeCurve(c.g).g;
+    c.b = sampleCompositeCurve(c.b).b;
   ` : `
     // Separate 1D curve textures: master RGB + per-channel
     c = applyCurvesLUT(c);
   `;
         return `
 void main() {
-  vec3 c = ${TEX}(u_image, v_uv).rgb;
+  // Rotation can put the output pixel outside the scan. Avoid extending
+  // the edge texel into that space, including when negative inversion is on.
+  if (any(lessThan(v_uv, vec2(0.0))) || any(greaterThan(v_uv, vec2(1.0)))) {
+    ${FRAG_OUT} = vec4(0.0);
+    return;
+  }
+  vec4 sourcePixel = ${TEX}(u_image, v_uv);
+  vec3 c = sourcePixel.rgb * sourcePixel.a;
 
   // \u2460 Film Curve (before inversion) \u2014 Q13: per-channel gamma + toe/shoulder S-curve
   if (u_inverted > 0.5 && u_filmCurveEnabled > 0.5) {
@@ -1354,7 +1377,7 @@ ${useNativeLUT3D ? `
 ` : `
   // \u2462b 3D LUT (packed 2D texture \u2014 works in both WebGL1 and WebGL2)
   if (u_useLut3d > 0.5) {
-    vec3 lutColor = sampleLUT3D(c);
+    vec3 lutColor = sampleLUT3D(clamp(c, 0.0, 1.0));
     c = mix(c, lutColor, u_lutIntensity);
   }
 `}
@@ -1443,7 +1466,7 @@ void main() {
         baseDensity,
         uniforms,
         // 着色器版本标识（用于缓存失效）
-        SHADER_VERSION: "2026-02-08-v3"
+        SHADER_VERSION: "2026-11-29-rotated-bounds"
       };
     }
   });
@@ -1459,7 +1482,7 @@ void main() {
       var GLSL_SPLIT_TONE = shaders.splitTone.SPLIT_TONE_GLSL;
       var GLSL_FILM_CURVE = shaders.filmCurve.FILM_CURVE_GLSL;
       function buildFragmentShader2(isGL2) {
-        return shaders.buildFragmentShader({ isGL2, useCompositeCurve: true });
+        return shaders.buildFragmentShader({ isGL2, precision: "highp", useCompositeCurve: true });
       }
       function buildShaderMain(isGL2) {
         return shaders.buildMainFunction({ isGL2 });
@@ -1477,6 +1500,782 @@ void main() {
     }
   });
 
+  // packages/shared/render/sample-lut.js
+  var require_sample_lut = __commonJS({
+    "packages/shared/render/sample-lut.js"(exports, module) {
+      function sampleLUT3DFloat(r, g, b, lut, intensity = 1) {
+        if (!lut || !lut.data || !lut.size) return [r, g, b];
+        const { size, data } = lut;
+        const maxIndex = size - 1;
+        const rNorm = Math.max(0, Math.min(1, r));
+        const gNorm = Math.max(0, Math.min(1, g));
+        const bNorm = Math.max(0, Math.min(1, b));
+        const rPos = rNorm * maxIndex;
+        const gPos = gNorm * maxIndex;
+        const bPos = bNorm * maxIndex;
+        const r0 = Math.floor(rPos);
+        const r1 = Math.min(maxIndex, r0 + 1);
+        const g0 = Math.floor(gPos);
+        const g1 = Math.min(maxIndex, g0 + 1);
+        const b0 = Math.floor(bPos);
+        const b1 = Math.min(maxIndex, b0 + 1);
+        const fr = rPos - r0;
+        const fg = gPos - g0;
+        const fb = bPos - b0;
+        const getIdx = (ri, gi, bi) => (ri + gi * size + bi * size * size) * 3;
+        const interp = (offset) => {
+          const v000 = data[getIdx(r0, g0, b0) + offset];
+          const v100 = data[getIdx(r1, g0, b0) + offset];
+          const v010 = data[getIdx(r0, g1, b0) + offset];
+          const v110 = data[getIdx(r1, g1, b0) + offset];
+          const v001 = data[getIdx(r0, g0, b1) + offset];
+          const v101 = data[getIdx(r1, g0, b1) + offset];
+          const v011 = data[getIdx(r0, g1, b1) + offset];
+          const v111 = data[getIdx(r1, g1, b1) + offset];
+          const c00 = v000 * (1 - fr) + v100 * fr;
+          const c10 = v010 * (1 - fr) + v110 * fr;
+          const c01 = v001 * (1 - fr) + v101 * fr;
+          const c11 = v011 * (1 - fr) + v111 * fr;
+          const c0 = c00 * (1 - fg) + c10 * fg;
+          const c1 = c01 * (1 - fg) + c11 * fg;
+          return c0 * (1 - fb) + c1 * fb;
+        };
+        const rOut = interp(0);
+        const gOut = interp(1);
+        const bOut = interp(2);
+        if (intensity >= 1) return [rOut, gOut, bOut];
+        return [
+          r + (rOut - r) * intensity,
+          g + (gOut - g) * intensity,
+          b + (bOut - b) * intensity
+        ];
+      }
+      module.exports = { sampleLUT3DFloat };
+    }
+  });
+
+  // packages/shared/filmLabHelpers.js
+  var require_filmLabHelpers = __commonJS({
+    "packages/shared/filmLabHelpers.js"(exports, module) {
+      "use strict";
+      var { sampleLUT3DFloat } = require_sample_lut();
+      function getEffectiveInverted(sourceType, inverted) {
+        if (sourceType === "positive") {
+          return false;
+        }
+        return !!inverted;
+      }
+      function isPositiveMode(sourceType) {
+        return sourceType === "positive";
+      }
+      function shouldShowInversionControls(sourceType) {
+        return sourceType !== "positive";
+      }
+      function getLUT3DIndex(r, g, b, size) {
+        return r + g * size + b * size * size;
+      }
+      function packLUT3DForWebGL2(data, size) {
+        const w = size;
+        const h = size * size;
+        const buf = new Uint8Array(w * h * 4);
+        let ptr = 0;
+        for (let b = 0; b < size; b++) {
+          for (let g = 0; g < size; g++) {
+            for (let r = 0; r < size; r++) {
+              const srcIdx = getLUT3DIndex(r, g, b, size) * 3;
+              const vr = Math.max(0, Math.min(1, data[srcIdx]));
+              const vg = Math.max(0, Math.min(1, data[srcIdx + 1]));
+              const vb = Math.max(0, Math.min(1, data[srcIdx + 2]));
+              buf[ptr++] = Math.round(vr * 255);
+              buf[ptr++] = Math.round(vg * 255);
+              buf[ptr++] = Math.round(vb * 255);
+              buf[ptr++] = 255;
+            }
+          }
+        }
+        return buf;
+      }
+      function buildCombinedLUT(lut1, lut2) {
+        const valid = [lut1, lut2].filter(
+          (lut) => lut?.size >= 2 && lut.data?.length === 3 * lut.size ** 3
+        );
+        if (!valid.length) return null;
+        const active = valid.filter((lut) => (lut.intensity ?? 1) > 0);
+        if (active.length === 1 && (active[0].intensity ?? 1) >= 1) {
+          return { size: active[0].size, data: active[0].data, intensity: 1 };
+        }
+        const size = Math.max(...(active.length ? active : valid).map((lut) => lut.size));
+        const data = new Float32Array(size ** 3 * 3);
+        let offset = 0;
+        for (let b = 0; b < size; b++) {
+          for (let g = 0; g < size; g++) {
+            for (let r = 0; r < size; r++) {
+              let rgb = [r / (size - 1), g / (size - 1), b / (size - 1)];
+              for (const lut of active) {
+                rgb = sampleLUT3DFloat(rgb[0], rgb[1], rgb[2], lut, lut.intensity ?? 1);
+              }
+              data.set(rgb, offset);
+              offset += 3;
+            }
+          }
+        }
+        return { size, data, intensity: 1 };
+      }
+      function sampleLUT3D(r, g, b, lut, intensity = 1) {
+        if (!lut || !lut.data || !lut.size) {
+          return [r, g, b];
+        }
+        const { size, data } = lut;
+        const maxIndex = size - 1;
+        const rNorm = Math.max(0, Math.min(255, r)) / 255;
+        const gNorm = Math.max(0, Math.min(255, g)) / 255;
+        const bNorm = Math.max(0, Math.min(255, b)) / 255;
+        const rPos = rNorm * maxIndex;
+        const gPos = gNorm * maxIndex;
+        const bPos = bNorm * maxIndex;
+        const r0 = Math.floor(rPos);
+        const r1 = Math.min(maxIndex, r0 + 1);
+        const g0 = Math.floor(gPos);
+        const g1 = Math.min(maxIndex, g0 + 1);
+        const b0 = Math.floor(bPos);
+        const b1 = Math.min(maxIndex, b0 + 1);
+        const fr = rPos - r0;
+        const fg = gPos - g0;
+        const fb = bPos - b0;
+        const getIdx = (ri, gi, bi) => getLUT3DIndex(ri, gi, bi, size) * 3;
+        const interp = (offset) => {
+          const v000 = data[getIdx(r0, g0, b0) + offset];
+          const v100 = data[getIdx(r1, g0, b0) + offset];
+          const v010 = data[getIdx(r0, g1, b0) + offset];
+          const v110 = data[getIdx(r1, g1, b0) + offset];
+          const v001 = data[getIdx(r0, g0, b1) + offset];
+          const v101 = data[getIdx(r1, g0, b1) + offset];
+          const v011 = data[getIdx(r0, g1, b1) + offset];
+          const v111 = data[getIdx(r1, g1, b1) + offset];
+          const c00 = v000 * (1 - fr) + v100 * fr;
+          const c10 = v010 * (1 - fr) + v110 * fr;
+          const c01 = v001 * (1 - fr) + v101 * fr;
+          const c11 = v011 * (1 - fr) + v111 * fr;
+          const c0 = c00 * (1 - fg) + c10 * fg;
+          const c1 = c01 * (1 - fg) + c11 * fg;
+          return c0 * (1 - fb) + c1 * fb;
+        };
+        const rOut = Math.max(0, Math.min(255, interp(0) * 255));
+        const gOut = Math.max(0, Math.min(255, interp(1) * 255));
+        const bOut = Math.max(0, Math.min(255, interp(2) * 255));
+        if (intensity >= 1) {
+          return [rOut, gOut, bOut];
+        }
+        return [
+          r + (rOut - r) * intensity,
+          g + (gOut - g) * intensity,
+          b + (bOut - b) * intensity
+        ];
+      }
+      function normalizeSourceType(sourceType) {
+        const valid = ["original", "negative", "positive"];
+        if (valid.includes(sourceType)) {
+          return sourceType;
+        }
+        return "original";
+      }
+      function normalizeInversionMode(mode) {
+        const valid = ["linear", "log"];
+        if (valid.includes(mode)) {
+          return mode;
+        }
+        return "linear";
+      }
+      function getLUT3DSamplingGLSL() {
+        return `
+// 3D LUT \u91C7\u6837 (\u4E0E CPU \u7248\u672C\u4E00\u81F4)
+// \u7EB9\u7406\u5E03\u5C40: X = R, Y = G + B*size
+vec3 sampleLUT3D(vec3 c) {
+  int size = u_lutSize;
+  float sz = float(size);
+  
+  // \u6620\u5C04\u5230 [0..size-1]
+  float rf = c.r * (sz - 1.0);
+  float gf = c.g * (sz - 1.0);
+  float bf = c.b * (sz - 1.0);
+
+  float r0 = floor(rf);
+  float g0 = floor(gf);
+  float b0 = floor(bf);
+  float r1 = min(sz - 1.0, r0 + 1.0);
+  float g1 = min(sz - 1.0, g0 + 1.0);
+  float b1 = min(sz - 1.0, b0 + 1.0);
+
+  // \u91C7\u6837 8 \u4E2A\u89D2\u70B9
+  vec3 c000, c100, c010, c110, c001, c101, c011, c111;
+  vec2 uv;
+
+  // UV \u8BA1\u7B97: x = (r + 0.5) / size, y = (g + b*size + 0.5) / (size*size)
+  uv.x = (r0 + 0.5) / sz;
+  uv.y = (g0 + b0 * sz + 0.5) / (sz * sz);
+  c000 = texture2D(u_lut3d, uv).rgb;
+
+  uv.x = (r1 + 0.5) / sz;
+  uv.y = (g0 + b0 * sz + 0.5) / (sz * sz);
+  c100 = texture2D(u_lut3d, uv).rgb;
+
+  uv.x = (r0 + 0.5) / sz;
+  uv.y = (g1 + b0 * sz + 0.5) / (sz * sz);
+  c010 = texture2D(u_lut3d, uv).rgb;
+
+  uv.x = (r1 + 0.5) / sz;
+  uv.y = (g1 + b0 * sz + 0.5) / (sz * sz);
+  c110 = texture2D(u_lut3d, uv).rgb;
+
+  uv.x = (r0 + 0.5) / sz;
+  uv.y = (g0 + b1 * sz + 0.5) / (sz * sz);
+  c001 = texture2D(u_lut3d, uv).rgb;
+
+  uv.x = (r1 + 0.5) / sz;
+  uv.y = (g0 + b1 * sz + 0.5) / (sz * sz);
+  c101 = texture2D(u_lut3d, uv).rgb;
+
+  uv.x = (r0 + 0.5) / sz;
+  uv.y = (g1 + b1 * sz + 0.5) / (sz * sz);
+  c011 = texture2D(u_lut3d, uv).rgb;
+
+  uv.x = (r1 + 0.5) / sz;
+  uv.y = (g1 + b1 * sz + 0.5) / (sz * sz);
+  c111 = texture2D(u_lut3d, uv).rgb;
+
+  // \u4E09\u7EBF\u6027\u63D2\u503C
+  float fr = rf - r0;
+  float fg = gf - g0;
+  float fb = bf - b0;
+
+  vec3 c00 = mix(c000, c100, fr);
+  vec3 c10 = mix(c010, c110, fr);
+  vec3 c01 = mix(c001, c101, fr);
+  vec3 c11 = mix(c011, c111, fr);
+
+  vec3 c0 = mix(c00, c10, fg);
+  vec3 c1 = mix(c01, c11, fg);
+
+  return mix(c0, c1, fb);
+}
+
+// \u5E26\u5F3A\u5EA6\u7684 LUT \u91C7\u6837
+vec3 sampleLUT3DWithIntensity(vec3 c, float intensity) {
+  if (intensity <= 0.0) return c;
+  vec3 lutColor = sampleLUT3D(c);
+  return mix(c, lutColor, intensity);
+}
+`;
+      }
+      module.exports = {
+        // 反转状态
+        getEffectiveInverted,
+        isPositiveMode,
+        shouldShowInversionControls,
+        // 3D LUT
+        getLUT3DIndex,
+        packLUT3DForWebGL: packLUT3DForWebGL2,
+        buildCombinedLUT,
+        sampleLUT3D,
+        // 参数验证
+        normalizeSourceType,
+        normalizeInversionMode,
+        // GLSL 代码生成
+        getLUT3DSamplingGLSL
+      };
+    }
+  });
+
+  // packages/shared/filmLabCurves.js
+  var require_filmLabCurves = __commonJS({
+    "packages/shared/filmLabCurves.js"(exports, module) {
+      var { DEFAULT_CURVES } = require_filmLabConstants();
+      function createSpline(xs, ys, options = {}) {
+        const n = xs.length;
+        const monotoneClamp = options.monotoneClamp ?? false;
+        const maxOvershoot = options.maxOvershoot ?? 0.05;
+        if (n < 2) {
+          return (x) => n === 1 ? ys[0] : x;
+        }
+        {
+          const pairs = xs.map((x, i) => [x, ys[i]]).sort((p, q) => p[0] - q[0]);
+          const ux = [pairs[0][0]];
+          const uy = [pairs[0][1]];
+          for (let i = 1; i < pairs.length; i++) {
+            if (pairs[i][0] === ux[ux.length - 1]) {
+              uy[uy.length - 1] = pairs[i][1];
+            } else {
+              ux.push(pairs[i][0]);
+              uy.push(pairs[i][1]);
+            }
+          }
+          if (ux.length < n) {
+            return createSpline(ux, uy, options);
+          }
+        }
+        if (n === 2) {
+          const slope = (ys[1] - ys[0]) / (xs[1] - xs[0]);
+          return (x) => ys[0] + slope * (x - xs[0]);
+        }
+        const h = new Array(n - 1);
+        const delta = new Array(n - 1);
+        for (let i = 0; i < n - 1; i++) {
+          h[i] = xs[i + 1] - xs[i];
+          delta[i] = (ys[i + 1] - ys[i]) / h[i];
+        }
+        const a = new Array(n);
+        const b = new Array(n);
+        const c = new Array(n);
+        const d = new Array(n);
+        a[0] = 0;
+        b[0] = 2;
+        c[0] = 1;
+        d[0] = 3 * delta[0];
+        for (let i = 1; i < n - 1; i++) {
+          a[i] = h[i];
+          b[i] = 2 * (h[i - 1] + h[i]);
+          c[i] = h[i - 1];
+          d[i] = 3 * (h[i] * delta[i - 1] + h[i - 1] * delta[i]);
+        }
+        a[n - 1] = 1;
+        b[n - 1] = 2;
+        c[n - 1] = 0;
+        d[n - 1] = 3 * delta[n - 2];
+        for (let i = 1; i < n; i++) {
+          const factor = a[i] / b[i - 1];
+          b[i] -= factor * c[i - 1];
+          d[i] -= factor * d[i - 1];
+        }
+        const m = new Array(n);
+        m[n - 1] = d[n - 1] / b[n - 1];
+        for (let i = n - 2; i >= 0; i--) {
+          m[i] = (d[i] - c[i] * m[i + 1]) / b[i];
+        }
+        if (monotoneClamp) {
+          for (let i = 0; i < n - 1; i++) {
+            if (delta[i] === 0) {
+              m[i] = 0;
+              m[i + 1] = 0;
+            } else {
+              const alpha = m[i] / delta[i];
+              const beta = m[i + 1] / delta[i];
+              const s2 = alpha * alpha + beta * beta;
+              if (s2 > 9) {
+                const tau = 3 / Math.sqrt(s2);
+                m[i] = tau * alpha * delta[i];
+                m[i + 1] = tau * beta * delta[i];
+              }
+            }
+          }
+        }
+        const c2 = new Array(n - 1);
+        const c3 = new Array(n - 1);
+        for (let i = 0; i < n - 1; i++) {
+          const invH = 1 / h[i];
+          c2[i] = (3 * delta[i] - 2 * m[i] - m[i + 1]) * invH;
+          c3[i] = (m[i] + m[i + 1] - 2 * delta[i]) * invH * invH;
+        }
+        let yMin = Infinity, yMax = -Infinity;
+        for (let i = 0; i < n; i++) {
+          if (ys[i] < yMin) yMin = ys[i];
+          if (ys[i] > yMax) yMax = ys[i];
+        }
+        const yRange = Math.max(1e-6, yMax - yMin);
+        const allowedHigh = yMax + yRange * maxOvershoot;
+        const allowedLow = yMin - yRange * maxOvershoot;
+        return (x) => {
+          let lo = 0, hi = n - 2;
+          while (lo < hi) {
+            const mid = lo + hi >> 1;
+            if (xs[mid + 1] < x) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          const dt = x - xs[lo];
+          const val = ys[lo] + m[lo] * dt + c2[lo] * dt * dt + c3[lo] * dt * dt * dt;
+          if (!monotoneClamp) {
+            if (val > allowedHigh) return allowedHigh;
+            if (val < allowedLow) return allowedLow;
+          }
+          return val;
+        };
+      }
+      function buildCurveLUT(points, options = {}) {
+        const lut = new Uint8Array(256);
+        const sorted = Array.isArray(points) && points.length > 0 ? [...points].sort((a, b) => a.x - b.x) : [{ x: 0, y: 0 }, { x: 255, y: 255 }];
+        if (sorted.length < 2) {
+          for (let i = 0; i < 256; i++) lut[i] = i;
+          return lut;
+        }
+        const xs = sorted.map((p) => p.x);
+        const ys = sorted.map((p) => p.y);
+        const spline = createSpline(xs, ys, options);
+        for (let i = 0; i < 256; i++) {
+          let val;
+          if (i <= sorted[0].x) {
+            val = sorted[0].y;
+          } else if (i >= sorted[sorted.length - 1].x) {
+            val = sorted[sorted.length - 1].y;
+          } else {
+            val = spline(i);
+          }
+          lut[i] = Math.min(255, Math.max(0, Math.round(val)));
+        }
+        return lut;
+      }
+      function buildCurveLUTFloat(points, options = {}) {
+        const resolution = options.resolution ?? 1024;
+        const lut = new Float32Array(resolution);
+        const sorted = Array.isArray(points) && points.length > 0 ? [...points].sort((a, b) => a.x - b.x) : [{ x: 0, y: 0 }, { x: 255, y: 255 }];
+        if (sorted.length < 2) {
+          for (let i = 0; i < resolution; i++) lut[i] = i / (resolution - 1);
+          return lut;
+        }
+        const xs = sorted.map((p) => p.x);
+        const ys = sorted.map((p) => p.y);
+        const spline = createSpline(xs, ys, { monotoneClamp: options.monotoneClamp });
+        for (let i = 0; i < resolution; i++) {
+          const x = i / (resolution - 1) * 255;
+          let val;
+          if (x <= sorted[0].x) {
+            val = sorted[0].y;
+          } else if (x >= sorted[sorted.length - 1].x) {
+            val = sorted[sorted.length - 1].y;
+          } else {
+            val = spline(x);
+          }
+          lut[i] = Math.max(0, Math.min(1, val / 255));
+        }
+        return lut;
+      }
+      function buildAllCurveLUTs(curves = {}) {
+        const mergedCurves = { ...DEFAULT_CURVES, ...curves };
+        return {
+          lutRGB: buildCurveLUT(mergedCurves.rgb),
+          lutR: buildCurveLUT(mergedCurves.red),
+          lutG: buildCurveLUT(mergedCurves.green),
+          lutB: buildCurveLUT(mergedCurves.blue)
+        };
+      }
+      function buildAllCurveLUTsFloat(curves = {}, options = {}) {
+        const mergedCurves = { ...DEFAULT_CURVES, ...curves };
+        return {
+          lutRGB: buildCurveLUTFloat(mergedCurves.rgb, options),
+          lutR: buildCurveLUTFloat(mergedCurves.red, options),
+          lutG: buildCurveLUTFloat(mergedCurves.green, options),
+          lutB: buildCurveLUTFloat(mergedCurves.blue, options)
+        };
+      }
+      function applyCurve(value, points) {
+        const lut = buildCurveLUT(points);
+        return lut[Math.min(255, Math.max(0, Math.round(value)))];
+      }
+      function _sampleFloatLUT(val, lut) {
+        const maxIdx = lut.length - 1;
+        const pos = Math.max(0, Math.min(1, val)) * maxIdx;
+        const lo = Math.floor(pos);
+        const hi = Math.min(maxIdx, lo + 1);
+        const frac = pos - lo;
+        return (1 - frac) * lut[lo] + frac * lut[hi];
+      }
+      function buildCompositeFloatCurveLUT(curves = {}, options = {}) {
+        const resolution = options.resolution ?? 1024;
+        const defaultPts = DEFAULT_CURVES.rgb;
+        const lutRGB = buildCurveLUTFloat(curves.rgb || defaultPts, { resolution });
+        const lutR = buildCurveLUTFloat(curves.red || defaultPts, { resolution });
+        const lutG = buildCurveLUTFloat(curves.green || defaultPts, { resolution });
+        const lutB = buildCurveLUTFloat(curves.blue || defaultPts, { resolution });
+        const composite = new Float32Array(resolution * 4);
+        for (let i = 0; i < resolution; i++) {
+          const masterVal = lutRGB[i];
+          composite[i * 4 + 0] = _sampleFloatLUT(masterVal, lutR);
+          composite[i * 4 + 1] = _sampleFloatLUT(masterVal, lutG);
+          composite[i * 4 + 2] = _sampleFloatLUT(masterVal, lutB);
+          composite[i * 4 + 3] = 1;
+        }
+        return composite;
+      }
+      module.exports = {
+        createSpline,
+        buildCurveLUT,
+        buildCurveLUTFloat,
+        buildAllCurveLUTs,
+        buildAllCurveLUTsFloat,
+        buildCompositeFloatCurveLUT,
+        applyCurve
+      };
+    }
+  });
+
+  // packages/shared/filmLabCurve.js
+  var require_filmLabCurve = __commonJS({
+    "packages/shared/filmLabCurve.js"(exports, module) {
+      var { FILM_PROFILES } = require_filmLabConstants();
+      function clamp(v, min, max) {
+        return Math.max(min, Math.min(max, v));
+      }
+      function hermite(t) {
+        const c = Math.max(0, Math.min(1, t));
+        return c * c * (3 - 2 * c);
+      }
+      function applyFilmCurve(value, profile = {}) {
+        const {
+          gamma = 0.6,
+          dMin = 0.1,
+          dMax = 3,
+          toe = 0,
+          shoulder = 0
+        } = profile;
+        const safeGamma = Number.isFinite(gamma) && gamma >= 0.1 ? gamma : 0.6;
+        const normalized = clamp(value / 255, 1e-3, 1);
+        const density = -Math.log10(normalized);
+        const dRange = Math.max(dMax - dMin, 1e-6);
+        const densityNorm = clamp((density - dMin) / dRange, 0, 1);
+        let gammaApplied;
+        if (toe <= 0 && shoulder <= 0) {
+          gammaApplied = Math.pow(densityNorm, safeGamma);
+        } else {
+          gammaApplied = _applyThreeSegmentGamma(densityNorm, safeGamma, toe, shoulder);
+        }
+        const adjustedDensity = dMin + gammaApplied * dRange;
+        const outputT = Math.pow(10, -adjustedDensity);
+        return clamp(Math.round(outputT * 255), 0, 255);
+      }
+      function applyFilmCurveFloat(value, profile = {}) {
+        const {
+          gamma = 0.6,
+          dMin = 0.1,
+          dMax = 3,
+          toe = 0,
+          shoulder = 0
+        } = profile;
+        const safeGamma = Number.isFinite(gamma) && gamma >= 0.1 ? gamma : 0.6;
+        const normalized = clamp(value, 1e-3, 1);
+        const density = -Math.log10(normalized);
+        const dRange = Math.max(dMax - dMin, 1e-6);
+        const densityNorm = clamp((density - dMin) / dRange, 0, 1);
+        let gammaApplied;
+        if (toe <= 0 && shoulder <= 0) {
+          gammaApplied = Math.pow(densityNorm, safeGamma);
+        } else {
+          gammaApplied = _applyThreeSegmentGamma(densityNorm, safeGamma, toe, shoulder);
+        }
+        const adjustedDensity = dMin + gammaApplied * dRange;
+        const outputT = Math.pow(10, -adjustedDensity);
+        return clamp(outputT, 0, 1);
+      }
+      function _applyThreeSegmentGamma(d, gamma, toe, shoulder) {
+        const toeBound = 0.25 * toe;
+        const shBound = 1 - 0.5 * shoulder;
+        const gammaToe = gamma * 1.5;
+        const gammaSh = gamma * 0.6;
+        const tw = 0.08;
+        if (d < toeBound) {
+          return Math.pow(d, gammaToe);
+        } else if (d < toeBound + tw && toeBound > 0) {
+          const t = (d - toeBound) / tw;
+          const blend = hermite(t);
+          const vToe = Math.pow(d, gammaToe);
+          const vStraight = Math.pow(d, gamma);
+          return vToe * (1 - blend) + vStraight * blend;
+        } else if (d > shBound) {
+          return Math.pow(d, gammaSh);
+        } else if (d > shBound - tw && shoulder > 0) {
+          const t = (d - (shBound - tw)) / tw;
+          const blend = hermite(t);
+          const vStraight = Math.pow(d, gamma);
+          const vShoulder = Math.pow(d, gammaSh);
+          return vStraight * (1 - blend) + vShoulder * blend;
+        } else {
+          return Math.pow(d, gamma);
+        }
+      }
+      function applyFilmCurveRGB(r, g, b, profile = {}) {
+        const {
+          gamma = 0.6,
+          gammaR,
+          gammaG,
+          gammaB
+        } = profile;
+        const base = { ...profile, gamma };
+        return [
+          applyFilmCurve(r, { ...base, gamma: gammaR ?? gamma }),
+          applyFilmCurve(g, { ...base, gamma: gammaG ?? gamma }),
+          applyFilmCurve(b, { ...base, gamma: gammaB ?? gamma })
+        ];
+      }
+      function buildFilmCurveLUT(profile = {}) {
+        const lut = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) {
+          lut[i] = applyFilmCurve(i, profile);
+        }
+        return lut;
+      }
+      function getBuiltinFilmProfile(profileKey) {
+        return FILM_PROFILES[profileKey] || FILM_PROFILES.default;
+      }
+      function mergeFilmProfiles(customProfiles = []) {
+        const merged = {};
+        for (const [key, profile] of Object.entries(FILM_PROFILES)) {
+          merged[key] = {
+            ...profile,
+            isBuiltin: true
+          };
+        }
+        for (const custom of customProfiles) {
+          merged[custom.key] = {
+            gamma: custom.gamma,
+            dMin: custom.dMin,
+            dMax: custom.dMax,
+            name: custom.name,
+            category: custom.category || "custom",
+            isBuiltin: false,
+            id: custom.id
+          };
+        }
+        return merged;
+      }
+      function groupFilmProfilesByCategory(profiles) {
+        const groups = {
+          color: [],
+          bw: [],
+          custom: []
+        };
+        const categoryMap = {
+          portra160: "color",
+          portra400: "color",
+          portra800: "color",
+          ektar100: "color",
+          gold200: "color",
+          colorplus200: "color",
+          pro400h: "color",
+          superia400: "color",
+          c200: "color",
+          trix400: "bw",
+          tmax100: "bw",
+          tmax400: "bw",
+          hp5: "bw",
+          delta100: "bw",
+          delta400: "bw",
+          acros100: "bw",
+          default: "color"
+        };
+        for (const [key, profile] of Object.entries(profiles)) {
+          if (!profile.isBuiltin) {
+            groups.custom.push({ key, ...profile });
+          } else {
+            const cat = categoryMap[key] || "color";
+            groups[cat].push({ key, ...profile });
+          }
+        }
+        return groups;
+      }
+      module.exports = {
+        applyFilmCurve,
+        applyFilmCurveFloat,
+        applyFilmCurveRGB,
+        buildFilmCurveLUT,
+        getBuiltinFilmProfile,
+        mergeFilmProfiles,
+        groupFilmProfilesByCategory,
+        FILM_CURVE_PROFILES: FILM_PROFILES
+      };
+    }
+  });
+
+  // electron-gpu/prepare-recipe.js
+  var require_prepare_recipe = __commonJS({
+    "electron-gpu/prepare-recipe.js"(exports, module) {
+      var { buildCompositeFloatCurveLUT } = require_filmLabCurves();
+      var { FILM_CURVE_PROFILES } = require_filmLabCurve();
+      var { buildCombinedLUT, getEffectiveInverted } = require_filmLabHelpers();
+      function prepareGpuRecipe2(params = {}) {
+        const recipe = { ...params, inverted: getEffectiveInverted(params.sourceType, params.inverted) };
+        if (params.curves) {
+          recipe.toneCurveLutFloat ??= buildCompositeFloatCurveLUT(params.curves);
+          recipe.toneCurveLut ??= Uint8Array.from(
+            buildCompositeFloatCurveLUT(params.curves, { resolution: 256 }),
+            (value) => Math.round(value * 255)
+          );
+        }
+        if (!params.lut3d && (params.lut1 || params.lut2)) {
+          const slot = (lut, intensity) => lut && { ...lut, intensity: intensity ?? lut.intensity ?? 1 };
+          recipe.lut3d = buildCombinedLUT(slot(params.lut1, params.lut1Intensity), slot(params.lut2, params.lut2Intensity));
+        }
+        const profile = params.filmCurveEnabled && FILM_CURVE_PROFILES[params.filmCurveProfile];
+        if (profile) {
+          for (const field of ["Gamma", "GammaR", "GammaG", "GammaB", "DMin", "DMax", "Toe", "Shoulder"]) {
+            const key = field[0].toLowerCase() + field.slice(1);
+            recipe["filmCurve" + field] ??= profile[key];
+          }
+        }
+        return recipe;
+      }
+      module.exports = { prepareGpuRecipe: prepareGpuRecipe2 };
+    }
+  });
+
+  // packages/shared/exifOrientation.js
+  var require_exifOrientation = __commonJS({
+    "packages/shared/exifOrientation.js"(exports, module) {
+      "use strict";
+      function findOrientationInTiff(view, start, end) {
+        if (end - start < 8) return null;
+        const endian = view.getUint16(start);
+        if (endian !== 18761 && endian !== 19789) return null;
+        const little = endian === 18761;
+        if (view.getUint16(start + 2, little) !== 42) return null;
+        const directory = start + view.getUint32(start + 4, little);
+        if (directory < start + 8 || directory + 2 > end) return null;
+        const count = view.getUint16(directory, little);
+        for (let i = 0; i < count; i++) {
+          const entry = directory + 2 + i * 12;
+          if (entry + 12 > end) break;
+          if (view.getUint16(entry, little) !== 274 || view.getUint16(entry + 2, little) !== 3 || view.getUint32(entry + 4, little) !== 1) continue;
+          const offset = entry + 8;
+          const value = view.getUint16(offset, little);
+          if (value >= 1 && value <= 8) return { value, offset, little };
+        }
+        return null;
+      }
+      function findExifOrientation(buffer) {
+        const view = ArrayBuffer.isView(buffer) ? new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength) : new DataView(buffer);
+        const end = view.byteLength;
+        if (end < 2) return null;
+        if (view.getUint16(0) !== 65496) return findOrientationInTiff(view, 0, end);
+        let pos = 2;
+        while (pos + 1 < end && view.getUint8(pos++) === 255) {
+          while (pos < end && view.getUint8(pos) === 255) pos++;
+          if (pos >= end) break;
+          const marker = view.getUint8(pos++);
+          if (marker === 218 || marker === 217 || pos + 2 > end) break;
+          if (marker === 1 || marker >= 208 && marker <= 215) continue;
+          const length = view.getUint16(pos);
+          if (length < 2 || pos + length > end) break;
+          if (marker === 225 && length >= 8 && view.getUint32(pos + 2) === 1165519206 && view.getUint16(pos + 6) === 0) {
+            const tag = findOrientationInTiff(view, pos + 8, pos + length);
+            if (tag) return tag;
+          }
+          pos += length;
+        }
+        return null;
+      }
+      function getExifOrientation(buffer) {
+        return findExifOrientation(buffer)?.value ?? -1;
+      }
+      function storedJpegParts2(bytes) {
+        if (bytes[0] !== 255 || bytes[1] !== 216) return null;
+        const tag = findExifOrientation(bytes);
+        if (!tag || tag.value === 1) return [bytes];
+        const identity = Uint8Array.from(tag.little ? [1, 0] : [0, 1]);
+        return [bytes.subarray(0, tag.offset), identity, bytes.subarray(tag.offset + 2)];
+      }
+      module.exports = { findExifOrientation, getExifOrientation, storedJpegParts: storedJpegParts2 };
+    }
+  });
+
   // electron-gpu/gpu-renderer.js
   var gl;
   var canvas;
@@ -1485,6 +2284,9 @@ void main() {
   var _hasFloatLinear = false;
   var { computeWBGains } = require_filmLabWhiteBalance();
   var { buildFragmentShader } = require_glsl_shared();
+  var { packLUT3DForWebGL } = require_filmLabHelpers();
+  var { prepareGpuRecipe } = require_prepare_recipe();
+  var { storedJpegParts } = require_exifOrientation();
   var _cachedProgGL2 = null;
   var _cachedProgGL1 = null;
   function getOrCreateProgram(gl2, isGL2) {
@@ -1506,9 +2308,11 @@ void main() {
       console.error("WebGL not available");
       return false;
     }
+    if ("drawingBufferColorSpace" in gl) gl.drawingBufferColorSpace = "srgb";
+    if ("unpackColorSpace" in gl) gl.unpackColorSpace = "srgb";
     if (isWebGL2) {
       _hasFloatTexture = true;
-      _hasFloatLinear = true;
+      _hasFloatLinear = !!gl.getExtension("OES_texture_float_linear");
     } else {
       const extF = gl.getExtension("OES_texture_float");
       const extFL = gl.getExtension("OES_texture_float_linear");
@@ -1566,12 +2370,14 @@ void main() {
   var FS_GL1 = buildFragmentShader(false);
   function runJob(job) {
     if (!gl) throw new Error("WebGL not initialized");
-    const { jobId, params, image } = job;
+    const { jobId, image } = job;
+    const params = prepareGpuRecipe(job.params || {});
     if (!image || !image.bytes) throw new Error("No image bytes");
-    const runPipeline = (source, width, height, isRaw = false) => {
+    const runPipeline = (source, width, height, isRaw = false, decoderOffset = 0) => {
+      let vbo, tex, toneCurveTex, lut3dTex;
       try {
         const crop = params && params.cropRect ? params.cropRect : { x: 0, y: 0, w: 1, h: 1 };
-        const rotation = (params && params.rotation || 0) + (params && params.orientation || 0);
+        const rotation = (params.rotation ?? 0) + (params.orientation ?? 0) + decoderOffset;
         const rad = rotation * Math.PI / 180;
         const cos = Math.cos(-rad);
         const sin = Math.sin(-rad);
@@ -1579,8 +2385,19 @@ void main() {
         const absSin = Math.abs(Math.sin(rad));
         const rotW = width * absCos + height * absSin;
         const rotH = width * absSin + height * absCos;
-        canvas.width = Math.max(1, Math.round(rotW * crop.w));
-        canvas.height = Math.max(1, Math.round(rotH * crop.h));
+        const outputWidth = Math.max(1, Math.round(rotW * crop.w));
+        const outputHeight = Math.max(1, Math.round(rotH * crop.h));
+        const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        const maxRenderbufferSize = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
+        const maxViewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+        if (width > maxTextureSize || height > maxTextureSize || outputWidth > maxRenderbufferSize || outputHeight > maxRenderbufferSize || outputWidth > maxViewport[0] || outputHeight > maxViewport[1]) {
+          throw new Error("gpu_full_resolution_unsupported");
+        }
+        canvas.width = outputWidth;
+        canvas.height = outputHeight;
+        if (gl.drawingBufferWidth !== outputWidth || gl.drawingBufferHeight !== outputHeight) {
+          throw new Error("gpu_full_resolution_unsupported");
+        }
         const prog = getOrCreateProgram(gl, isWebGL2);
         gl.useProgram(prog);
         const mapUV = (u_rot, v_rot) => {
@@ -1621,7 +2438,7 @@ void main() {
           uvTR[1]
           // TR
         ]);
-        const vbo = gl.createBuffer();
+        vbo = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
         gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
         const a_pos = gl.getAttribLocation(prog, "a_pos");
@@ -1631,7 +2448,7 @@ void main() {
         gl.vertexAttribPointer(a_pos, 2, gl.FLOAT, false, 16, 0);
         gl.vertexAttribPointer(a_uv, 2, gl.FLOAT, false, 16, 8);
         gl.activeTexture(gl.TEXTURE0);
-        const tex = gl.createTexture();
+        tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -1643,7 +2460,7 @@ void main() {
         } else {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
         }
-        const toneCurveTex = gl.createTexture();
+        toneCurveTex = gl.createTexture();
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, toneCurveTex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1680,19 +2497,26 @@ void main() {
         }
         let hasLut3d = false;
         let lut3dSize = 0;
-        let lut3dTex = null;
-        if (isWebGL2 && params && params.lut3d && params.lut3d.data && params.lut3d.size) {
+        if (params.lut3d) {
+          const { size, data } = params.lut3d;
+          if (!Number.isInteger(size) || size < 2 || data?.length !== size ** 3 * 3 || (isWebGL2 ? size > gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) : size * size > maxTextureSize)) {
+            throw new Error("gpu_lut_dimensions_unsupported");
+          }
+          const target = isWebGL2 ? gl.TEXTURE_3D : gl.TEXTURE_2D;
           lut3dTex = gl.createTexture();
           gl.activeTexture(gl.TEXTURE2);
-          gl.bindTexture(gl.TEXTURE_3D, lut3dTex);
-          gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-          const size = params.lut3d.size;
-          const data = new Float32Array(params.lut3d.data);
-          gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB, size, size, size, 0, gl.RGB, gl.FLOAT, data);
+          gl.bindTexture(target, lut3dTex);
+          gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          if (isWebGL2) {
+            gl.texParameteri(target, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+            const pixels = data instanceof Float32Array ? data : new Float32Array(data);
+            gl.texImage3D(target, 0, gl.RGB16F, size, size, size, 0, gl.RGB, gl.FLOAT, pixels);
+          } else {
+            gl.texImage2D(target, 0, gl.RGBA, size, size * size, 0, gl.RGBA, gl.UNSIGNED_BYTE, packLUT3DForWebGL(data, size));
+          }
           hasLut3d = true;
           lut3dSize = size;
         }
@@ -1701,17 +2525,22 @@ void main() {
         gl.uniform1i(u_image, 0);
         const u_toneCurveTex = gl.getUniformLocation(prog, "u_toneCurveTex");
         gl.uniform1i(u_toneCurveTex, 1);
-        const u_lut3dTex = gl.getUniformLocation(prog, "u_lut3dTex");
+        gl.uniform1f(gl.getUniformLocation(prog, "u_toneCurveSize"), useFloat ? params.toneCurveLutFloat.length / 4 : 256);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_manualCurveInterpolation"), useFloat && !_hasFloatLinear ? 1 : 0);
+        const u_lut3dTex = gl.getUniformLocation(prog, isWebGL2 ? "u_lut3dTex" : "u_lut3d");
         gl.uniform1i(u_lut3dTex, 2);
-        const u_hasLut3d = gl.getUniformLocation(prog, "u_hasLut3d");
+        const u_hasLut3d = gl.getUniformLocation(prog, isWebGL2 ? "u_hasLut3d" : "u_useLut3d");
         gl.uniform1f(u_hasLut3d, hasLut3d ? 1 : 0);
-        const u_lut3dSize = gl.getUniformLocation(prog, "u_lut3dSize");
+        const u_lut3dSize = gl.getUniformLocation(prog, isWebGL2 ? "u_lut3dSize" : "u_lutSize");
         gl.uniform1f(u_lut3dSize, lut3dSize);
         const inverted = params && params.inverted ? 1 : 0;
         const u_inverted = gl.getUniformLocation(prog, "u_inverted");
         gl.uniform1f(u_inverted, inverted);
         const u_inversionMode = gl.getUniformLocation(prog, "u_inversionMode");
         gl.uniform1f(u_inversionMode, params && params.inversionMode === "log" ? 1 : 0);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_linearDomainInversion"), params.linearDomainInversion ? 1 : 0);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_saturation"), params.saturation ?? 0);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_useSaturation"), params.saturation ? 1 : 0);
         const [rBal, gBal, bBal] = computeWBGains({
           red: params?.red ?? 1,
           green: params?.green ?? 1,
@@ -1793,13 +2622,12 @@ void main() {
         gl.uniform1f(gl.getUniformLocation(prog, "u_useHSL"), 1);
         gl.uniform1f(gl.getUniformLocation(prog, "u_useSplitTone"), 1);
         gl.uniform1f(gl.getUniformLocation(prog, "u_lutIntensity"), params?.lut3dIntensity ?? 1);
-        gl.uniform1f(gl.getUniformLocation(prog, "u_lutSize"), lut3dSize);
         const splitToning = params?.splitToning || {};
-        gl.uniform1f(gl.getUniformLocation(prog, "u_splitHighlightHue"), (splitToning.highlights?.hue ?? 0) / 360);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_splitHighlightHue"), (splitToning.highlights?.hue ?? 30) / 360);
         gl.uniform1f(gl.getUniformLocation(prog, "u_splitHighlightSat"), (splitToning.highlights?.saturation ?? 0) / 100);
         gl.uniform1f(gl.getUniformLocation(prog, "u_splitMidtoneHue"), (splitToning.midtones?.hue ?? 0) / 360);
         gl.uniform1f(gl.getUniformLocation(prog, "u_splitMidtoneSat"), (splitToning.midtones?.saturation ?? 0) / 100);
-        gl.uniform1f(gl.getUniformLocation(prog, "u_splitShadowHue"), (splitToning.shadows?.hue ?? 0) / 360);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_splitShadowHue"), (splitToning.shadows?.hue ?? 220) / 360);
         gl.uniform1f(gl.getUniformLocation(prog, "u_splitShadowSat"), (splitToning.shadows?.saturation ?? 0) / 100);
         gl.uniform1f(gl.getUniformLocation(prog, "u_splitBalance"), (splitToning.balance ?? 0) / 100);
         gl.viewport(0, 0, canvas.width, canvas.height);
@@ -1807,10 +2635,8 @@ void main() {
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         gl.finish();
-        gl.deleteTexture(tex);
-        gl.deleteTexture(toneCurveTex);
-        if (lut3dTex) gl.deleteTexture(lut3dTex);
-        gl.deleteBuffer(vbo);
+        const error = gl.getError();
+        if (error !== gl.NO_ERROR || gl.isContextLost()) throw new Error("gpu_render_failed: " + error);
         canvas.toBlob((blobOut) => {
           if (!blobOut) {
             window.__gpu.sendResult({ jobId, ok: false, error: "toBlob_failed" });
@@ -1820,7 +2646,7 @@ void main() {
           reader.onload = () => {
             const arrBuf = reader.result;
             const bytes = new Uint8Array(arrBuf);
-            window.__gpu.sendResult({ jobId, ok: true, width: canvas.width, height: canvas.height, jpegBytes: bytes });
+            window.__gpu.sendResult({ jobId, ok: true, width: outputWidth, height: outputHeight, jpegBytes: bytes });
           };
           reader.onerror = () => {
             window.__gpu.sendResult({ jobId, ok: false, error: "blob_read_failed" });
@@ -1830,6 +2656,10 @@ void main() {
       } catch (err) {
         window.__gpu.sendResult({ jobId, ok: false, error: err && err.message || String(err) });
       } finally {
+        if (tex) gl.deleteTexture(tex);
+        if (toneCurveTex) gl.deleteTexture(toneCurveTex);
+        if (lut3dTex) gl.deleteTexture(lut3dTex);
+        if (vbo) gl.deleteBuffer(vbo);
         if (!isRaw && source && source.close) source.close();
       }
     };
@@ -1837,9 +2667,12 @@ void main() {
       const pixels = new Uint8Array(image.bytes);
       runPipeline(pixels, image.width, image.height, true);
     } else {
-      const blob = new Blob([image.bytes], { type: image.mime || "image/jpeg" });
-      createImageBitmap(blob).then((bmp) => {
-        runPipeline(bmp, bmp.width, bmp.height, false);
+      const bytes = image.bytes instanceof Uint8Array ? image.bytes : new Uint8Array(image.bytes);
+      const jpegParts = storedJpegParts(bytes);
+      const blob = new Blob(jpegParts || [bytes], { type: image.mime || "image/jpeg" });
+      const decoderOffset = jpegParts ? 0 : params.rotationOffset ?? 0;
+      createImageBitmap(blob, { imageOrientation: "from-image", premultiplyAlpha: "none" }).then((bmp) => {
+        runPipeline(bmp, bmp.width, bmp.height, false, decoderOffset);
       }).catch((e) => {
         window.__gpu.sendResult({ jobId, ok: false, error: "decode_failed: " + (e && e.message) });
       });

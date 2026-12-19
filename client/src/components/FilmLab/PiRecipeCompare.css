@@ -1,0 +1,20 @@
+.pi-recipe-tool {
+  position: absolute;
+  inset: 12px auto auto 12px;
+  z-index: 110;
+  max-width: min(680px, calc(100% - 24px));
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #202120f5;
+  color: #eee;
+  font-size: 12px;
+}
+.pi-recipe-tool small { display: block; margin-top: 3px; color: #cbcbc8; }
+.pi-recipe-tool.in-assistant { position: static; max-width: none; }
+.pi-recipe-tool.is-open { overflow: auto; max-height: calc(100% - 24px); }
+.pi-recipe-heading { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.pi-recipe-tool p { margin: 8px 0; }
+.pi-recipe-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.pi-recipe-grid figure { margin: 0; min-width: 0; }
+.pi-recipe-grid img { display: block; object-fit: contain; background: #121212; width: 100%; height: clamp(70px, 16vw, 160px); }
+.pi-recipe-grid figcaption { display: grid; gap: 5px; padding: 5px 0; overflow-wrap: anywhere; }

@@ -22,6 +22,7 @@ const path = require('path');
 const {
   isPathBlocked,
   isPathAllowed,
+  isRenderExportPath,
   getAllowedPaths,
 } = require('../utils/path-security');
 
@@ -31,7 +32,8 @@ const {
  */
 router.get('/roots', (req, res, next) => {
   try {
-    const roots = getAllowedPaths().map(p => ({
+    const paths = getAllowedPaths();
+    const roots = (req.query.purpose === 'render-export' ? paths.filter(isRenderExportPath) : paths).map(p => ({
       path: p,
       name: path.basename(p) || p,
       type: 'directory'
@@ -67,12 +69,12 @@ router.get('/browse', (req, res, next) => {
       return res.status(400).json({ ok: false, error: 'Path is required' });
     }
     
-    // 安全检查
+    const canBrowse = req.query.purpose === 'render-export' ? isRenderExportPath : isPathAllowed;
     if (isPathBlocked(targetPath)) {
       return res.status(403).json({ ok: false, error: 'Access denied to system path' });
     }
     
-    if (!isPathAllowed(targetPath)) {
+    if (!canBrowse(targetPath)) {
       return res.status(403).json({ 
         ok: false, 
         error: 'Path not in allowed list',
@@ -101,6 +103,7 @@ router.get('/browse', (req, res, next) => {
       const fullPath = path.join(targetPath, entry.name);
       
       if (entry.isDirectory()) {
+        if (req.query.purpose === 'render-export' && !canBrowse(fullPath)) continue;
         items.push({
           name: entry.name,
           path: fullPath,
@@ -142,7 +145,7 @@ router.get('/browse', (req, res, next) => {
       ok: true,
       path: targetPath,
       parent: path.dirname(targetPath),
-      canGoUp: isPathAllowed(path.dirname(targetPath)),
+      canGoUp: canBrowse(path.dirname(targetPath)),
       items
     });
   } catch (err) {

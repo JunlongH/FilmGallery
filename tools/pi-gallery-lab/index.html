@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FilmGallery · 助手实验图库</title>
+  <style>
+    :root { color-scheme:light; font:16px/1.5 "IBM Plex Sans","Microsoft YaHei",sans-serif; color:#25251f; background:#f4f2e9; }
+    * { box-sizing:border-box; }
+    body { margin:0; }
+    header,main { max-width:1200px; margin:auto; padding:1rem clamp(.8rem,3vw,2.2rem); }
+    header { display:flex; align-items:baseline; gap:.8rem; border-bottom:1px solid #ceccbd; }
+    header strong { font-family:Georgia,serif; font-size:1.7rem; }
+    header span,small,.muted { color:#64645b; }
+    main { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); gap:1.2rem; align-items:start; }
+    section.panel,.message,aside.proposal { background:#fffefa; border:1px solid #d9d7ca; border-radius:.65rem; padding:1rem; }
+    h1,h2,h3,p { margin:.15rem 0 .7rem; }
+    h1,h2 { font-size:1.24rem; }
+    h3 { font-size:1.05rem; }
+    button,textarea,input { font:inherit; }
+    button { cursor:pointer; background:#f7f6ee; color:inherit; border:1px solid #b9b9aa; padding:.32rem .65rem; border-radius:.4rem; }
+    button:disabled { opacity:.45; cursor:default; }
+    button.primary { background:#234f41; border-color:#234f41; color:white; }
+    :focus-visible { outline:3px solid #ad6620; outline-offset:2px; }
+    .row { display:flex; gap:.45rem; flex-wrap:wrap; align-items:center; margin:.5rem 0; }
+    textarea,input[type=text] { width:100%; min-width:0; padding:.45rem .6rem; border:1px solid #b9b9aa; border-radius:.4rem; }
+    textarea { resize:vertical; }
+    label { display:block; }
+    #grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(9rem,1fr)); gap:.55rem; }
+    .tile { border:1px solid #d5d4c7; border-radius:.5rem; padding:.55rem; }
+    .tile button { width:100%; margin:.35rem 0 0; text-align:left; overflow-wrap:anywhere; }
+    #messages { display:grid; gap:.5rem; max-height:55vh; overflow:auto; }
+    .message { background:#f6f5ed; padding:.65rem; }
+    .message p { white-space:pre-wrap; overflow-wrap:anywhere; }
+    pre { max-height:18rem; white-space:pre-wrap; overflow:auto; overflow-wrap:anywhere; font-size:.82rem; }
+    summary { cursor:pointer; }
+    aside.proposal { margin-top:.75rem; border-color:#be9c77; }
+    .error { color:#923d24; }
+    [hidden] { display:none !important; }
+    @media (max-width:760px) { main { grid-template-columns:1fr; } #grid { max-height:45vh; overflow:auto; } }
+  </style>
+</head>
+<body>
+  <header><strong>FilmGallery</strong><span>助手实验图库</span></header>
+  <main>
+    <section class="panel" aria-labelledby="gallery-title">
+      <nav class="row" aria-label="图库导航">
+        <button type="button" id="to-library">图库首页</button>
+        <button type="button" id="to-results">查询结果</button>
+      </nav>
+      <h1 id="gallery-title"></h1>
+      <p id="gallery-info" class="muted"></p>
+      <div id="selection-tools" class="row" hidden>
+        <button type="button" id="select-all">全选结果</button>
+        <button type="button" id="clear-selection">清空选择</button>
+        <span id="selection-count" aria-live="polite"></span>
+      </div>
+      <div id="grid"></div>
+      <div id="detail"></div>
+    </section>
+    <section class="panel" aria-labelledby="chat-title">
+      <h2 id="chat-title">图库助手</h2>
+      <p class="muted" id="provider">{{PROVIDER_NOTICE}}</p>
+      <div id="messages" role="log" aria-label="对话与工具事件"></div>
+      <form id="compose">
+        <label for="prompt">指令</label>
+        <textarea id="prompt" rows="2" required></textarea>
+        <div class="row" aria-label="示例指令">
+          <button type="button" id="example-query">查未入册照片</button>
+          <button type="button" id="example-open">打开结果中的第一张</button>
+          <button type="button" id="example-add">把选中照片加入「旅行」</button>
+        </div>
+        <div class="row">
+          <button class="primary" id="send" type="submit">发送</button>
+          <button id="stop" type="button" disabled>停止请求</button>
+          <small id="turn-status" role="status"></small>
+        </div>
+      </form>
+      <div id="proposals"></div>
+      <details id="receipts">
+        <summary>按操作编号查询回执</summary>
+        <form id="lookup">
+          <label for="operation-id">操作编号</label>
+          <input type="text" id="operation-id" required autocomplete="off">
+          <div class="row"><button type="submit">读取回执</button></div>
+        </form>
+        <div id="receipt" aria-live="polite"></div>
+      </details>
+    </section>
+  </main>
+  <script>
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const state = { view:'library', photoId:null, revision:0, results:null, selected:new Set(), request:null };
+    const proposalCards = new Map();
+    const queryExample = '找出 2025 年用 FM2 拍、还没整理进相册的照片，并打开结果。';
+    const addExample = '把刚才选中的照片加进「旅行」相册。';
+    function element(tag, content, className) {
+      const node = document.createElement(tag);
+      if (content != null) node.textContent = String(content);
+      if (className) node.className = className;
+      return node;
+    }
+    function button(label, click) {
+      const node = element('button', label);
+      node.type = 'button';
+      node.addEventListener('click', click);
+      return node;
+    }
+    function jsonDetails(label, value) {
+      const details = element('details');
+      details.append(element('summary',label), element('pre',JSON.stringify(value,null,2)));
+      return details;
+    }
+    function message(title, body) {
+      const card = element('article', null, 'message');
+      card.append(element('strong',title),element('p',body));
+      $('messages').append(card);
+      card.scrollIntoView({block:'nearest'});
+      return card;
+    }
+    function renderGallery() {
+      $('grid').replaceChildren();
+      $('detail').replaceChildren();
+      $('to-library').disabled = state.view === 'library';
+      $('to-results').disabled = state.results == null || state.view === 'results';
+      $('selection-tools').hidden = state.view !== 'results';
+      $('selection-count').textContent = '已选 ' + state.selected.size + ' 张';
+      if (state.view === 'library') {
+        $('gallery-title').textContent = '实验图库';
+        $('gallery-info').textContent = '从「查未入册照片」开始，打开结果后可以勾选照片。';
+        return;
+      }
+      if (state.view === 'photo') {
+        const photo = state.results?.find(item => item.id === state.photoId);
+        $('gallery-title').textContent = photo?.title || '照片 #' + state.photoId;
+        $('gallery-info').textContent = '照片 ID ' + state.photoId + ' · ' + (state.selected.has(state.photoId) ? '已选中' : '未选中');
+        const metadata = [photo?.camera,photo?.date].filter(Boolean);
+        if (metadata.length) $('detail').append(element('p',metadata.join(' · ')));
+        $('detail').append(button('返回查询结果', () => navigate('results')));
+        return;
+      }
+      const photos = state.results || [];
+      $('gallery-title').textContent = '查询结果';
+      $('gallery-info').textContent = photos.length ? photos.length + ' 张照片' : '没有匹配的照片。';
+      $('select-all').disabled = !photos.length || state.selected.size === photos.length;
+      $('clear-selection').disabled = !state.selected.size;
+      for (const photo of photos) {
+        const tile = element('article',null,'tile');
+        const label = element('label');
+        const check = element('input');
+        check.type = 'checkbox';
+        check.checked = state.selected.has(photo.id);
+        check.addEventListener('change', () => {
+          if (check.checked) state.selected.add(photo.id); else state.selected.delete(photo.id);
+          state.revision++;
+          $('selection-count').textContent = '已选 ' + state.selected.size + ' 张';
+          $('select-all').disabled = state.selected.size === photos.length;
+          $('clear-selection').disabled = !state.selected.size;
+        });
+        label.append(check,document.createTextNode(' #' + photo.id));
+        tile.append(label,button(photo.title || '打开照片 #' + photo.id, () => navigate('photo',photo.id)));
+        $('grid').append(tile);
+      }
+    }
+    function navigate(view, photoId = null) {
+      state.view = view;
+      state.photoId = photoId;
+      state.revision++;
+      renderGallery();
+    }
+    function applyAction(action) {
+      if (action.type === 'openResults') {
+        state.results = action.photos.slice();
+        state.selected.clear();
+        navigate('results');
+      } else if (action.type === 'openPhoto') {
+        const photo = state.results?.find(item => item.id === action.photo?.id);
+        if (!photo) return;
+        navigate('photo',photo.id);
+      }
+    }
+    function showAction(action, revision, card) {
+      if (!action) return;
+      const resultsAction = action.type === 'openResults' && Array.isArray(action.photos);
+      const photoAction = action.type === 'openPhoto' && state.results?.some(item => item.id === action.photo?.id);
+      if (!resultsAction && !photoAction) return;
+      const label = resultsAction ? '打开这组结果' : '打开照片 #' + action.photo.id;
+      if (state.revision === revision) applyAction(action);
+      else card.append(element('small','页面或选择已变化。'),button(label, () => applyAction(action)));
+    }
+    async function api(path, options) {
+      const res = await fetch(path,options);
+      const data = await res.json();
+      if (!res.ok) throw new Error(typeof data.error === 'string' ? data.error : 'HTTP ' + res.status);
+      return data;
+    }
+    function post(path, body, signal) {
+      return api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
+    }
+    function remember(id) {
+      $('operation-id').value = id;
+      try { sessionStorage.setItem('pi-gallery-lab-operation',id); } catch {}
+    }
+    let receiptRequest = 0;
+    async function readReceipt(id) {
+      const seq = ++receiptRequest;
+      $('receipts').open = true;
+      $('receipt').replaceChildren(element('p','正在读取操作 ' + id + ' 的回执…'));
+      try {
+        const data = await api('/receipt?id=' + encodeURIComponent(id));
+        if (seq !== receiptRequest) return;
+        const receipt = data.receipt || data;
+        if (receipt.status === 'pending') showProposal(receipt);
+        else if (proposalCards.has(id)) proposalCards.get(id).sync(receipt.status);
+        const statuses = {pending:'等待确认',committed:'已提交',rejected:'已拒绝',added:'本次新增',already_present:'此前已在相册',unavailable:'已不可用'};
+        const view = $('receipt');
+        view.replaceChildren(element('strong','操作 ' + id + ' · ' + (statuses[receipt.status] || receipt.status || '状态待核对')));
+        const list = element('ul');
+        for (const item of receipt.items || []) list.append(element('li','#' + item.photoId + ' · ' + (statuses[item.status] || item.status)));
+        view.append(list,jsonDetails('回执原文',receipt));
+      } catch (err) {
+        if (seq === receiptRequest) $('receipt').replaceChildren(element('p','回执尚未取得：' + err.message,'error'));
+      }
+    }
+    function showProposal(proposal) {
+      if (!proposal?.operationId || !Array.isArray(proposal.ids)) return;
+      const id = String(proposal.operationId);
+      if (proposalCards.has(id)) { proposalCards.get(id).sync(proposal.status || 'pending'); return; }
+      remember(id);
+      const card = element('aside',null,'proposal');
+      const heading = element('h3','待确认的相册变更');
+      const caption = element('p','目标相册「' + (proposal.albumTitle || proposal.albumName) + '」 #' + proposal.albumId);
+      const target = element('p','照片 ID（' + proposal.ids.length + ' 张）：' + proposal.ids.join('、'));
+      const outcome = element('p');
+      outcome.setAttribute('role','status');
+      async function decide(route) {
+        approve.disabled = reject.disabled = true;
+        outcome.textContent = '正在提交决定…';
+        try {
+          const data = await post(route,{operationId:id});
+          sync((data.receipt || data).status);
+        } catch (err) {
+          outcome.textContent = '决定的结果尚未确认：' + err.message + '。请查看回执。';
+          approve.disabled = reject.disabled = false;
+        }
+        remember(id);
+        await readReceipt(id);
+      }
+      const approve = button('确认加入相册', () => decide('/approve'));
+      const reject = button('拒绝', () => decide('/reject'));
+      function sync(status) {
+        approve.disabled = reject.disabled = status !== 'pending';
+        heading.textContent = status === 'pending' ? '待确认的相册变更' : '相册变更';
+        outcome.textContent = {pending:'等待你的决定。',committed:'已提交，逐张结果见回执。',rejected:'已拒绝。'}[status] || '请查看服务器回执。';
+      }
+      approve.className = 'primary';
+      const actions = element('div',null,'row');
+      actions.append(approve,reject,button('查看回执',() => { remember(id); readReceipt(id); }));
+      card.append(heading,caption,target,element('small','操作编号 ' + id),actions,outcome);
+      proposalCards.set(id,{sync});
+      $('proposals').prepend(card);
+      sync(proposal.status || 'pending');
+    }
+    async function send(event) {
+      event.preventDefault();
+      const text = $('prompt').value.trim();
+      if (!text || state.request) return;
+      const request = new AbortController();
+      state.request = request;
+      const input = {message:text, selectedIds:[...state.selected], visibleIds:(state.results || []).map(photo => photo.id), view:state.view, photoId:state.photoId, revision:state.revision};
+      const card = message('你',text);
+      card.append(jsonDetails('此次发送的界面与选中范围',input));
+      $('send').disabled = true;
+      $('stop').disabled = false;
+      $('turn-status').textContent = '等待助手…';
+      try {
+        const turn = await post('/turn',input,request.signal);
+        if (request.signal.aborted) return;
+        if (turn.providerMode === 'live') $('provider').textContent = '当前使用真实模型，已开放查询、打开照片和提议加入相册。';
+        if (turn.providerMode === 'scripted') $('provider').textContent = '当前使用离线脚本，仅演示查询、打开照片和加入相册。';
+        const result = message('助手',turn.text || '');
+        if (turn.events?.length) result.append(jsonDetails('本轮工具事件',turn.events));
+        showAction(turn.uiAction,input.revision,result);
+        showProposal(turn.proposal);
+      } catch (err) {
+        message('请求状态',request.signal.aborted ? '已停止等待本轮回复。已提交的变更可按操作编号查询。' : '请求失败：' + err.message);
+      } finally {
+        state.request = null;
+        $('send').disabled = false;
+        $('stop').disabled = true;
+        $('turn-status').textContent = '';
+      }
+    }
+    $('to-library').onclick = () => navigate('library');
+    $('to-results').onclick = () => navigate('results');
+    $('select-all').onclick = () => { state.selected = new Set(state.results.map(photo => photo.id)); state.revision++; renderGallery(); };
+    $('clear-selection').onclick = () => { state.selected.clear(); state.revision++; renderGallery(); };
+    $('example-query').onclick = () => { $('prompt').value = queryExample; $('prompt').focus(); };
+    $('example-open').onclick = () => { $('prompt').value = '打开查询结果中的第一张照片。'; $('prompt').focus(); };
+    $('example-add').onclick = () => { $('prompt').value = addExample; $('prompt').focus(); };
+    $('compose').onsubmit = send;
+    $('stop').onclick = () => state.request?.abort();
+    $('lookup').onsubmit = event => { event.preventDefault(); const id = $('operation-id').value.trim(); if (id) { remember(id); readReceipt(id); } };
+    try { $('operation-id').value = sessionStorage.getItem('pi-gallery-lab-operation') || ''; } catch {}
+    $('prompt').value = queryExample;
+    renderGallery();
+  </script>
+</body>
+</html>

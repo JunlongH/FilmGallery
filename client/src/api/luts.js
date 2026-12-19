@@ -3,6 +3,8 @@
  */
 
 import { getApiBase, authFetch } from './core';
+import { parseCubeLUT } from '@filmgallery/shared';
+export { parseCubeLUT } from '@filmgallery/shared';
 
 /**
  * Get LUT list
@@ -97,30 +99,4 @@ export async function loadLutFromLibrary(name) {
   }
   
   return parseCubeLUT(text);
-}
-
-/**
- * Parse .cube LUT file content
- */
-export function parseCubeLUT(text) {
-  const lines = text.split('\n');
-  let size = 33;
-  const data = [];
-  
-  for (let line of lines) {
-    line = line.trim();
-    if (!line || line.startsWith('#')) continue;
-    
-    if (line.startsWith('LUT_3D_SIZE')) {
-      size = parseInt(line.split(/\s+/)[1]);
-      continue;
-    }
-    
-    const parts = line.split(/\s+/).map(parseFloat);
-    if (parts.length >= 3 && !isNaN(parts[0])) {
-      data.push(parts[0], parts[1], parts[2]);
-    }
-  }
-  
-  return { size, data: new Float32Array(data) };
 }

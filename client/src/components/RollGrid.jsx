@@ -4,6 +4,8 @@ import LazyImage from './common/LazyImage';
 import { buildUploadUrl, deleteRoll } from '../api';
 import { useQueryClient } from '@tanstack/react-query';
 import HorizontalScroller from './HorizontalScroller';
+import { handleRollDeleteError, handleRollDeleteResponse } from '../lib/rollDeleteOutcome.cjs';
+import { refreshPhotoVisibility } from '../lib/photoVisibility';
 
 function RollGridInner({ rolls = [], horizontal = false }) {
   const nav = useNavigate();
@@ -15,19 +17,24 @@ function RollGridInner({ rolls = [], horizontal = false }) {
     return name || 'Unknown film';
   }
 
-  async function onDeleteRoll(id, e) {
-    e && e.stopPropagation();
-    if (!window.confirm('Delete this roll and its files? This cannot be undone.')) return;
+  async function onDeleteRoll(roll, e) {
+    e.stopPropagation();
+    const { id, title } = roll;
+    const name = title ? `“${title}” (#${id})` : `roll #${id}`;
+    if (!window.confirm(`Permanently delete ${name} and all its photos, including those in Recently Deleted? This removes registered files used only by this roll. Shared files are kept.`)) return;
+    const refreshRelatedData = () => refreshPhotoVisibility(queryClient, false, ['filmItems', 'stats-costs', 'stats-inventory']);
     try {
       const res = await deleteRoll(id);
-      if (res && (res.deleted || res.ok || res.success !== false)) {
-        queryClient.invalidateQueries({ queryKey: ['rolls'] });
-      } else {
-        alert('Delete failed');
+      const outcome = handleRollDeleteResponse(res, refreshRelatedData);
+      if (outcome === 'not-found') {
+        alert('Roll not found. Nothing was deleted.');
+      } else if (outcome === 'invalid') {
+        alert('Delete failed: the server returned an invalid result.');
       }
     } catch (err) {
       console.error(err);
-      alert('Delete failed: ' + (err.message || err));
+      const outcome = handleRollDeleteError(err, refreshRelatedData);
+      alert(outcome === 'not-found' ? 'Roll not found. Nothing was deleted.' : 'Delete failed: ' + (err?.message || err));
     }
   }
 
@@ -44,7 +51,7 @@ function RollGridInner({ rolls = [], horizontal = false }) {
           onClick={()=>nav(`/rolls/${r.id}`)}
           style={horizontal ? { width: 280, minWidth: 280, height: '100%', cursor: 'pointer' } : undefined}
         >
-          <button className="card-delete btn btn-danger btn-sm" onClick={(e)=>onDeleteRoll(r.id, e)} aria-label={`Delete roll ${r.title || 'Untitled'}`}>Delete</button>
+          <button className="card-delete btn btn-danger btn-sm" onClick={(e)=>onDeleteRoll(r, e)} aria-label={`Delete roll ${r.title || 'Untitled'}`}>Delete</button>
           <div className="card-cover">
             {(r.coverPath || r.cover_photo) ? (
               (() => {
@@ -85,7 +92,7 @@ function RollGridInner({ rolls = [], horizontal = false }) {
             onClick={()=>nav(`/rolls/${r.id}`)}
             style={{ width: 320, minWidth: 320, height: '100%', cursor: 'pointer' }}
           >
-            <button className="card-delete btn btn-danger btn-sm" onClick={(e)=>onDeleteRoll(r.id, e)} aria-label={`Delete roll ${r.title || 'Untitled'}`}>Delete</button>
+            <button className="card-delete btn btn-danger btn-sm" onClick={(e)=>onDeleteRoll(r, e)} aria-label={`Delete roll ${r.title || 'Untitled'}`}>Delete</button>
             <div className="card-cover">
               {(r.coverPath || r.cover_photo) ? (
                 (() => {

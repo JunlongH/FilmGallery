@@ -7,7 +7,7 @@
  * Extracts common patterns to reduce code duplication in routes.
  */
 
-const { runAsync, allAsync, getAsync } = require('../utils/db-helpers');
+const { runAsync, allAsync, getAsync, withTransaction } = require('../utils/db-helpers');
 const { parseCameraString, parseLensString, isFixedLensString } = require('../utils/equipment-parse');
 const { ValidationError } = require('../middleware/error-handler');
 
@@ -543,25 +543,28 @@ function normalizeName(s) {
   return String(s).trim().replace(/\s+/g, ' ');
 }
 
+const importCameraLabel = "COALESCE(NULLIF(TRIM(camera), ''), NULLIF(TRIM(COALESCE(source_make, '') || ' ' || COALESCE(source_model, '')), ''))";
+const importLensLabel = "COALESCE(NULLIF(TRIM(lens), ''), NULLIF(TRIM(source_lens), ''))";
+
 async function getUnregisteredDevices() {
   const cameraRows = await allAsync(
-    `SELECT camera AS raw, COUNT(*) AS photoCount,
+    `SELECT ${importCameraLabel} AS raw, COUNT(*) AS photoCount,
             MAX(source_make) AS make, MAX(source_model) AS model
      FROM photos
      WHERE source_type = 'digital' AND deleted_at IS NULL
-       AND camera IS NOT NULL AND camera != ''
+       AND camera_unknown = 0 AND ${importCameraLabel} IS NOT NULL
        AND camera_equip_id IS NULL
-     GROUP BY camera
+     GROUP BY raw
      ORDER BY photoCount DESC`
   );
 
   const lensRowsRaw = await allAsync(
-    `SELECT lens AS raw, COUNT(*) AS photoCount
+    `SELECT ${importLensLabel} AS raw, COUNT(*) AS photoCount
      FROM photos
      WHERE source_type = 'digital' AND deleted_at IS NULL
-       AND lens IS NOT NULL AND lens != ''
+       AND lens_unknown = 0 AND ${importLensLabel} IS NOT NULL
        AND lens_equip_id IS NULL
-     GROUP BY lens
+     GROUP BY raw
      ORDER BY photoCount DESC`
   );
   const lensRows = lensRowsRaw.filter((r) => !isFixedLensString(r.raw));
@@ -630,77 +633,39 @@ async function registerFromPhotos(body) {
   _validateItemArray(cameras, 'cameras');
   _validateItemArray(lenses, 'lenses');
 
-  const camResult = { created: 0, reused: 0, linked: 0 };
-  const lensResult = { created: 0, reused: 0, linked: 0 };
+  return withTransaction(async () => ({
+    cameras: await registerDevices(cameras, 'camera', 'equip_cameras', importCameraLabel),
+    lenses: await registerDevices(lenses, 'lens', 'equip_lenses', importLensLabel),
+  }));
+}
 
-  for (const c of cameras) {
-    const name = normalizeName(c.name);
-    const existing = await getAsync(
-      `SELECT id FROM equip_cameras WHERE LOWER(name) = LOWER(?) AND deleted_at IS NULL`,
-      [name]
-    );
-    let id;
-    if (existing) {
-      id = existing.id;
-      camResult.reused += 1;
+async function registerDevices(items, field, table, labelSql) {
+  const result = { created: 0, reused: 0, linked: 0 };
+  for (const item of items) {
+    const name = normalizeName(item.name);
+    const matches = await allAsync(`SELECT id FROM ${table} WHERE LOWER(name)=LOWER(?) AND deleted_at IS NULL LIMIT 2`, [name]);
+    if (matches.length > 1) throw new ValidationError('Multiple devices have this name: ' + name);
+    let id = matches[0]?.id;
+    if (id != null) {
+      result.reused++;
     } else {
-      const res = await runAsync(
-        `INSERT INTO equip_cameras (name, brand, model, is_digital, status, updated_at)
-         VALUES (?, ?, ?, 1, 'owned', CURRENT_TIMESTAMP)`,
-        [name, c.brand != null ? c.brand : null, c.model != null ? c.model : null]
+      const inserted = await runAsync(
+        `INSERT INTO ${table} (name, brand, model, is_digital, status, updated_at) VALUES (?, ?, ?, 1, 'owned', CURRENT_TIMESTAMP)`,
+        [name, item.brand ?? null, item.model ?? null]
       );
-      id = res.lastID;
-      camResult.created += 1;
+      id = inserted.lastID;
+      result.created++;
     }
-
-    const raw = typeof c.raw === 'string' && c.raw.trim() !== '' ? c.raw : name;
-    const r1 = await runAsync(
-      `UPDATE photos SET camera_equip_id = ?
-       WHERE source_type = 'digital' AND deleted_at IS NULL
-         AND camera_equip_id IS NULL AND camera = ?`,
+    const raw = typeof item.raw === 'string' && item.raw.trim() ? item.raw.trim() : name;
+    const update = await runAsync(
+      `UPDATE photos SET ${field}_equip_id=?
+       WHERE source_type='digital' AND deleted_at IS NULL AND ${field}_unknown=0
+         AND ${field}_equip_id IS NULL AND ${labelSql}=?`,
       [id, raw]
     );
-    camResult.linked += r1.changes || 0;
+    result.linked += update.changes;
   }
-
-  for (const l of lenses) {
-    const name = normalizeName(l.name);
-    const existing = await getAsync(
-      `SELECT id FROM equip_lenses WHERE LOWER(name) = LOWER(?) AND deleted_at IS NULL`,
-      [name]
-    );
-    let id;
-    if (existing) {
-      id = existing.id;
-      lensResult.reused += 1;
-    } else {
-      const res = await runAsync(
-        `INSERT INTO equip_lenses (name, brand, model, is_digital, status, updated_at)
-         VALUES (?, ?, ?, 1, 'owned', CURRENT_TIMESTAMP)`,
-        [name, l.brand != null ? l.brand : null, l.model != null ? l.model : null]
-      );
-      id = res.lastID;
-      lensResult.created += 1;
-    }
-
-    const raw = typeof l.raw === 'string' && l.raw.trim() !== '' ? l.raw : name;
-    const r1 = await runAsync(
-      `UPDATE photos SET lens_equip_id = ?
-       WHERE source_type = 'digital' AND deleted_at IS NULL
-         AND lens_equip_id IS NULL AND lens = ?`,
-      [id, raw]
-    );
-    lensResult.linked += r1.changes || 0;
-    const r2 = await runAsync(
-      `UPDATE photos SET lens_equip_id = ?
-       WHERE source_type = 'digital' AND deleted_at IS NULL
-         AND lens_equip_id IS NULL AND source_lens = ?`,
-      [id, raw]
-    );
-    lensResult.linked += r2.changes || 0;
-  }
-
-  return { cameras: camResult, lenses: lensResult };
+  return result;
 }
 
 module.exports = {

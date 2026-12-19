@@ -26,12 +26,15 @@ const path = require('path');
 const fs = require('fs');
 const fsp = require('fs').promises;
 const sharp = require('sharp');
+const { isComputeEnabled } = require('../../packages/shared/serverCapabilities');
 
-const { runAsync, getAsync } = require('../utils/db-helpers');
+const { runAsync, getAsync, withTransaction } = require('../utils/db-helpers');
+const { parseStamp } = require('../utils/capture-time');
 const PreparedStmt = require('../utils/prepared-statements');
 const { localTmpDir } = require('../config/paths');
 const rawDecoder = require('./raw-decoder');
 const digitalFileService = require('./digital-file-service');
+const previewKey = crypto.randomBytes(32);
 
 sharp.cache(false);
 
@@ -51,10 +54,9 @@ function getExiftool() {
 }
 
 function shutterSecondsToString(sec) {
-  if (sec >= 1) {
-    return String(Math.round(sec * 10) / 10);
-  }
-  return `1/${Math.round(1 / sec)}`;
+  const reciprocal = Math.round(1 / sec);
+  return sec < 1 && Number.isSafeInteger(reciprocal) && 1 / reciprocal === sec
+    ? `1/${reciprocal}` : String(sec);
 }
 
 function normalizeShutterSpeed(value) {
@@ -74,31 +76,36 @@ function normalizeShutterSpeed(value) {
   return Number.isFinite(sec) && sec > 0 ? shutterSecondsToString(sec) : null;
 }
 
-/**
- * Extract a normalized subset of EXIF fields from exiftool tags.
- * @param {Object} tags - raw exiftool-vendored tags
- * @returns {Object}
- */
+function readCaptureTime(tags) {
+  const value = tags.SubSecDateTimeOriginal ?? tags.DateTimeOriginal;
+  if (!value) return {};
+  let raw = value.rawValue ?? value;
+  if (raw instanceof Date && Number.isFinite(raw.getTime())) raw = raw.toISOString();
+  if (typeof raw === 'object' && raw.year && raw.month && raw.day) {
+    const pad = n => String(n).padStart(2, '0');
+    const date = `${raw.year}-${pad(raw.month)}-${pad(raw.day)}`;
+    const time = [raw.hour, raw.minute, raw.second].filter(n => n != null).map(pad).join(':');
+    raw = time ? `${date} ${time}` : date;
+  }
+  const normalizeOffset = text => text.replace(/([+-]\d{2})(\d{2})$/, '$1:$2').replace(/z$/, 'Z');
+  const normalized = normalizeOffset(String(raw).trim().replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3'));
+  const stamp = parseStamp(normalized);
+  if (!stamp) return {};
+  const result = { dateTimeOriginal: stamp.date };
+  if (!stamp.time) return result;
+  const hasSeconds = /[T ]\d{2}:\d{2}:\d{2}/.test(normalized);
+  result.dateTimeOriginal += ' ' + (hasSeconds ? stamp.time : stamp.time.slice(0, 5));
+  const digits = stamp.subseconds ?? tags.SubSecTimeOriginal;
+  if (hasSeconds && digits != null && /^\d+$/.test(String(digits))) result.captureSubseconds = String(digits);
+  const offset = tags.OffsetTimeOriginal == null ? stamp.offset :
+    parseStamp(stamp.date + 'T' + stamp.time + normalizeOffset(String(tags.OffsetTimeOriginal).trim()))?.offset;
+  if (offset) result.captureOffset = offset;
+  return result;
+}
+
 function extractExifFields(tags) {
   if (!tags) return null;
-  const out = {};
-  if (tags.DateTimeOriginal) {
-    const v = tags.DateTimeOriginal;
-    const p = (n) => String(n).padStart(2, '0');
-    let s = null;
-    if (typeof v === 'string') {
-      const m = v.match(/(\d{4})[-:]?(\d{2})[-:]?(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
-      if (m) s = `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6] || '00'}`;
-    } else if (v instanceof Date) {
-      if (!isNaN(v.getTime())) {
-        s = `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())} ${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}`;
-      }
-    } else if (typeof v === 'object' && v.year != null) {
-      // exiftool-vendored ExifDateTime: use wall-clock components as-is (EXIF has no timezone)
-      s = `${v.year}-${p(v.month)}-${p(v.day)} ${p(v.hour || 0)}:${p(v.minute || 0)}:${p(v.second || 0)}`;
-    }
-    if (s) out.dateTimeOriginal = s;
-  }
+  const out = readCaptureTime(tags);
   if (tags.Make) out.make = String(tags.Make).trim();
   if (tags.Model) out.model = String(tags.Model).trim();
   if (tags.LensModel) out.lensModel = String(tags.LensModel).trim();
@@ -112,12 +119,29 @@ function extractExifFields(tags) {
   if (tags.ISO != null) out.iso = Number(tags.ISO);
   if (tags.GPSLatitude != null) out.gpsLatitude = Number(tags.GPSLatitude);
   if (tags.GPSLongitude != null) out.gpsLongitude = Number(tags.GPSLongitude);
-  if (tags.GPSAltitude != null) out.altitude = Number(tags.GPSAltitude);
+  if (tags.GPSAltitude != null) {
+    const altitude = Number(tags.GPSAltitude);
+    out.altitude = Number(tags.GPSAltitudeRef) === 1 ? -Math.abs(altitude) : altitude;
+  }
   if (tags.ImageWidth != null) out.width = Number(tags.ImageWidth);
   if (tags.ImageHeight != null) out.height = Number(tags.ImageHeight);
   if (tags.Orientation != null) out.orientation = Number(tags.Orientation);
-  if (tags.WhiteBalance) out.whiteBalance = String(tags.WhiteBalance);
-  if (tags.ColorSpaceData) out.colorSpace = String(tags.ColorSpaceData);
+  if (tags.WhiteBalance != null) out.whiteBalance = String(tags.WhiteBalance);
+  const colorSpace = tags.ColorSpace ?? tags.ColorSpaceData;
+  if (colorSpace != null) out.colorSpace = String(colorSpace);
+  const text = value => typeof value === 'string' && value.trim() ? value : null;
+  const localized = value => text(value) || text(value?.['x-default']);
+  const creator = Array.isArray(tags.Creator) ? tags.Creator.filter(text).join('; ') : text(tags.Creator);
+  const photographer = text(tags.Artist) || creator || text(tags['By-line']);
+  const rights = text(tags.Copyright) || localized(tags.Rights) || text(tags.CopyrightNotice);
+  const caption = text(tags.ImageDescription) || localized(tags.Description) || text(tags['Caption-Abstract']);
+  if (photographer) out.photographer = photographer;
+  if (rights) out.copyright = rights;
+  if (caption) out.caption = caption;
+  if (typeof tags.UserComment === 'string') out.notes = tags.UserComment;
+  if (tags.Flash != null && /^\d+$/.test(String(tags.Flash)) && Number(tags.Flash) <= 65535) {
+    out.flashState = Number(tags.Flash);
+  }
   return out;
 }
 
@@ -130,7 +154,10 @@ async function safeParseExif(filePath) {
   const et = getExiftool();
   if (!et) return null;
   try {
-    const tags = await et.read(filePath);
+    const tags = await et.read(filePath, {
+      numericTags: ['GPSLatitude', 'GPSLongitude', 'GPSAltitude', 'GPSAltitudeRef', 'Orientation', 'Flash'],
+      ignoreZeroZeroLatLon: false,
+    });
     return extractExifFields(tags);
   } catch (e) {
     return null;
@@ -185,6 +212,61 @@ function summarizeExif(items) {
 // ── Preview ─────────────────────────────────────────────────────────────────
 
 const TMP_MAX_AGE_MS = 60 * 60 * 1000;
+const activeTmpFiles = new Map();
+function temporaryPaths(items) {
+  const paths = new Map();
+  for (const item of items) {
+    const file = item?.file?.path || item?.path;
+    if (file) paths.set(path.resolve(file), file);
+  }
+  return paths;
+}
+
+function retainTmpFiles(items) {
+  for (const key of temporaryPaths(items).keys()) {
+    activeTmpFiles.set(key, (activeTmpFiles.get(key) || 0) + 1);
+  }
+}
+
+function releaseTmpFiles(items) {
+  const released = [];
+  for (const [key, file] of temporaryPaths(items)) {
+    const count = activeTmpFiles.get(key);
+    if (count === 1) {
+      activeTmpFiles.delete(key);
+      released.push(file);
+    } else if (count > 1) {
+      activeTmpFiles.set(key, count - 1);
+    }
+  }
+  return released;
+}
+
+function signJpegPreview(item) {
+  return crypto.createHmac('sha256', previewKey)
+    .update(JSON.stringify([item.file.path, item.file.originalname, item.hash]))
+    .digest('hex');
+}
+
+function isAcceptedPreview(item) {
+  if (!item?.file || typeof item.previewSignature !== 'string' || (!isComputeEnabled() && item.isRaw !== false)) return false;
+  const signature = Buffer.from(item.previewSignature, 'hex');
+  const expected = Buffer.from(signJpegPreview(item), 'hex');
+  return signature.length === expected.length && crypto.timingSafeEqual(signature, expected);
+}
+
+async function requireJpeg(file) {
+  if (/\.jpe?g$/i.test(file.originalname)) {
+    try {
+      if ((await sharp(file.path).metadata()).format === 'jpeg') return;
+    } catch (err) {
+      if (err.code) throw err;
+    }
+  }
+  throw Object.assign(new Error('This server accepts JPEG photos (.jpg or .jpeg) only.'), {
+    status: 415, code: 'JPEG_REQUIRED',
+  });
+}
 
 /**
  * Best-effort sweep of stale multer tmp uploads (older than 1 hour).
@@ -196,10 +278,11 @@ async function sweepStaleTmpFiles() {
     const entries = await fsp.readdir(localTmpDir);
     const cutoff = Date.now() - TMP_MAX_AGE_MS;
     for (const name of entries) {
+      if (!/^digital-preview-\d+-[0-9a-f-]{36}(?:\.[^/\\]*)?$/i.test(name)) continue;
       try {
         const abs = path.join(localTmpDir, name);
-        const st = await fsp.stat(abs);
-        if (st.isFile() && st.mtimeMs < cutoff) {
+        const st = await fsp.lstat(abs);
+        if (st.isFile() && st.mtimeMs < cutoff && !activeTmpFiles.has(path.resolve(abs))) {
           await fsp.unlink(abs);
         }
       } catch (_) {
@@ -211,6 +294,14 @@ async function sweepStaleTmpFiles() {
   }
 }
 
+const sweepTimer = setInterval(() => { void sweepStaleTmpFiles(); }, TMP_MAX_AGE_MS);
+sweepTimer.unref();
+
+async function preview(files) {
+  retainTmpFiles(files);
+  try { return await previewInner(files); } finally { releaseTmpFiles(files); }
+}
+
 /**
  * Preview a batch of uploaded files: hash, dedup, EXIF, RAW probe.
  * Does NOT write any files.
@@ -218,19 +309,21 @@ async function sweepStaleTmpFiles() {
  * @param {Array<{path: string, originalname: string, size: number}>} files
  * @returns {Promise<Object>}
  */
-async function preview(files) {
+async function previewInner(files) {
   // Fire-and-forget: reclaim tmp uploads abandoned by previous previews
   sweepStaleTmpFiles().catch((e) => console.warn('[DigitalImport] tmp sweep failed:', e.message));
 
   const items = [];
-  const decoderAvailable = await rawDecoder.isAvailable();
+  const jpegOnly = !isComputeEnabled();
+  const decoderAvailable = !jpegOnly && await rawDecoder.isAvailable();
 
   for (const f of files) {
+    if (jpegOnly) await requireJpeg(f);
     const hash = await computeFileHash(f.path);
     const existing = await PreparedStmt.getAsync('photos.checkHash', [hash]);
     const exif = await safeParseExif(f.path);
     const isRaw = digitalFileService.isRawFilename(f.originalname);
-    items.push({
+    const item = {
       file: { path: f.path, originalname: f.originalname, size: f.size },
       hash,
       duplicate: !!existing,
@@ -238,7 +331,9 @@ async function preview(files) {
       isRaw,
       rawSupported: isRaw ? decoderAvailable : null,
       exif,
-    });
+    };
+    item.previewSignature = signJpegPreview(item);
+    items.push(item);
   }
 
   return {
@@ -279,56 +374,26 @@ async function processOne(item, sessionId) {
 
   const dtOriginal = exif.dateTimeOriginal || null;
   const dateTaken = dtOriginal ? dtOriginal.slice(0, 10) : null;
-  const timeTaken = dtOriginal && dtOriginal.length >= 19 ? dtOriginal.slice(11, 19) : null;
+  const timeTaken = dtOriginal?.slice(11, 19) || null;
 
-  // INSERT photo first to obtain an id for file naming
-  const ins = await runAsync(
-    `INSERT INTO photos (
-       source_type, session_id, content_hash, filename, original_filename,
-       date_taken, time_taken, focal_length, aperture, shutter_speed, iso,
-       white_balance, color_space, latitude, longitude, altitude,
-       camera, lens, source_make, source_model, source_software, source_lens,
-       width, height, file_size
-     ) VALUES ('digital', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      sessionId,
-      item.hash,
-      item.file.originalname,
-      item.file.originalname,
-      dateTaken,
-      timeTaken,
-      exif.focalLength || null,
-      exif.fNumber || null,
-      exif.exposureTime || null,
-      exif.iso || null,
-      exif.whiteBalance || null,
-      exif.colorSpace || null,
-      exif.gpsLatitude || null,
-      exif.gpsLongitude || null,
-      exif.altitude || null,
-      [exif.make, exif.model].filter(Boolean).join(' ') || null,
-      exif.lensModel || null,
-      exif.make || null,
-      exif.model || null,
-      exif.software || null,
-      exif.lensModel || null,
-      exif.width || null,
-      exif.height || null,
-      fileSize,
-    ]
-  );
-  const photoId = ins.lastID;
-
-  // Compute all candidate abs paths up front so that if any step below
-  // throws, the catch can best-effort unlink all three (a partially-written
-  // display/thumb or an un-started original) — matching rollbackPartial's
-  // shape.
+  // Paths are unique before a photo row exists, allowing all expensive file
+  // work to happen without holding SQLite's writer lock.
   const originalExt = digitalFileService.extOf(item.file.originalname);
-  const relPaths = digitalFileService.computeDigitalRelPaths(photoId, originalExt, shard);
+  const relPaths = digitalFileService.computeDigitalRelPaths(crypto.randomUUID(), originalExt, shard);
   const displayAbs = digitalFileService.toUploadAbsPath(relPaths.positiveRelPath);
   const thumbAbs = digitalFileService.toUploadAbsPath(relPaths.thumbRelPath);
   const originalAbs = digitalFileService.toUploadAbsPath(relPaths.originalRelPath);
 
+  const created = [];
+  async function writeNew(abs, data) {
+    const handle = await fsp.open(abs, 'wx');
+    const record = { path: abs, identity: null };
+    created.push(record);
+    try { await handle.writeFile(data); } finally {
+      try { const stat = await handle.stat({ bigint: true }); record.identity = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(':'); }
+      finally { await handle.close(); }
+    }
+  }
   try {
     await fsp.mkdir(path.dirname(displayAbs), { recursive: true });
     await fsp.mkdir(path.dirname(thumbAbs), { recursive: true });
@@ -339,45 +404,80 @@ async function processOne(item, sessionId) {
       if (deg) oriented.rotate(deg);
     }
 
-    await oriented.clone().jpeg({ quality: 92 }).toFile(displayAbs);
+    await writeNew(displayAbs, await oriented.clone().jpeg({ quality: 92 }).toBuffer());
 
-    await oriented.clone()
+    await writeNew(thumbAbs, await oriented.clone()
       .resize({ width: 400, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: 80 })
-      .toFile(thumbAbs);
+      .jpeg({ quality: 80 }).toBuffer());
 
     await fsp.mkdir(path.dirname(originalAbs), { recursive: true });
-    await fsp.copyFile(item.file.path, originalAbs);
+    await writeNew(originalAbs, item.isRaw ? await fsp.readFile(item.file.path) : sourceBuf);
 
-    await runAsync(
-      `UPDATE photos SET original_rel_path = ?, positive_rel_path = ?, thumb_rel_path = ?,
-         updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
-      [relPaths.originalRelPath, relPaths.positiveRelPath, relPaths.thumbRelPath, photoId]
-    );
+    return await withTransaction(async () => {
+      const ins = await runAsync(
+        `INSERT INTO photos (
+           source_type, session_id, content_hash, filename, original_filename,
+           date_taken, time_taken, focal_length, aperture, shutter_speed, iso,
+           white_balance, color_space, latitude, longitude, altitude,
+           camera, lens, source_make, source_model, source_software, source_lens,
+           width, height, file_size, caption, notes, photographer, copyright, flash_state, capture_offset, capture_subseconds, source_artist,
+           original_rel_path, positive_rel_path, thumb_rel_path
+         ) VALUES ('digital', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          sessionId,
+          item.hash,
+          item.file.originalname,
+          item.file.originalname,
+          dateTaken,
+          timeTaken,
+          exif.focalLength || null,
+          exif.fNumber || null,
+          exif.exposureTime || null,
+          exif.iso || null,
+          exif.whiteBalance || null,
+          exif.colorSpace || null,
+          exif.gpsLatitude ?? null,
+          exif.gpsLongitude ?? null,
+          exif.altitude ?? null,
+          [exif.make, exif.model].filter(Boolean).join(' ') || null,
+          exif.lensModel || null,
+          exif.make || null,
+          exif.model || null,
+          exif.software || null,
+          exif.lensModel || null,
+          exif.width || null,
+          exif.height || null,
+          fileSize,
+          exif.caption || null,
+          exif.notes || null,
+          exif.photographer || null,
+          exif.copyright || null,
+          exif.flashState ?? null,
+          exif.captureOffset || null,
+          exif.captureSubseconds ?? null,
+          exif.photographer || null,
+          relPaths.originalRelPath, relPaths.positiveRelPath, relPaths.thumbRelPath,
+        ]
+      );
+      await runAsync('UPDATE digital_sessions SET file_count = file_count + 1 WHERE id = ?', [sessionId]);
+      return { id: ins.lastID, relPaths };
+    });
   } catch (e) {
-    // Self-cleanup: a failure after INSERT (sharp encode, copyFile, or the
-    // path UPDATE) would otherwise orphan the photo row and any partially-
-    // written files. Best-effort unlink each candidate abs path, hard-delete
-    // the row, then rethrow so execute()'s per-file catch records the error.
-    for (const abs of [displayAbs, thumbAbs, originalAbs]) {
-      if (abs) {
+    // Remove only files this attempt created and that have not been replaced.
+    for (const record of created) {
+      if (record.identity) {
         try {
-          await fsp.unlink(abs);
+          const stat = await fsp.lstat(record.path, { bigint: true });
+          const current = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(':');
+          if (current === record.identity) await fsp.unlink(record.path);
         } catch (_) {
           // best-effort — file may not exist or already be gone
         }
       }
     }
-    try {
-      await runAsync('DELETE FROM photos WHERE id = ?', [photoId]);
-    } catch (_) {
-      // best-effort
-    }
     throw e;
   }
 
-  return { id: photoId, relPaths };
 }
 
 /**
@@ -392,8 +492,21 @@ async function processOne(item, sessionId) {
  * @returns {Promise<void>}
  */
 async function execute(body, jobId, jobRegistry) {
+  const items = body.items || [];
+  retainTmpFiles(items);
+  try {
+    return await executeInner(body, jobId, jobRegistry);
+  } finally {
+    // Release synchronously so concurrent finishers agree which one owns cleanup.
+    const released = releaseTmpFiles(items);
+    await Promise.allSettled(released.map(file => fsp.unlink(file)));
+  }
+}
+
+async function executeInner(body, jobId, jobRegistry) {
   const { items = [], session_title, album_id } = body;
   const importBatchId = crypto.randomUUID();
+  const jobStore = require('./digital-import-job-store');
 
   jobRegistry.start(jobId, items.length);
 
@@ -418,7 +531,6 @@ async function execute(body, jobId, jobRegistry) {
       console.error(
         `[DigitalImport] Job ${jobId} aborted: all ${missing.length} temp file(s) missing before execute.`,
       );
-      await cleanupTempFiles(items);
       jobRegistry.fail(
         jobId,
         `Uploaded temp files expired before import (${missing.join(', ')}) — please re-import your photos.`,
@@ -429,26 +541,34 @@ async function execute(body, jobId, jobRegistry) {
 
   // 1. Create session
   const firstDate = items.find((i) => i.exif?.dateTimeOriginal)?.exif.dateTimeOriginal || null;
-  const sessionResult = await runAsync(
+  const sessionResult = await withTransaction(async () => {
+    const result = await runAsync(
     `INSERT INTO digital_sessions (import_batch, session_date, label, file_count)
      VALUES (?, ?, ?, ?)`,
-    [importBatchId, firstDate, session_title || null, items.length]
-  );
+    [importBatchId, firstDate, session_title || null, 0]
+    );
+    await jobStore.setSession(jobId, result.lastID);
+    return result;
+  });
   const sessionId = sessionResult.lastID;
 
   const photoRows = [];
 
+  async function cancelAndCleanup() {
+    // Completed photos were already published and may now be referenced or
+    // edited by another client. Cancellation stops future work, preserving them.
+    if (photoRows.length) {
+      await runAsync('UPDATE digital_sessions SET file_count = ? WHERE id = ?', [photoRows.length, sessionId]);
+    } else {
+      await runAsync('UPDATE digital_sessions SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL', [sessionId]);
+    }
+    jobRegistry.markCancelled(jobId, { sessionId, imported: photoRows.length });
+  }
+
   // 2. Per-file processing
   for (let i = 0; i < items.length; i++) {
-    if (jobRegistry.isCancelled(jobId)) {
-      await rollbackPartial(photoRows);
-      try {
-        await runAsync('UPDATE digital_sessions SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL', [sessionId]);
-      } catch (e) {
-        console.warn('[DigitalImport] session soft-delete failed:', e.message);
-      }
-      await cleanupTempFiles(items);
-      jobRegistry.markCancelled(jobId);
+    if (jobRegistry.isCancelled(jobId) || await jobStore.isCancelRequested(jobId)) {
+      await cancelAndCleanup();
       return;
     }
     const it = items[i];
@@ -469,6 +589,13 @@ async function execute(body, jobId, jobRegistry) {
     }
   }
 
+  // The registry transition is synchronous: after this point cancellation is
+  // refused, so album membership and session completion cannot race rollback.
+  if (jobRegistry.isCancelled(jobId) || await jobStore.isCancelRequested(jobId) || (jobRegistry.beginCommit && !jobRegistry.beginCommit(jobId)) || !(await jobStore.beginCommit(jobId))) {
+    await cancelAndCleanup();
+    return;
+  }
+
   // 3. Update session actual count (excluding skipped duplicates)
   await runAsync('UPDATE digital_sessions SET file_count = ? WHERE id = ?', [
     photoRows.length,
@@ -478,16 +605,15 @@ async function execute(body, jobId, jobRegistry) {
   // 4. Optional album join (batched in a transaction)
   if (album_id && photoRows.length) {
     try {
-      await runAsync('BEGIN');
+      await withTransaction(async () => {
       for (const r of photoRows) {
         await runAsync('INSERT OR IGNORE INTO album_photos (album_id, photo_id) VALUES (?, ?)', [
           album_id,
           r.id,
         ]);
       }
-      await runAsync('COMMIT');
+      });
     } catch (e) {
-      await runAsync('ROLLBACK').catch(() => {});
       jobRegistry.recordError(jobId, 'album-join', e.message);
     }
   }
@@ -504,7 +630,6 @@ async function execute(body, jobId, jobRegistry) {
       console.error(
         `[DigitalImport] Job ${jobId} failed: 0 of ${items.length} photo(s) imported (${failedCount} error(s)).`,
       );
-      await cleanupTempFiles(items);
       jobRegistry.fail(
         jobId,
         `No photos imported — ${failedCount} file${failedCount === 1 ? '' : 's'} failed. First error: ${firstMsg}`,
@@ -514,59 +639,6 @@ async function execute(body, jobId, jobRegistry) {
   }
 
   jobRegistry.complete(jobId, { sessionId, imported: photoRows.length });
-  await cleanupTempFiles(items);
 }
 
-/**
- * Best-effort cleanup of partially imported photos on cancellation.
- *
- * For each row: unlinks the display/thumb/original files (best-effort,
- * per-file catch), then HARD-DELETES the photos row. Hard-delete is safe
- * because cancellation is checked at the top of the per-file loop, BEFORE
- * the album_photos join in step 4 of execute() — so no FK rows can reference
- * these photo ids yet. The wider schema has additional FKs to photos
- * (albums.cover_photo_id, non-CASCADE; photo_tags) but neither is written
- * by this flow, and cover_photo_id is only ever set by album-update routes
- * outside the cancel timeline.
- *
- * @param {Array<{id: number, relPaths?: {originalRelPath: string, positiveRelPath: string, thumbRelPath: string}}>} photoRows
- */
-async function rollbackPartial(photoRows) {
-  for (const r of photoRows) {
-    if (r.relPaths) {
-      for (const rel of [r.relPaths.positiveRelPath, r.relPaths.thumbRelPath, r.relPaths.originalRelPath]) {
-        const abs = digitalFileService.toUploadAbsPath(rel);
-        if (abs) {
-          try {
-            await fsp.unlink(abs);
-          } catch (_) {
-            // best-effort — file may not exist or already be gone
-          }
-        }
-      }
-    }
-    try {
-      await runAsync('DELETE FROM photos WHERE id = ?', [r.id]);
-    } catch (_) {
-      // best-effort
-    }
-  }
-}
-
-/**
- * Best-effort delete of multer temp files after import.
- * @param {Array} items
- */
-async function cleanupTempFiles(items) {
-  for (const it of items) {
-    if (it.file && it.file.path) {
-      try {
-        await fsp.unlink(it.file.path);
-      } catch (_) {
-        // best-effort — file may already be gone
-      }
-    }
-  }
-}
-
-module.exports = { preview, execute, safeParseExif, computeFileHash };
+module.exports = { preview, execute, isAcceptedPreview, safeParseExif, computeFileHash };

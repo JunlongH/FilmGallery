@@ -38,30 +38,27 @@ const getAsync = (sql, params = []) => new Promise((resolve, reject) => {
 });
 
 async function validatePhotoUpdate(photoId, body) {
-  const row = await getAsync('SELECT p.id, p.roll_id, p.source_type, r.start_date, r.end_date FROM photos p LEFT JOIN rolls r ON r.id=p.roll_id WHERE p.id=?', [photoId]);
-  if (!row) throw new Error('Photo not found');
-  const date_taken = body.date_taken;
-  if (date_taken && row.source_type === 'film' && row.roll_id) {
-    const d = new Date(date_taken);
-    const s = row.start_date ? new Date(row.start_date) : null;
-    const e = row.end_date ? new Date(row.end_date) : null;
-    if (s && d < s) throw new Error('date_taken before roll start');
-    if (e && d > e) throw new Error('date_taken after roll end');
+  const row = await getAsync('SELECT p.*, r.start_date, r.end_date FROM photos p LEFT JOIN rolls r ON r.id=p.roll_id WHERE p.id=?', [photoId]);
+  if (!row || row.deleted_at != null) throw Object.assign(new Error('Photo not found'), { status: 404 });
+  const patch = { ...body };
+  const fields = ['camera', 'lens', 'photographer'].filter(field =>
+    body[field + '_mode'] === undefined && !row[field] && !row[field + '_equip_id'] &&
+    (body[field] !== undefined || body[field + '_equip_id'] !== undefined) &&
+    (row.roll_id || row.source_type === 'digital' || row[field + '_unknown']));
+  if (fields.length) {
+    const { METADATA_COLUMNS, METADATA_JOINS } = require('./photo-metadata-sql');
+    const effective = await getAsync(`SELECT ${METADATA_COLUMNS} FROM photos p LEFT JOIN rolls r ON r.id=p.roll_id ${METADATA_JOINS} WHERE p.id=?`, [photoId]);
+    for (const field of fields) {
+      const idKey = field + '_equip_id';
+      const textMatches = body[field] === undefined || (body[field] || null) === effective['effective_' + field];
+      const idMatches = body[idKey] === undefined || (body[idKey] ?? null) === effective['effective_' + idKey];
+      if (textMatches && idMatches) {
+        delete patch[field];
+        delete patch[idKey];
+      }
+    }
   }
-  let latitude = body.latitude, longitude = body.longitude;
-  let location_id = body.location_id;
-  if (location_id && (latitude === undefined || longitude === undefined)) {
-    const loc = await getAsync('SELECT city_lat, city_lng FROM locations WHERE id=?', [location_id]);
-    if (loc) { latitude = latitude ?? loc.city_lat; longitude = longitude ?? loc.city_lng; }
-  }
-  return {
-    date_taken,
-    time_taken: body.time_taken,
-    location_id,
-    detail_location: body.detail_location,
-    latitude,
-    longitude,
-  };
+  return require('./photo-metadata-update').photoMetadataPatch(patch, row, getAsync);
 }
 
 /**
@@ -121,4 +118,6 @@ async function paginateQuery(baseSql, params, query, defaultPageSize = 1000) {
   };
 }
 
-module.exports = { runAsync, allAsync, getAsync, validatePhotoUpdate, paginateQuery };
+const withTransaction = (fn) => db.withTransaction(fn);
+
+module.exports = { runAsync, allAsync, getAsync, withTransaction, validatePhotoUpdate, paginateQuery };

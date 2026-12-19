@@ -1,3 +1,5 @@
+# Legacy layout. For NAS installations use ../docker/docker-compose.yml and ../docker/DEPLOYMENT.md.
+# Existing installations: back up the actual library before changing any volume mappings.
 version: '3.8'
 
 services:

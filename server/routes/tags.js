@@ -1,3 +1,4 @@
+const { photoForClient, METADATA_COLUMNS, METADATA_JOINS } = require('../utils/photo-metadata-sql');
 const express = require('express');
 const router = express.Router();
 const { allAsync, paginateQuery } = require('../utils/db-helpers');
@@ -34,10 +35,11 @@ router.get('/:tagId/photos', asyncHandler(async (req, res) => {
   const tagId = req.params.tagId;
   const { clause } = buildSourceTypeClause(req.query.mode);
   let sql = `
-    SELECT p.*, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title
+    SELECT p.*, ${METADATA_COLUMNS}, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title
     FROM photo_tags pt
     JOIN photos p ON p.id = pt.photo_id
     LEFT JOIN rolls r ON r.id = p.roll_id
+    ${METADATA_JOINS}
     LEFT JOIN films f ON f.id = r.filmId
     WHERE pt.tag_id = ? AND p.deleted_at IS NULL
   `;
@@ -45,7 +47,7 @@ router.get('/:tagId/photos', asyncHandler(async (req, res) => {
   sql += ` ORDER BY p.id DESC`;
   const pageResult = await paginateQuery(sql, [tagId], req.query);
   const rows = pageResult.rows || (pageResult.payload && pageResult.payload.data) || [];
-  const withTags = await attachTagsToPhotos(rows);
+  const withTags = await attachTagsToPhotos(rows.map(photoForClient));
   if (pageResult.paginated) {
     res.json({ ...pageResult.payload, data: withTags });
   } else {

@@ -1,7 +1,6 @@
 // db.js
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
-const fs = require('fs');
 const conflictResolver = require('./conflict-resolver');
 const { getDbPath } = require('./config/db-config');
 
@@ -21,42 +20,13 @@ if (isOneDrivePath) {
 }
 
 // Auto-cleanup OneDrive conflict copies before opening DB
-const dataDir = path.dirname(dbPath);
-console.log('[DB] Checking for OneDrive conflict copies in', dataDir);
-conflictResolver.autoCleanup(dataDir).catch(err => {
-  console.error('[DB] Conflict cleanup error:', err.message);
-});
-
-// Pre-open WAL recovery: SIGKILL during a migration or mid-transaction can
-// leave corrupted WAL/shm/journal files that prevent the DB from opening on
-// next startup (SQLITE_IOERR). These files are ephemeral — deleting them loses
-// only uncommitted transactions (which are already lost after SIGKILL).
-// Heuristic: if the DB file exists and is untouched for >60s while WAL/shm is
-// newer, the WAL likely belongs to a crashed session and should be cleaned up.
-(function recoverStaleWAL() {
-  if (!fs.existsSync(dbPath)) return;
-  const journalSuffixes = ['-wal', '-shm', '-journal'];
-  let hasJournals = false;
-  for (const suffix of journalSuffixes) {
-    const p = dbPath + suffix;
-    if (fs.existsSync(p)) { hasJournals = true; break; }
-  }
-  if (!hasJournals) return;
-  try {
-    const dbStat = fs.statSync(dbPath);
-    const now = Date.now();
-    // If DB file hasn't been touched in >60s, any WAL is stale (crash artifact)
-    if (now - dbStat.mtimeMs > 60000) {
-      console.warn('[DB] DB file last modified >60s ago, cleaning up stale journal files...');
-      for (const suffix of journalSuffixes) {
-        try {
-          const p = dbPath + suffix;
-          if (fs.existsSync(p)) { fs.unlinkSync(p); console.log('[DB] Deleted stale journal:', p); }
-        } catch (_) {}
-      }
-    }
-  } catch (_) {}
-})();
+if (isOneDrivePath) {
+  const dataDir = path.dirname(dbPath);
+  console.log('[DB] Checking for OneDrive conflict copies in', dataDir);
+  conflictResolver.autoCleanup(dataDir).catch(err => {
+    console.error('[DB] Conflict cleanup error:', err.message);
+  });
+}
 
 // [MIGRATION] Logic moved to server/utils/migration.js and called from server.js startup
 // This file now assumes the DB is ready to be opened.
@@ -364,4 +334,4 @@ db.meta = {
   mode: writeThrough ? 'TRUNCATE' : 'WAL'
 };
 
-module.exports = db;
+module.exports = require('./utils/db-coordinator').coordinateDatabase(db);

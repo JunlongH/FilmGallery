@@ -41,7 +41,7 @@ router.get('/', async (req, res, next) => {
   // Fix: checking explicitly for 'true' string because req.query values are strings
   if (hasRecords === 'true') {
     where.push(`(
-      EXISTS (SELECT 1 FROM photos p WHERE p.location_id = l.id)
+      EXISTS (SELECT 1 FROM photos p WHERE p.location_id = l.id AND p.deleted_at IS NULL)
       OR EXISTS (SELECT 1 FROM roll_locations rl WHERE rl.location_id = l.id)
     )`);
   }
@@ -52,11 +52,12 @@ router.get('/', async (req, res, next) => {
   // Optional counts for maintainability / future UI
   if (withCounts) {
     select += `,
-      (SELECT COUNT(1) FROM photos p WHERE p.location_id = l.id) AS photo_count,
+      (SELECT COUNT(1) FROM photos p WHERE p.location_id = l.id AND p.deleted_at IS NULL) AS photo_count,
       (
-        SELECT COUNT(DISTINCT rl.roll_id)
-        FROM roll_locations rl
-        WHERE rl.location_id = l.id
+        SELECT COUNT(*) FROM (
+          SELECT roll_id FROM roll_locations WHERE location_id=l.id
+          UNION SELECT roll_id FROM photos WHERE location_id=l.id AND roll_id IS NOT NULL AND deleted_at IS NULL
+        )
       ) AS roll_count`;
   }
 
@@ -75,7 +76,7 @@ router.get('/', async (req, res, next) => {
       const userCitiesSql = `
         SELECT DISTINCT p.city as city_name
         FROM photos p
-        WHERE p.city IS NOT NULL 
+        WHERE p.deleted_at IS NULL AND p.city IS NOT NULL 
           AND p.city != ''
           AND p.location_id IS NULL
           ${query ? 'AND p.city LIKE ?' : ''}

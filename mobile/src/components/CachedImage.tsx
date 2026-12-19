@@ -11,6 +11,7 @@ export interface CachedImageProps extends Omit<React.ComponentProps<typeof ExpoI
   transition?: number;
   placeholderColor?: string;
   showLoadedIndicator?: boolean;
+  onError?: React.ComponentProps<typeof ExpoImage>['onError'];
 }
 
 export default function CachedImage({
@@ -20,6 +21,7 @@ export default function CachedImage({
   transition = 150,
   placeholderColor,
   showLoadedIndicator = false,
+  onError: notifyError,
   ...rest
 }: CachedImageProps) {
   const theme = useTheme();
@@ -30,13 +32,14 @@ export default function CachedImage({
     <View style={style}>
       <ExpoImage
         {...rest}
+        key={source?.cacheKey ?? uri}
         source={source}
         style={[{ width: '100%', height: '100%' }, style]}
         contentFit={contentFit}
         cachePolicy="disk"
         transition={effectiveTransition}
         onLoadEnd={onLoadEnd}
-        onError={onError}
+        onError={event => { onError(event); notifyError?.(event); }}
         placeholder={{
           blurhash: undefined,
           color: placeholderColor ?? theme.colors.surfaceVariant,

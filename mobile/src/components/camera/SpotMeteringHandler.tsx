@@ -61,8 +61,10 @@ export function getTapCoordinates(event: any, viewWidth: any, viewHeight: any) {
   const { locationX, locationY } = event.nativeEvent;
   
   return {
-    x: locationX / viewWidth,
-    y: locationY / viewHeight
+    x: Math.min(1, Math.max(0, locationX / viewWidth)),
+    y: Math.min(1, Math.max(0, locationY / viewHeight)),
+    viewWidth,
+    viewHeight
   };
 }
 

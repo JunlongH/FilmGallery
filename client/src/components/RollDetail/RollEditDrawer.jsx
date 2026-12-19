@@ -1,3 +1,4 @@
+import { manualLocationChanges } from '../../api/rolls';
 /**
  * RollEditDrawer - Modern slide-over drawer for editing roll metadata
  * 
@@ -115,6 +116,7 @@ export default function RollEditDrawer({
 }) {
   // Form state
   const [editData, setEditData] = useState({});
+  const initialLocations = useRef([]);
   const [selectedLocations, setSelectedLocations] = useState([]);
   const [availableFilms, setAvailableFilms] = useState([]);
   const [options, setOptions] = useState({ cameras: [], lenses: [], photographers: [] });
@@ -154,7 +156,8 @@ export default function RollEditDrawer({
         scan_cost: currentRoll.scan_cost || '',
         scan_notes: currentRoll.scan_notes || ''
       });
-      setSelectedLocations(Array.isArray(currentRoll.locations) ? currentRoll.locations.slice() : []);
+      initialLocations.current = Array.isArray(currentRoll.locations) ? currentRoll.locations.filter(l => l.is_manual !== 0) : [];
+      setSelectedLocations(initialLocations.current);
       setSelectedCamera(null);
       
       // Fetch films and options
@@ -174,7 +177,7 @@ export default function RollEditDrawer({
   const handleSave = useCallback(() => {
     onSave?.({
       ...editData,
-      locations: selectedLocations.map(l => l.location_id)
+      ...manualLocationChanges(initialLocations.current, selectedLocations)
     });
   }, [editData, selectedLocations, onSave]);
 

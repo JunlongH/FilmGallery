@@ -85,110 +85,112 @@ export default function AISettingsScreen() {
     );
   }
 
-  const labelStyle = { fontSize: 14, fontWeight: '600' as const, color: theme.colors.primary, marginBottom: 4, marginTop: 16 };
+  const sectionStyle = { padding: 14, backgroundColor: theme.colors.surface, borderRadius: 12, borderColor: theme.colors.outlineVariant, borderWidth: 1 };
+  const headingStyle = { fontSize: 17, fontFamily: 'serif', color: theme.colors.onSurface, marginBottom: 4 };
+  const labelStyle = { fontSize: 13, fontWeight: '600' as const, color: theme.colors.onSurface, marginBottom: 4, marginTop: 16 };
   const hintStyle = { fontSize: 12, color: theme.colors.onSurfaceVariant, marginBottom: 8 };
 
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.background }} contentContainerStyle={{ padding: 20, paddingBottom: 60 }}>
+    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.background }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 40, gap: 12 }}>
 
-      {/* API 连接 */}
-      <Text style={{ fontSize: 16, fontWeight: 'bold' as const, color: theme.colors.primary, marginBottom: 4 }}>{t('ai.apiConnection')}</Text>
-      <Text style={hintStyle}>{t('ai.apiHint')}</Text>
+      <View style={sectionStyle}>
+        <Text accessibilityRole="header" style={headingStyle}>{t('ai.apiConnection')}</Text>
+        <Text style={hintStyle}>{t('ai.apiHint')}</Text>
 
-      <Text style={labelStyle}>{t('ai.apiUrl')}</Text>
-      <TextInput
-        mode="outlined"
-        value={apiBaseUrl}
-        onChangeText={setApiBaseUrl}
-        placeholder="https://api.openai.com/v1"
-        autoCapitalize="none"
-        autoCorrect={false}
-        dense
-      />
-
-      <Text style={labelStyle}>API Key</Text>
-      <Text style={hintStyle}>{config?.api_key_set ? t('ai.keySet') : t('ai.keyUnset')}</Text>
-      <TextInput
-        mode="outlined"
-        value={apiKey}
-        onChangeText={setApiKey}
-        placeholder={config?.api_key_set ? t('ai.keyKeepPlaceholder') : t('ai.keyPlaceholder')}
-        secureTextEntry
-        autoCapitalize="none"
-        autoCorrect={false}
-        dense
-      />
-
-      <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
-        <Button
+        <Text style={labelStyle}>{t('ai.apiUrl')}</Text>
+        <TextInput
           mode="outlined"
-          onPress={handleTest}
-          loading={testing}
-          style={{ flex: 1 }}
-          textColor={theme.colors.primary}
-        >
-          {t('ai.testConnection')}
-        </Button>
-        {testResult && (
-          <Chip
-            icon={testResult === 'ok' ? 'check-circle' : 'close-circle'}
-            style={{ backgroundColor: testResult === 'ok' ? theme.colors.primaryContainer : theme.colors.errorContainer }}
+          value={apiBaseUrl}
+          onChangeText={setApiBaseUrl}
+          placeholder="https://api.openai.com/v1"
+          autoCapitalize="none"
+          autoCorrect={false}
+          dense
+        />
+
+        <Text style={labelStyle}>API Key</Text>
+        <Text style={hintStyle}>{config?.api_key_set ? t('ai.keySet') : t('ai.keyUnset')}</Text>
+        <TextInput
+          mode="outlined"
+          value={apiKey}
+          onChangeText={setApiKey}
+          placeholder={config?.api_key_set ? t('ai.keyKeepPlaceholder') : t('ai.keyPlaceholder')}
+          secureTextEntry
+          autoCapitalize="none"
+          autoCorrect={false}
+          dense
+        />
+
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+          <Button
+            mode="outlined"
+            onPress={handleTest}
+            loading={testing}
+            style={{ flex: 1 }}
+            textColor={theme.colors.primary}
           >
-            {testResult === 'ok' ? t('ai.connectOk') : t('ai.connectFail')}
-          </Chip>
+            {t('ai.testConnection')}
+          </Button>
+          {testResult && (
+            <Chip
+              icon={testResult === 'ok' ? 'check-circle' : 'close-circle'}
+              style={{ backgroundColor: testResult === 'ok' ? theme.colors.primaryContainer : theme.colors.errorContainer }}
+            >
+              {testResult === 'ok' ? t('ai.connectOk') : t('ai.connectFail')}
+            </Chip>
+          )}
+        </View>
+      </View>
+      <View style={sectionStyle}>
+        <Text accessibilityRole="header" style={headingStyle}>{t('ai.modelSelect')}</Text>
+
+        <Button mode="text" onPress={handleRefreshModels} compact style={{ alignSelf: 'flex-start' }}>
+          {t('ai.refreshModels')}
+        </Button>
+
+        <Text style={labelStyle}>{t('ai.textModel')}</Text>
+        <TextInput
+          mode="outlined"
+          value={textModel}
+          onChangeText={setTextModel}
+          placeholder="gpt-4o-mini"
+          autoCapitalize="none"
+          autoCorrect={false}
+          dense
+        />
+        {models.length > 0 && (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+            {models.slice(0, 10).map((m: any) => (
+              <Chip key={m.id} compact onPress={() => setTextModel(m.id)}>{m.id}</Chip>
+            ))}
+          </View>
+        )}
+
+        <Text style={labelStyle}>{t('ai.visionModel')}</Text>
+        <TextInput
+          mode="outlined"
+          value={visionModel}
+          onChangeText={setVisionModel}
+          placeholder="gpt-4o"
+          autoCapitalize="none"
+          autoCorrect={false}
+          dense
+        />
+        {models.length > 0 && (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+            {models.slice(0, 10).map((m: any) => (
+              <Chip key={m.id} compact onPress={() => setVisionModel(m.id)}>{m.id}</Chip>
+            ))}
+          </View>
         )}
       </View>
-
-      {/* 模型选择 */}
-      <Text style={{ fontSize: 16, fontWeight: 'bold' as const, color: theme.colors.primary, marginTop: 24, marginBottom: 4 }}>{t('ai.modelSelect')}</Text>
-
-      <Button mode="text" onPress={handleRefreshModels} compact style={{ alignSelf: 'flex-start' }}>
-        {t('ai.refreshModels')}
-      </Button>
-
-      <Text style={labelStyle}>{t('ai.textModel')}</Text>
-      <TextInput
-        mode="outlined"
-        value={textModel}
-        onChangeText={setTextModel}
-        placeholder="gpt-4o-mini"
-        autoCapitalize="none"
-        autoCorrect={false}
-        dense
-      />
-      {models.length > 0 && (
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-          {models.slice(0, 10).map((m: any) => (
-            <Chip key={m.id} compact onPress={() => setTextModel(m.id)}>{m.id}</Chip>
-          ))}
-        </View>
-      )}
-
-      <Text style={labelStyle}>{t('ai.visionModel')}</Text>
-      <TextInput
-        mode="outlined"
-        value={visionModel}
-        onChangeText={setVisionModel}
-        placeholder="gpt-4o"
-        autoCapitalize="none"
-        autoCorrect={false}
-        dense
-      />
-      {models.length > 0 && (
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-          {models.slice(0, 10).map((m: any) => (
-            <Chip key={m.id} compact onPress={() => setVisionModel(m.id)}>{m.id}</Chip>
-          ))}
-        </View>
-      )}
-
       {/* 保存 */}
       <Button
         mode="contained"
         onPress={handleSave}
         loading={saving}
         buttonColor={theme.colors.primary}
-        style={{ marginTop: 28 }}
+        style={{ marginTop: 0 }}
       >
         {t('ai.saveConfig')}
       </Button>

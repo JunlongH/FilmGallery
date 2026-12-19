@@ -15,6 +15,8 @@
 // 常量定义
 // ============================================================================
 
+const { hslToRgb, hslToRgbFloat } = require('./filmLabHSL');
+
 /** 默认分离色调参数 */
 const DEFAULT_SPLIT_TONE_PARAMS = {
   highlights: {
@@ -53,42 +55,6 @@ const LUMINANCE_CONFIG = {
  */
 function calculateLuminance(r, g, b) {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-}
-
-/**
- * HSL 转 RGB (内联版本)
- * 
- * @param {number} h - 色相 (0-360)
- * @param {number} s - 饱和度 (0-1)
- * @param {number} l - 亮度 (0-1)
- * @returns {[number, number, number]} [R, G, B] (0-255)
- */
-function hslToRgb(h, s, l) {
-  h = ((h % 360) + 360) % 360;
-  h /= 360;
-  
-  if (s === 0) {
-    const gray = Math.round(l * 255);
-    return [gray, gray, gray];
-  }
-  
-  const hue2rgb = (p, q, t) => {
-    if (t < 0) t += 1;
-    if (t > 1) t -= 1;
-    if (t < 1/6) return p + (q - p) * 6 * t;
-    if (t < 1/2) return q;
-    if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
-    return p;
-  };
-  
-  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-  const p = 2 * l - q;
-  
-  return [
-    Math.round(hue2rgb(p, q, h + 1/3) * 255),
-    Math.round(hue2rgb(p, q, h) * 255),
-    Math.round(hue2rgb(p, q, h - 1/3) * 255),
-  ];
 }
 
 /**
@@ -175,66 +141,7 @@ function isDefaultSplitTone(params) {
  * @returns {[number, number, number]} 调整后的 [R, G, B] (0-255)
  */
 function applySplitTone(r, g, b, params = {}) {
-  // 快速检查：如果参数为默认值，直接返回
-  if (isDefaultSplitTone(params)) {
-    return [r, g, b];
-  }
-  
-  const { highlights = {}, midtones = {}, shadows = {}, balance = 0 } = params;
-  const highlightHue = highlights.hue ?? 30;
-  const highlightSat = (highlights.saturation ?? 0) / 100;
-  const midtoneHue = midtones.hue ?? 0;
-  const midtoneSat = (midtones.saturation ?? 0) / 100;
-  const shadowHue = shadows.hue ?? 220;
-  const shadowSat = (shadows.saturation ?? 0) / 100;
-  
-  // 计算亮度
-  const luminance = calculateLuminance(r, g, b);
-  
-  // 计算分区权重
-  const weights = calculateZoneWeights(luminance, balance);
-  
-  // 生成着色颜色
-  const highlightColor = hslToRgb(highlightHue, 1, 0.5);
-  const midtoneColor = hslToRgb(midtoneHue, 1, 0.5);
-  const shadowColor = hslToRgb(shadowHue, 1, 0.5);
-  
-  // 混合（顺序 shadow → midtone → highlight，与 GPU shader 保持一致；
-  // 权重为单位分解，顺序差异已最小化）
-  let outR = r;
-  let outG = g;
-  let outB = b;
-
-  // 阴影着色
-  if (shadowSat > 0 && weights.shadow > 0) {
-    const strength = shadowSat * weights.shadow;
-    outR = outR + (shadowColor[0] - outR) * strength * 0.3;
-    outG = outG + (shadowColor[1] - outG) * strength * 0.3;
-    outB = outB + (shadowColor[2] - outB) * strength * 0.3;
-  }
-
-  // 中间调着色
-  if (midtoneSat > 0 && weights.midtone > 0) {
-    const strength = midtoneSat * weights.midtone;
-    outR = outR + (midtoneColor[0] - outR) * strength * 0.3;
-    outG = outG + (midtoneColor[1] - outG) * strength * 0.3;
-    outB = outB + (midtoneColor[2] - outB) * strength * 0.3;
-  }
-
-  // 高光着色
-  if (highlightSat > 0 && weights.highlight > 0) {
-    const strength = highlightSat * weights.highlight;
-    outR = outR + (highlightColor[0] - outR) * strength * 0.3;
-    outG = outG + (highlightColor[1] - outG) * strength * 0.3;
-    outB = outB + (highlightColor[2] - outB) * strength * 0.3;
-  }
-  
-  // 钳制输出
-  return [
-    Math.max(0, Math.min(255, Math.round(outR))),
-    Math.max(0, Math.min(255, Math.round(outG))),
-    Math.max(0, Math.min(255, Math.round(outB))),
-  ];
+  return applySplitToneFast(r, g, b, prepareSplitTone(params));
 }
 
 /**
@@ -289,6 +196,14 @@ function applySplitToneToArray(data, params, options = {}) {
  * @returns {Object|null} 预计算上下文，如果参数为默认值则返回 null
  */
 function prepareSplitTone(params) {
+  return prepareTintColors(params, hslToRgb);
+}
+
+function prepareSplitToneFloat(params) {
+  return prepareTintColors(params, hslToRgbFloat);
+}
+
+function prepareTintColors(params, tintFromHsl) {
   if (!params || isDefaultSplitTone(params)) return null;
 
   const { highlights = {}, midtones = {}, shadows = {}, balance = 0 } = params;
@@ -296,9 +211,9 @@ function prepareSplitTone(params) {
     highlightSat: (highlights.saturation ?? 0) / 100,
     midtoneSat:   (midtones.saturation ?? 0) / 100,
     shadowSat:    (shadows.saturation ?? 0) / 100,
-    highlightColor: hslToRgb(highlights.hue ?? 30, 1, 0.5),
-    midtoneColor:   hslToRgb(midtones.hue ?? 0, 1, 0.5),
-    shadowColor:    hslToRgb(shadows.hue ?? 220, 1, 0.5),
+    highlightColor: tintFromHsl(highlights.hue ?? 30, 1, 0.5),
+    midtoneColor:   tintFromHsl(midtones.hue ?? 0, 1, 0.5),
+    shadowColor:    tintFromHsl(shadows.hue ?? 220, 1, 0.5),
     balance,
   };
 }
@@ -316,7 +231,17 @@ function prepareSplitTone(params) {
 function applySplitToneFast(r, g, b, ctx) {
   if (!ctx) return [r, g, b];
 
-  const luminance = calculateLuminance(r, g, b);
+  const mixed = blendSplitTone(r, g, b, ctx, calculateLuminance(r, g, b));
+  return mixed.map(value => Math.max(0, Math.min(255, Math.round(value))));
+}
+
+/** Blend normalized colors; quantization belongs to the final encoder. */
+function applySplitToneFloat(r, g, b, ctx) {
+  if (!ctx) return [r, g, b];
+  return blendSplitTone(r, g, b, ctx, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+}
+
+function blendSplitTone(r, g, b, ctx, luminance) {
   const weights = calculateZoneWeights(luminance, ctx.balance);
 
   let outR = r, outG = g, outB = b;
@@ -341,11 +266,7 @@ function applySplitToneFast(r, g, b, ctx) {
     outB += (ctx.highlightColor[2] - outB) * s;
   }
 
-  return [
-    Math.max(0, Math.min(255, Math.round(outR))),
-    Math.max(0, Math.min(255, Math.round(outG))),
-    Math.max(0, Math.min(255, Math.round(outB))),
-  ];
+  return [outR, outG, outB];
 }
 
 // ============================================================================
@@ -509,6 +430,8 @@ module.exports = {
   
   // Q18: Precomputed per-frame factory (avoids per-pixel hslToRgb)
   prepareSplitTone,
+  prepareSplitToneFloat,
+  applySplitToneFloat,
   applySplitToneFast,
   
   // 工具函数

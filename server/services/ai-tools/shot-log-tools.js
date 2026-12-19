@@ -4,23 +4,26 @@
  * get_shot_log (read)
  * update_shot_log, add_shot_log_entry (write)
  */
-const { getAsync, runAsync } = require('../../utils/db-helpers');
+const { getAsync } = require('../../utils/db-helpers');
 const { sanitizeToolResult } = require('./helpers');
+const { updateFilmItem } = require('../film/film-item-service');
 
 // 共用：解析 shot_logs JSON
 function parseShotLogs(item) {
   if (!item.shot_logs) return [];
   try {
     const parsed = typeof item.shot_logs === 'string' ? JSON.parse(item.shot_logs) : item.shot_logs;
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) throw new Error('Invalid shot log array');
+    return parsed;
   } catch {
-    return [];
+    throw new Error('Existing shot logs are invalid; refusing to overwrite them');
   }
 }
 
 // 共用：清洗日志条目字段
 function sanitizeEntry(e) {
   return {
+    ...(e._id ? { _id: e._id } : {}),
     date: e.date || '',
     shot_time: e.shot_time || '',
     count: Number(e.count || 0) || 0,
@@ -125,7 +128,7 @@ const SHOT_LOG_TOOLS = {
         return sanitizeToolResult(JSON.stringify({ error: 'unknown action' }));
       }
 
-      await runAsync('UPDATE film_items SET shot_logs = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [JSON.stringify(updated), item.id]);
+      await updateFilmItem(item.id, { shot_logs: JSON.stringify(updated), shot_logs_expected: item.shot_logs ?? null });
       return sanitizeToolResult(JSON.stringify({ ok: true, film_item_id: item.id, entry_count: updated.length }));
     },
   },
@@ -139,7 +142,7 @@ const SHOT_LOG_TOOLS = {
       type: 'function',
       function: {
         name: 'add_shot_log_entry',
-        description: '为胶片卷快速新增一条拍摄日志。低风险操作，自动执行。相比 update_shot_log(action=add) 更简洁。',
+        description: '为胶片卷快速新增一条拍摄日志。需要用户确认。相比 update_shot_log(action=add) 更简洁。',
         parameters: {
           type: 'object',
           properties: {
@@ -171,7 +174,7 @@ const SHOT_LOG_TOOLS = {
       const newEntry = sanitizeEntry(entryData);
       const updated = [...current, newEntry].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
-      await runAsync('UPDATE film_items SET shot_logs = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [JSON.stringify(updated), item.id]);
+      await updateFilmItem(item.id, { shot_logs: JSON.stringify(updated), shot_logs_expected: item.shot_logs ?? null });
       return sanitizeToolResult(JSON.stringify({ ok: true, film_item_id: item.id, entry_count: updated.length, new_entry: newEntry }));
     },
   },

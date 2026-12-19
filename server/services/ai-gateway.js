@@ -20,34 +20,20 @@ function configHash(cfg) {
   return `${cfg.api_base_url}|${cfg.api_key || ''}`;
 }
 
-// 临时覆盖配置（用于单次请求级别的模型独立 API 配置）
-let _tempOverride = null;
-
-/**
- * 设置临时覆盖配置（单次请求后应调用 clearTemporaryOverride 清除）
- */
-function setTemporaryOverride(override) {
-  _tempOverride = override;
-}
-
-/**
- * 清除临时覆盖配置
- */
-function clearTemporaryOverride() {
-  _tempOverride = null;
-}
-
 /**
  * 获取（或重建）OpenAI 客户端
  */
-async function getClient() {
+async function getClient(override) {
   const cfg = await getAIConfig();
 
   // 临时覆盖时创建独立客户端（不缓存）
-  if (_tempOverride && (_tempOverride.api_base_url || _tempOverride.api_key)) {
+  if (override && (override.api_base_url || override.api_key)) {
+    let sameOrigin = false;
+    try { sameOrigin = !override.api_base_url || new URL(override.api_base_url).origin === new URL(cfg.api_base_url).origin; } catch { /* invalid URL will fail in the client */ }
+    const profileKey = (override.api_base_url || !cfg.defaultProviderOriginChanged) && override.api_key;
     const tmpClient = new OpenAI({
-      apiKey:  _tempOverride.api_key || cfg.api_key || 'no-key',
-      baseURL: _tempOverride.api_base_url || cfg.api_base_url,
+      apiKey:  profileKey || (sameOrigin ? cfg.api_key : null) || 'no-key',
+      baseURL: override.api_base_url || cfg.api_base_url,
       timeout: 120_000,
       maxRetries: 1,
     });
@@ -77,19 +63,22 @@ async function getClient() {
  * @param {string} [opts.model]
  * @returns {Promise<Object>} OpenAI ChatCompletion response
  */
-async function chatCompletion({ messages, tools, model }) {
-  const { client, cfg } = await getClient();
+async function chatCompletion({ messages, tools, model, override, signal, maxTokens, maxRetries, timeout }) {
+  const { client, cfg } = await getClient(override);
   const params = {
     model: model || cfg.text_model,
     messages,
     temperature: cfg.temperature,
-    max_tokens: cfg.max_tokens,
+    max_tokens: maxTokens == null ? cfg.max_tokens : Math.min(cfg.max_tokens, maxTokens),
   };
   if (tools && tools.length > 0) {
     params.tools = tools;
     params.tool_choice = 'auto';
   }
-  return client.chat.completions.create(params);
+  const options = { signal };
+  if (maxRetries != null) options.maxRetries = maxRetries;
+  if (timeout != null) options.timeout = timeout;
+  return client.chat.completions.create(params, options);
 }
 
 /**
@@ -100,15 +89,18 @@ async function chatCompletion({ messages, tools, model }) {
  * @param {string} [opts.model]
  * @returns {AsyncIterable} 流式 chunks
  */
-async function* chatCompletionStream({ messages, model }) {
-  const { client, cfg } = await getClient();
-  const stream = await client.chat.completions.create({
+async function* chatCompletionStream({ messages, model, tools, override, signal }) {
+  const { client, cfg } = await getClient(override);
+  const params = {
     model: model || cfg.text_model,
     messages,
     temperature: cfg.temperature,
     max_tokens: cfg.max_tokens,
     stream: true,
-  });
+    stream_options: { include_usage: true },
+  };
+  if (tools && tools.length) { params.tools = tools; params.tool_choice = 'auto'; }
+  const stream = await client.chat.completions.create(params, { signal });
   for await (const chunk of stream) {
     yield chunk;
   }
@@ -140,4 +132,4 @@ async function listModels() {
   }
 }
 
-module.exports = { chatCompletion, chatCompletionStream, testConnection, listModels, setTemporaryOverride, clearTemporaryOverride };
+module.exports = { chatCompletion, chatCompletionStream, testConnection, listModels };

@@ -10,6 +10,10 @@ on:
         description: 'Version tag (e.g., v1.9.0)'
         required: false
         default: 'dev'
+      macos_only:
+        description: 'Only build and verify the Intel and Apple Silicon disk images'
+        type: boolean
+        default: false
 
 # Explicit permissions — the default GITHUB_TOKEN is read-only since the
 # 2023 security tightening; release creation needs write on contents.
@@ -18,6 +22,7 @@ permissions:
 
 jobs:
   build-desktop:
+    if: ${{ !inputs.macos_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -25,9 +30,6 @@ jobs:
           - os: windows-2022
             platform: win
             artifact-name: windows
-          - os: macos-latest
-            platform: mac
-            artifact-name: macos
           - os: ubuntu-latest
             platform: linux
             artifact-name: linux
@@ -44,14 +46,13 @@ jobs:
           node-version: 22
 
       - name: Install root dependencies
-        run: npm install --legacy-peer-deps --ignore-scripts
+        run: npm ci --legacy-peer-deps --ignore-scripts
 
       - name: Install client dependencies
         shell: bash
         run: |
           cd client
-          rm -rf node_modules package-lock.json
-          npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps
 
       - name: Build client
         run: npm run build-client
@@ -67,10 +68,23 @@ jobs:
           # vite emit ONLY index.html (no JS bundle) → packaged app black-screens.
           ls client/build/assets/*.js >/dev/null 2>&1 || { echo "::error::client/build has no JS bundle — check index.html module entry"; exit 1; }
 
+      - name: Build GPU renderer bundle
+        run: npm run build:gpu
+
       - name: Build Electron app (Client-Only)
         run: npx electron-builder --${{ matrix.platform }} --config electron-builder-client-only.json --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify packaged Windows NAS client
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm ci --prefix server --legacy-peer-deps
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm install --prefix client --no-save --package-lock=false --ignore-scripts --legacy-peer-deps playwright@1.56.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node client/packaged-nas-smoke.cjs "dist_v9_client/win-unpacked/FilmGallery-Client.exe"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -84,6 +98,7 @@ jobs:
           if-no-files-found: warn
 
   build-desktop-full:
+    if: ${{ !inputs.macos_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -91,9 +106,6 @@ jobs:
           - os: windows-2022
             platform: win
             artifact-name: windows-full
-          - os: macos-latest
-            platform: mac
-            artifact-name: macos-full
           - os: ubuntu-latest
             platform: linux
             artifact-name: linux-full
@@ -122,10 +134,6 @@ jobs:
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libraw-dev libvips-dev
 
-      - name: Install macOS native build deps (libraw)
-        if: matrix.platform == 'mac'
-        run: brew install libraw vips
-
       # Skip postinstall on root (it spawns nested installs that fail without
       # system deps on Win/Mac). Explicit sub-installs follow, mirroring ci.yml
       # and build-linux.yml. --legacy-peer-deps is required project-wide.
@@ -133,19 +141,18 @@ jobs:
       # hook downloads + compiles, which fails on Win/Mac without system deps;
       # we explicitly rebuild for the Electron ABI later via rebuild:electron.
       - name: Install root dependencies
-        run: npm install --legacy-peer-deps --ignore-scripts
+        run: npm ci --legacy-peer-deps --ignore-scripts
 
       - name: Install client dependencies
         shell: bash
         run: |
           cd client
-          rm -rf node_modules package-lock.json
-          npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps
 
       - name: Install server dependencies
         run: |
           cd server
-          npm install --legacy-peer-deps --ignore-scripts
+          npm ci --legacy-peer-deps --ignore-scripts
 
       - name: Build client
         run: npm run build-client
@@ -167,13 +174,12 @@ jobs:
 
       - name: Rebuild native modules for Electron ABI
         shell: bash   # force bash on Windows (PowerShell doesn't understand 'set -o pipefail')
-        env:
-          # On macOS, Homebrew installs libraw to /opt/homebrew/lib but
-          # lightdrift-libraw's binding.gyp links '-lraw' without telling
-          # the linker where to find it. LIBRARY_PATH is clang/gcc's
-          # link-time search path env var (analogous to CPATH for includes).
-          LIBRARY_PATH: "${{ matrix.platform == 'mac' && '/opt/homebrew/lib' || '' }}"
         run: npm run rebuild:electron
+
+      # The standard Electron package includes the sandboxed GPU renderer.
+      # Regenerate the bundle from shared GLSL sources before electron-builder.
+      - name: Build GPU renderer bundle
+        run: npm run build:gpu
 
       # --publish never: electron-builder auto-publishes to GH releases when
       # GH_TOKEN is set + on a tag. That collides with the explicit release
@@ -194,8 +200,105 @@ jobs:
             dist_v9/*.zip
           if-no-files-found: warn
 
+  macos:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      SHARP_IGNORE_GLOBAL_LIBVIPS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build desktop UI
+        run: |
+          test "$(node -p process.arch)" = "$ARCH"
+          npm ci --legacy-peer-deps --ignore-scripts
+          npm ci --prefix client --legacy-peer-deps
+          npm run build
+          test -s client/build/index.html
+          ls client/build/assets/*.js >/dev/null
+      - name: Package NAS client
+        run: npx electron-builder --config electron-builder-client-only.json --mac dmg --"$ARCH" --publish never
+      - name: Prepare native modules for the current Mac
+        run: |
+          npm ci --prefix server --legacy-peer-deps --ignore-scripts
+          npm rebuild --prefix server sqlite3
+          npm run build --workspace @filmgallery/libraw-native
+          node <<'JS'
+          const fs = require('node:fs');
+          for (const name of ['shared', 'libraw-native']) {
+            const dest = 'server/node_modules/@filmgallery/' + name;
+            if (!fs.lstatSync(dest).isSymbolicLink()) throw Error('Expected local npm link ' + name);
+            const source = fs.realpathSync(dest);
+            fs.unlinkSync(dest);
+            const files = name === 'shared' ? ['.'] : ['package.json', 'lib', 'build/Release/libraw_native.node'];
+            for (const file of files) fs.cpSync(source + '/' + file, dest + '/' + file, { recursive: true });
+          }
+          JS
+      - name: Package full desktop app
+        run: npx electron-builder --mac dmg --"$ARCH" --publish never
+      - name: Check disk images, signatures and packaged features
+        run: |
+          set -euo pipefail
+          for folder in dist_v9 dist_v9_client; do
+            images=("$folder"/*.dmg)
+            test "${#images[@]}" = 1
+            dmg="${images[0]}"
+            hdiutil verify "$dmg"
+            volume=$(mktemp -d)
+            hdiutil attach -nobrowse -readonly -mountpoint "$volume" "$dmg"
+            trap 'hdiutil detach "$volume"' EXIT
+            app=("$volume"/*.app)
+            codesign --verify --deep --strict "${app[0]}"
+            exe="${app[0]}/Contents/MacOS/$(basename "${app[0]}" .app)"
+            resources="${app[0]}/Contents/Resources"
+            ELECTRON_RUN_AS_NODE=1 "$exe" - "$resources" "$folder" <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const [resources, folder] = process.argv.slice(2);
+          if (process.arch !== process.env.ARCH) throw Error('Wrong app architecture');
+          const app = path.join(resources, 'app.asar');
+          const html = fs.readFileSync(path.join(app, 'client/build/index.html'), 'utf8');
+          if (!html.includes('.js')) throw Error('Missing UI bundle');
+          if (folder === 'dist_v9') {
+            const load = require('node:module').createRequire(path.join(resources, 'server/server.js'));
+            const raw = load('@filmgallery/libraw-native');
+            if (!raw.isAvailable()) throw Error('LibRaw unavailable');
+            console.log('Verified', process.arch, load('sqlite3').VERSION, load('sharp').versions.vips, raw.getVersion());
+          }
+          JS
+            hdiutil detach "$volume"
+            trap - EXIT
+            shasum -a 256 "$dmg"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-${{ matrix.arch }}
+          path: |
+            dist_v9/*.dmg
+            dist_v9_client/*.dmg
+          compression-level: 0
+          if-no-files-found: error
+
   release:
-    needs: [build-desktop, build-desktop-full]
+    needs: [build-desktop, build-desktop-full, macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:

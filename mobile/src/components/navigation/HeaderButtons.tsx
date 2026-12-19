@@ -9,6 +9,7 @@ import React, { useState, useCallback } from 'react';
 import { TouchableOpacity, StyleSheet, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useTheme } from 'react-native-paper';
+import { useT } from '../../i18n';
 import { Icon } from '../ui';
 import { QuickMeterSheet } from '../metering';
 import AIChatSheet from '../AIChatSheet';
@@ -19,9 +20,11 @@ import AIChatSheet from '../AIChatSheet';
 export function SettingsButton() {
   const navigation = useNavigation();
   const theme = useTheme();
+  const t = useT();
   
   return (
     <TouchableOpacity
+      accessibilityRole="button" accessibilityLabel={t('title.settings')}
       onPress={() => navigation.navigate('Settings')}
       style={styles.headerButton}
       hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
@@ -37,6 +40,7 @@ export function SettingsButton() {
  */
 export function QuickMeterButton() {
   const theme = useTheme();
+  const t = useT();
   const [showSheet, setShowSheet] = useState(false);
   
   const openSheet = useCallback(() => setShowSheet(true), []);
@@ -45,6 +49,7 @@ export function QuickMeterButton() {
   return (
     <>
       <TouchableOpacity
+        accessibilityRole="button" accessibilityLabel={t('shootBar.meter')}
         onPress={openSheet}
         style={styles.headerButton}
         hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
@@ -65,6 +70,7 @@ export function QuickMeterButton() {
  */
 export function AIChatButton() {
   const theme = useTheme();
+  const t = useT();
   const [showSheet, setShowSheet] = useState(false);
 
   const openSheet = useCallback(() => setShowSheet(true), []);
@@ -73,6 +79,7 @@ export function AIChatButton() {
   return (
     <>
       <TouchableOpacity
+        accessibilityRole="button" accessibilityLabel={t('ai.assistant')}
         onPress={openSheet}
         style={styles.headerButton}
         hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
@@ -102,13 +109,12 @@ export function HeaderRight({ showQuickMeter = false, showSettings = true, showA
 
 const styles = StyleSheet.create({
   headerButton: {
-    padding: 8,
-    marginHorizontal: 4,
+    width: 44, height: 44, alignItems: 'center', justifyContent: 'center',
   },
   headerRight: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginRight: 8,
+    marginRight: 0,
   },
   meterIcon: {
     width: 32,

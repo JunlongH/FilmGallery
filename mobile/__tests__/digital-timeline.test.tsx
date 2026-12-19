@@ -4,8 +4,8 @@
 // src/screens/timeline/flattenTimeline.ts specifically so these tests can run
 // without mounting FlatList / CachedImage):
 //   1. Cross-month boundary inserts a fresh header for each month.
-//   2. Missing date_taken falls back to created_at; both missing → 'unknown'.
-//   3. Rows of exactly 3 photos; the trailing row of a month with <3 photos
+//   2. Missing capture dates stay in the unknown group.
+//   3. Rows of three standard landscapes; the trailing row of a month with <3 photos
 //      is emitted as a final short row.
 //   4. Pagination append (a second batch of photos for the same month or a
 //      new month) regroups without duplicating headers.
@@ -24,8 +24,9 @@ import {
 import {
   computeSectionLayouts,
   HEADER_HEIGHT,
-  ROW_HEIGHT,
+
 } from '../src/screens/timeline/DigitalTimelineScreen';
+import { PHOTO_GAP } from '../src/utils/photoRows';
 import type { DigitalPhoto } from '../src/components/digital/DigitalPhotoGrid';
 
 function mk(id: number, date_taken?: string, created_at?: string): DigitalPhoto {
@@ -38,13 +39,18 @@ function mk(id: number, date_taken?: string, created_at?: string): DigitalPhoto 
   };
 }
 
+function flattenLandscapes(photos: DigitalPhoto[]) {
+  const ratios = new Map(photos.map(photo => [photo.id, 1.5]));
+  return flattenPhotosToTimeline(photos, { locale: 'en', ratios });
+}
+
 describe('getPhotoMonthKey', () => {
   test('extracts YYYY-MM from date_taken', () => {
     expect(getPhotoMonthKey(mk(1, '2026-07-15T10:00:00Z'))).toBe('2026-07');
   });
 
-  test('falls back to created_at when date_taken missing', () => {
-    expect(getPhotoMonthKey(mk(1, undefined, '2025-12-03T08:30:00Z'))).toBe('2025-12');
+  test('keeps a missing capture date unknown regardless of import date', () => {
+    expect(getPhotoMonthKey(mk(1, undefined, '2025-12-03T08:30:00Z'))).toBeNull();
   });
 
   test('returns null when both missing', () => {
@@ -83,8 +89,8 @@ describe('getPhotoGroupKey (generalized)', () => {
     expect(getPhotoGroupKey(mk(1, '2026-07-15T10:00:00Z'), 'day')).toBe('2026-07-15');
   });
 
-  test('day mode falls back to created_at', () => {
-    expect(getPhotoGroupKey(mk(1, undefined, '2025-12-03T08:30:00Z'), 'day')).toBe('2025-12-03');
+  test('day mode uses taken_at and preserves the camera day across timezone offsets', () => {
+    expect(getPhotoGroupKey({ ...mk(1), taken_at: '2025-12-03T23:30:00-08:00' }, 'day')).toBe('2025-12-03');
   });
 
   test('day mode returns null when both dates missing', () => {
@@ -124,6 +130,19 @@ describe('formatGroupLabel', () => {
 });
 
 describe('flattenPhotosToTimeline (groupBy: day)', () => {
+  test('a spanning block contributes one measured height and never borrows pictures across the day header', () => {
+    const photos = [mk(1, '2026-07-16'), mk(2, '2026-07-16'), mk(3, '2026-07-16'), mk(4, '2026-07-15')];
+    const ratios = new Map([[1, 1.5], [2, 2 / 3], [3, 1.5], [4, 1.5]]);
+    const sections = flattenPhotosToTimeline(photos, { locale: 'en', groupBy: 'day', ordered: true, ratios, width: 393 });
+    const block = sections[1];
+    if (block.type !== 'row') throw new Error('Expected photo block');
+    expect(block.photos.map(p => p.id)).toEqual([1, 2, 3]);
+    expect(block.frames?.[1].height).toBeCloseTo(block.height);
+    expect(block.frames?.[2].y).toBeGreaterThan(0);
+    expect(sections[2]).toMatchObject({ type: 'header', monthKey: '2026-07-15' });
+    expect(computeSectionLayouts(sections)[2].offset).toBeCloseTo(HEADER_HEIGHT + block.height + PHOTO_GAP);
+  });
+
   test('cross-day boundary inserts fresh headers per day', () => {
     const photos = [
       mk(1, '2026-07-15'),
@@ -135,8 +154,8 @@ describe('flattenPhotosToTimeline (groupBy: day)', () => {
     const out = flattenPhotosToTimeline(photos, { locale: 'en', groupBy: 'day' as GroupBy });
     const headers = out.filter((it) => it.type === 'header') as any[];
     expect(headers).toHaveLength(2);
-    expect(headers[0].monthKey).toBe('2026-07-15');
-    expect(headers[1].monthKey).toBe('2026-07-16');
+    expect(headers[0].monthKey).toBe('2026-07-16');
+    expect(headers[1].monthKey).toBe('2026-07-15');
     expect(headers[0].key.startsWith('d-')).toBe(true);
   });
 
@@ -205,14 +224,14 @@ describe('flattenPhotosToTimeline', () => {
     expect((headers[1] as any).monthKey).toBe('2026-06');
   });
 
-  test('missing date_taken falls back to created_at (no "unknown" header)', () => {
+  test('import-only dates stay in the final unknown group', () => {
     const photos = [
       mk(1, '2026-07-15'),
       mk(2, undefined, '2026-07-20'),
     ];
     const out = flattenPhotosToTimeline(photos, { locale: 'en' });
     const headers = out.filter((it) => it.type === 'header');
-    expect(headers).toHaveLength(1);
+    expect(headers.map(it => it.monthKey)).toEqual(['2026-07', 'unknown']);
     expect((headers[0] as any).monthKey).toBe('2026-07');
   });
 
@@ -228,7 +247,7 @@ describe('flattenPhotosToTimeline', () => {
     expect((headers[0] as any).label).toBe('Unknown date');
   });
 
-  test('rows are full of 3 photos except the trailing row of a month', () => {
+  test('landscapes fill rows of three except the trailing row of a month', () => {
     const photos = [
       mk(1, '2026-07-01'),
       mk(2, '2026-07-02'),
@@ -236,13 +255,13 @@ describe('flattenPhotosToTimeline', () => {
       mk(4, '2026-07-04'),
       mk(5, '2026-07-05'),
     ];
-    const out = flattenPhotosToTimeline(photos, { locale: 'en' });
+    const out = flattenLandscapes(photos);
     const rows = out.filter((it) => it.type === 'row') as any[];
     expect(rows).toHaveLength(2);
     expect(rows[0].photos).toHaveLength(3);
-    expect(rows[0].photos.map((p: any) => p.id)).toEqual([1, 2, 3]);
+    expect(rows[0].photos.map((p: any) => p.id)).toEqual([5, 4, 3]);
     expect(rows[1].photos).toHaveLength(2);
-    expect(rows[1].photos.map((p: any) => p.id)).toEqual([4, 5]);
+    expect(rows[1].photos.map((p: any) => p.id)).toEqual([2, 1]);
   });
 
   test('row keys are unique within a month and globally stable', () => {
@@ -254,7 +273,7 @@ describe('flattenPhotosToTimeline', () => {
       mk(5, '2026-06-01'),
       mk(6, '2026-06-02'),
     ];
-    const out = flattenPhotosToTimeline(photos, { locale: 'en' });
+    const out = flattenLandscapes(photos);
     const keys = out.map((it) => it.key);
     expect(new Set(keys).size).toBe(keys.length);
     const rows = out.filter((it) => it.type === 'row') as any[];
@@ -274,13 +293,13 @@ describe('flattenPhotosToTimeline', () => {
       mk(5, '2026-07-05'),
     ];
     const combined = [...batch1, ...batch2];
-    const out = flattenPhotosToTimeline(combined, { locale: 'en' });
+    const out = flattenLandscapes(combined);
     const headers = out.filter((it) => it.type === 'header');
     expect(headers).toHaveLength(1);
     const rows = out.filter((it) => it.type === 'row') as any[];
     expect(rows).toHaveLength(2);
-    expect(rows[0].photos.map((p: any) => p.id)).toEqual([1, 2, 3]);
-    expect(rows[1].photos.map((p: any) => p.id)).toEqual([4, 5]);
+    expect(rows[0].photos.map((p: any) => p.id)).toEqual([5, 4, 3]);
+    expect(rows[1].photos.map((p: any) => p.id)).toEqual([2, 1]);
   });
 
   test('pagination append: new month appends a fresh header', () => {
@@ -302,14 +321,7 @@ describe('flattenPhotosToTimeline', () => {
     expect(headers[1].monthKey).toBe('2026-06');
   });
 
-  test('deduplicates headers across non-contiguous runs of the same month', () => {
-    // Photos sorted desc should never produce this layout in practice, but
-    // pagination could deliver an out-of-order tail. The contract: a given
-    // month has at most ONE header in the rendered list (iOS Photos style).
-    // A 2026-07 photo appearing again after a 2026-06 run still slots under
-    // the existing 2026-07 header — but only contiguous rows get grouped,
-    // so the second 2026-07 run is rendered as a fresh row block whose
-    // header is suppressed because it already exists earlier in the list.
+  test('groups a July photo from a later page under July before rendering June', () => {
     const photos = [
       mk(1, '2026-07-01'),
       mk(2, '2026-06-01'),
@@ -319,21 +331,15 @@ describe('flattenPhotosToTimeline', () => {
     const headers = out.filter((it) => it.type === 'header') as any[];
     expect(headers).toHaveLength(2);
     expect(headers.map((h) => h.monthKey)).toEqual(['2026-07', '2026-06']);
-    // The out-of-order 2026-07 photo still renders as a row, just under
-    // its own row key in the same month's row index sequence.
-    const rows = out.filter((it) => it.type === 'row') as any[];
-    expect(rows).toHaveLength(3);
-    expect(rows[0].monthKey).toBe('2026-07');
-    expect(rows[1].monthKey).toBe('2026-06');
-    expect(rows[2].monthKey).toBe('2026-07');
-    expect(rows[2].key).toBe('r-2026-07-1');
+    const rows = out.filter((it) => it.type === 'row');
+    expect(rows.map(row => row.photos.map(photo => photo.id))).toEqual([[3, 1], [2]]);
   });
 
   test('empty input → empty output', () => {
     expect(flattenPhotosToTimeline([], { locale: 'en' })).toEqual([]);
   });
 
-  test('mixed known + unknown dates: unknown header appears once between known runs', () => {
+  test('mixed known + unknown dates: unknown header appears last', () => {
     const photos = [
       mk(1, '2026-07-15'),
       mk(2, undefined, undefined),
@@ -358,15 +364,12 @@ describe('computeSectionLayouts (W3)', () => {
   });
 
   test('header contributes HEADER_HEIGHT, row contributes ROW_HEIGHT', () => {
-    const sections = flattenPhotosToTimeline(
-      [
-        mk(1, '2026-07-01'),
-        mk(2, '2026-07-02'),
-        mk(3, '2026-07-03'),
-        mk(4, '2026-07-04'),
-      ],
-      { locale: 'en' },
-    );
+    const sections = flattenLandscapes([
+      mk(1, '2026-07-01'),
+      mk(2, '2026-07-02'),
+      mk(3, '2026-07-03'),
+      mk(4, '2026-07-04'),
+    ]);
     // Expected: header + row(3) + row(1)
     expect(sections).toHaveLength(3);
     expect(sections[0].type).toBe('header');
@@ -376,14 +379,16 @@ describe('computeSectionLayouts (W3)', () => {
     const layouts = computeSectionLayouts(sections);
     expect(layouts).toHaveLength(3);
     expect(layouts[0]).toEqual({ length: HEADER_HEIGHT, offset: 0, index: 0 });
+    const first = sections[1], last = sections[2];
+    if (first.type !== 'row' || last.type !== 'row') throw new Error('Expected two photo rows');
     expect(layouts[1]).toEqual({
-      length: ROW_HEIGHT,
+      length: first.height + PHOTO_GAP,
       offset: HEADER_HEIGHT,
       index: 1,
     });
     expect(layouts[2]).toEqual({
-      length: ROW_HEIGHT,
-      offset: HEADER_HEIGHT + ROW_HEIGHT,
+      length: last.height + PHOTO_GAP,
+      offset: HEADER_HEIGHT + first.height + PHOTO_GAP,
       index: 2,
     });
   });
@@ -403,7 +408,7 @@ describe('computeSectionLayouts (W3)', () => {
     let expected = 0;
     for (let i = 0; i < layouts.length; i++) {
       const sec = sections[i];
-      const want = sec.type === 'header' ? HEADER_HEIGHT : ROW_HEIGHT;
+      const want = sec.type === 'header' ? HEADER_HEIGHT : sec.height + PHOTO_GAP;
       expect(layouts[i].length).toBe(want);
       expect(layouts[i].offset).toBe(expected);
       expect(layouts[i].index).toBe(i);

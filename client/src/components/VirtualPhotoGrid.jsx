@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState, useLayoutEffect, memo } from 'react';
+import React, { useMemo, useRef, useState, useLayoutEffect, useImperativeHandle, forwardRef, memo } from 'react';
 import { FixedSizeGrid as Grid } from 'react-window';
 
 /**
@@ -20,8 +20,9 @@ function Cell({ columnIndex, rowIndex, style: cellStyle, data }) {
 
 // A responsive virtualized grid for square thumbnails
 // Props: items, render(item, index), itemSize (px), gap (px)
-export default memo(function VirtualPhotoGrid({ items = [], render, itemSize = 180, gap = 12, style }) {
+export default memo(forwardRef(function VirtualPhotoGrid({ items = [], render, itemSize = 180, gap = 12, style }, ref) {
   const containerRef = useRef(null);
+  const gridRef = useRef(null);
   const [dims, setDims] = useState({ width: 800, height: 600 });
 
   useLayoutEffect(() => {
@@ -44,6 +45,13 @@ export default memo(function VirtualPhotoGrid({ items = [], render, itemSize = 1
     return { columnCount: cols, rowCount: rows, itemW: itemSize + gap, itemH: itemSize + gap };
   }, [dims.width, items.length, itemSize, gap]);
 
+  useImperativeHandle(ref, () => ({
+    columnCount,
+    scrollToIndex(index) {
+      gridRef.current?.scrollToItem({ rowIndex: Math.floor(index / columnCount), columnIndex: index % columnCount, align: 'smart' });
+    },
+  }), [columnCount]);
+
   const itemData = useMemo(
     () => ({ items, render, columnCount, itemW, itemH, gap }),
     [items, render, columnCount, itemW, itemH, gap]
@@ -52,6 +60,7 @@ export default memo(function VirtualPhotoGrid({ items = [], render, itemSize = 1
   return (
     <div ref={containerRef} style={{ width: '100%', height: '70vh', ...style }}>
       <Grid
+        ref={gridRef}
         columnCount={columnCount}
         columnWidth={itemW}
         height={dims.height}
@@ -64,4 +73,4 @@ export default memo(function VirtualPhotoGrid({ items = [], render, itemSize = 1
       </Grid>
     </div>
   );
-});
+}));

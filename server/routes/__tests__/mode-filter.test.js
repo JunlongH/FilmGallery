@@ -57,7 +57,8 @@ describe('GET /api/photos/favorites — mode filter', () => {
     const app = buildApp((a) => a.use('/api/photos', photosRouter));
     const res = await request(app).get('/api/photos/favorites');
     expect(res.status).toBe(200);
-    expect(lastPaginateSql()).not.toContain('source_type');
+    expect(lastPaginateSql()).not.toContain(`AND ${DIGITAL_CLAUSE}`);
+    expect(lastPaginateSql()).not.toContain(`AND ${FILM_CLAUSE}`);
   });
 });
 
@@ -74,7 +75,8 @@ describe('GET /api/photos/geo — mode filter', () => {
     const app = buildApp((a) => a.use('/api/photos', photosRouter));
     const res = await request(app).get('/api/photos/geo');
     expect(res.status).toBe(200);
-    expect(lastAllSql()).not.toContain('source_type');
+    expect(lastAllSql()).not.toContain(`AND ${DIGITAL_CLAUSE}`);
+    expect(lastAllSql()).not.toContain(`AND ${FILM_CLAUSE}`);
     expect(lastGetSql()).not.toContain('source_type');
   });
 });
@@ -98,7 +100,8 @@ describe('GET /api/tags — mode filter', () => {
     const app = buildApp((a) => a.use('/api/tags', tagsRouter));
     const res = await request(app).get('/api/tags');
     expect(res.status).toBe(200);
-    expect(lastAllSql()).not.toContain('source_type');
+    expect(lastAllSql()).not.toContain(`AND ${DIGITAL_CLAUSE}`);
+    expect(lastAllSql()).not.toContain(`AND ${FILM_CLAUSE}`);
   });
 });
 
@@ -114,7 +117,8 @@ describe('GET /api/tags/:tagId/photos — mode filter', () => {
     const app = buildApp((a) => a.use('/api/tags', tagsRouter));
     const res = await request(app).get('/api/tags/5/photos');
     expect(res.status).toBe(200);
-    expect(lastPaginateSql()).not.toContain('source_type');
+    expect(lastPaginateSql()).not.toContain(`AND ${DIGITAL_CLAUSE}`);
+    expect(lastPaginateSql()).not.toContain(`AND ${FILM_CLAUSE}`);
   });
 });
 
@@ -130,7 +134,8 @@ describe('GET /api/stats/themes — mode filter', () => {
     const app = buildApp((a) => a.use('/api/stats', statsRouter));
     const res = await request(app).get('/api/stats/themes');
     expect(res.status).toBe(200);
-    expect(lastAllSql()).not.toContain('source_type');
+    expect(lastAllSql()).not.toContain(`AND ${DIGITAL_CLAUSE}`);
+    expect(lastAllSql()).not.toContain(`AND ${FILM_CLAUSE}`);
   });
 });
 
@@ -157,6 +162,7 @@ describe('GET /api/stats/locations — mode filter', () => {
     const app = buildApp((a) => a.use('/api/stats', statsRouter));
     const res = await request(app).get('/api/stats/locations');
     expect(res.status).toBe(200);
-    expect(lastAllSql()).not.toContain('source_type');
+    expect(lastAllSql()).not.toContain(`AND ${DIGITAL_CLAUSE}`);
+    expect(lastAllSql()).not.toContain(`AND ${FILM_CLAUSE}`);
   });
 });

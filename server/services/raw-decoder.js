@@ -214,10 +214,14 @@ class RawDecoder {
     }
 
     const outputFormat = (options.outputFormat || 'jpeg').toLowerCase();
+    const outputSpace = options.outputColorSpace ?? 1;
     
     try {
       if (onProgress) onProgress(10, '加载 RAW 文件...');
       
+      if (!isNativeDecoder() && outputSpace !== 1) {
+        throw Object.assign(new Error('当前 RAW 解码器无法输出指定色域，请使用原生解码器或选择 sRGB。'), { status: 422 });
+      }
       // 加载文件
       await processor.loadFile(inputPath);
       
@@ -225,6 +229,7 @@ class RawDecoder {
       
       // 配置处理参数（仅原生模块支持）
       if (isNativeDecoder()) {
+        if (options.outputColorSpace !== undefined) processor.setOutputColorSpace(options.outputColorSpace);
         if (options.halfSize) {
           processor.setHalfSize(true);
         }
@@ -266,74 +271,8 @@ class RawDecoder {
           throw new Error('Failed to create memory image');
         }
         
-        // 使用 sharp 转换为所需格式
-        const sharp = require('sharp');
-        const { width, height, bits, colors, type, dataSize } = imageData;
-        
-        // 调试信息
-        console.log(`[RawDecoder] Image: ${width}x${height}, ${bits}bit, ${colors}ch, type=${type}, dataSize=${dataSize}`);
-        
-        // 计算期望的数据大小
-        const bytesPerPixel = (bits / 8) * colors;
-        const expectedSize = width * height * bytesPerPixel;
-        console.log(`[RawDecoder] Expected size: ${expectedSize}, actual: ${dataSize}`);
-        
-        // LibRaw type: 0=bitmap, 1=ppm
-        // 对于 type=1 (PPM/PNM), 数据是纯 RGB 交错格式，没有头部
-        
-        // 检查是否为 16 位数据
-        const is16bit = bits === 16;
-        
-        // 创建 sharp 输入
-        // 注意：sharp 根据 TypedArray 类型来推断位深度
-        // Buffer -> 默认 8 位, Uint16Array -> 16 位
-        let sharpInput;
-        if (is16bit) {
-          // 将 Buffer 转换为 Uint16Array，以便 sharp 正确识别为 16 位
-          // LibRaw 在 Windows 上输出 little-endian 数据，与 Uint16Array 兼容
-          const pixelData = new Uint16Array(
-            imageData.data.buffer,
-            imageData.data.byteOffset,
-            imageData.data.byteLength / 2
-          );
-          console.log(`[RawDecoder] Using Uint16Array: ${pixelData.length} pixels, first 3: [${pixelData[0]}, ${pixelData[1]}, ${pixelData[2]}]`);
-          
-          sharpInput = sharp(pixelData, {
-            raw: {
-              width,
-              height,
-              channels: colors
-            }
-          });
-        } else {
-          // 8 位数据
-          sharpInput = sharp(imageData.data, {
-            raw: {
-              width,
-              height,
-              channels: colors
-            }
-          });
-        }
-        
-        if (outputFormat === 'tiff') {
-          // TIFF 输出 - 保持原始位深度
-          // sharp 会自动根据输入数据位深度输出相应的 TIFF
-          // 注意：不要设置 bitdepth 参数，让 sharp 自动处理
-          buffer = await sharpInput
-            .tiff({
-              compression: options.compression || 'lzw'
-              // 不设置 bitdepth，让 sharp 根据输入自动选择
-            })
-            .toBuffer();
-        } else {
-          buffer = await sharpInput
-            .jpeg({
-              quality: options.quality || 95,
-              progressive: options.progressive || false
-            })
-            .toBuffer();
-        }
+        const { encodeNativeImage } = require('./libraw-working-profile');
+        buffer = await encodeNativeImage(imageData, outputFormat, outputSpace, options);
       } else {
         // lightdrift-libraw
         let result;
@@ -362,6 +301,7 @@ class RawDecoder {
 
     } catch (e) {
       console.error('[RawDecoder] Decode error:', e);
+      if (e.status === 422) throw e;
       throw new Error(`RAW decoding failed: ${e.message}`);
     } finally {
       try { 

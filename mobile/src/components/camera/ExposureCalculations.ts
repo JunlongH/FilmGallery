@@ -23,6 +23,11 @@ export const STANDARD_APERTURES = [
   10, 11, 13, 14, 16, 18, 20, 22, 25, 29, 32
 ];
 
+export function lensApertureStops(maxAperture?: number | null): number[] {
+  if (!maxAperture || !Number.isFinite(maxAperture) || maxAperture <= 0) return STANDARD_APERTURES;
+  return [maxAperture, ...STANDARD_APERTURES.filter(stop => stop > maxAperture)];
+}
+
 // 标准快门档位 (1/3 档，从 30" 到 1/8000)
 export const STANDARD_SHUTTERS = [
   { display: '30"', value: 30 },
@@ -35,7 +40,7 @@ export const STANDARD_SHUTTERS = [
   { display: '6"', value: 6 },
   { display: '5"', value: 5 },
   { display: '4"', value: 4 },
-  { display: '3"', value: 3.2 },
+  { display: '3.2"', value: 3.2 },
   { display: '2.5"', value: 2.5 },
   { display: '2"', value: 2 },
   { display: '1.6"', value: 1.6 },
@@ -44,6 +49,7 @@ export const STANDARD_SHUTTERS = [
   { display: '0.8"', value: 0.8 },
   { display: '0.6"', value: 0.6 },
   { display: '1/2', value: 0.5 },
+  { display: '0.4"', value: 0.4 },
   { display: '1/3', value: 1/3 },
   { display: '1/4', value: 0.25 },
   { display: '1/5', value: 0.2 },
@@ -89,12 +95,7 @@ export const STANDARD_SHUTTERS = [
 export function parseShutterToSeconds(shutterStr: string): number {
   if (typeof shutterStr === 'number') return shutterStr;
   
-  const str = String(shutterStr).trim();
-  
-  // 处理带引号的秒数 (如 "2"")
-  if (str.endsWith('"') || str.endsWith('s')) {
-    return parseFloat(str);
-  }
+  const str = String(shutterStr).trim().replace(/["s]$/i, '').trim();
   
   // 处理分数 (如 "1/125")
   if (str.includes('/')) {
@@ -111,13 +112,11 @@ export function parseShutterToSeconds(shutterStr: string): number {
  * @returns {string} - 显示字符串
  */
 export function secondsToShutterDisplay(seconds: number): string {
-  if (seconds >= 1) {
-    return `${Math.round(seconds)}"`;
+  const denominator = 1 / seconds;
+  if (seconds < 1 && Math.abs(denominator - Math.round(denominator)) < 0.000001) {
+    return `1/${Math.round(denominator)}`;
   }
-  
-  // 找到最接近的标准快门
-  const denom = Math.round(1 / seconds);
-  return `1/${denom}`;
+  return `${Number(seconds.toFixed(3))}"`;
 }
 
 /**
@@ -145,11 +144,11 @@ export function findClosestStandardShutter(targetSeconds: number): any {
  * @param {number} targetAperture - 目标光圈值
  * @returns {number} - 最接近的标准光圈
  */
-export function findClosestStandardAperture(targetAperture: number): any {
-  let closest = STANDARD_APERTURES[0];
+export function findClosestStandardAperture(targetAperture: number, stops = STANDARD_APERTURES): number {
+  let closest = stops[0];
   let minDiff = Math.abs(Math.log2(targetAperture) - Math.log2(closest));
   
-  for (const aperture of STANDARD_APERTURES) {
+  for (const aperture of stops) {
     const diff = Math.abs(Math.log2(targetAperture) - Math.log2(aperture));
     if (diff < minDiff) {
       minDiff = diff;
@@ -194,6 +193,7 @@ export function calculateExposure(sceneEV: any, filmISO: any, mode: any, fixedVa
   
   const isoAdjustment = Math.log2(filmISO / 100);
   const effectiveEV = sceneEV + isoAdjustment;
+  const apertureStops = lensApertureStops(Number(options.maxAperture));
 
   let aperture, shutter, shutterDisplay, useFlash = false;
 
@@ -204,6 +204,7 @@ export function calculateExposure(sceneEV: any, filmISO: any, mode: any, fixedVa
     if (!aperture || aperture <= 0) {
       aperture = 5.6; // 默认值
     }
+    if (options.maxAperture) aperture = Math.max(aperture, apertureStops[0]);
     
     // t = N² / 2^EV
     shutter = (aperture * aperture) / Math.pow(2, effectiveEV);
@@ -228,87 +229,22 @@ export function calculateExposure(sceneEV: any, filmISO: any, mode: any, fixedVa
     aperture = Math.sqrt(apertureSquared);
     
     // 限制在合理范围内
-    aperture = Math.max(1.0, Math.min(22, aperture));
-    aperture = findClosestStandardAperture(aperture);
+    aperture = findClosestStandardAperture(aperture, apertureStops);
     
     shutterDisplay = secondsToShutterDisplay(shutter);
     
   } else {
-    // 程序模式 (ps): Point & Shoot 自动曝光算法
-    // 注意：测光始终使用 flash OFF，然后根据环境光 EV 值推算是否需要闪光灯
-    // 这样可以避免打开手机闪光灯，纯粹通过算法推算 PS 机的曝光策略
-    const maxAperture = options.maxAperture || 2.8;
-    const flashMode = options.flashMode || 'off'; // 用户设置: 'auto' | 'on' | 'off'
-    
-    // 定义阈值 (基于环境光 effectiveEV)
-    const BRIGHT_THRESHOLD = 12;  // 光线充足阈值
-    const DARK_THRESHOLD = 8;     // 光线不足阈值
-    const MIN_SHUTTER = 1/30;     // 最慢快门速度（手持防抖）
-    const SYNC_SHUTTER = 1/60;    // 闪光同步速度
-    
-    let useFlash = false;
-    
-    if (effectiveEV >= BRIGHT_THRESHOLD) {
-      // 场景1：光线充足 (EV >= 12)
-      // 收小光圈以获得更大景深，快门较快
-      aperture = 8;
-      shutter = (aperture * aperture) / Math.pow(2, effectiveEV);
-      
-      // 如果快门过快，可以进一步缩小光圈
-      if (shutter < 1/1000) {
-        aperture = 11;
-        shutter = (aperture * aperture) / Math.pow(2, effectiveEV);
-      }
-      useFlash = false;
-      
-    } else if (effectiveEV >= DARK_THRESHOLD) {
-      // 场景2：光线不足但尚可 (8 <= EV < 12)
-      // 开大光圈，降低快门
-      aperture = Math.min(maxAperture, 4);
-      shutter = (aperture * aperture) / Math.pow(2, effectiveEV);
-      
-      // 检查是否需要/使用闪光灯
-      if (flashMode === 'on' || (flashMode === 'auto' && shutter > MIN_SHUTTER)) {
-        useFlash = true;
-        shutter = SYNC_SHUTTER;
-        // 闪光灯补光，可以收小光圈增加景深
-        aperture = 5.6;
-      } else {
-        // 不用闪光灯，确保快门不低于手持极限
-        if (shutter > MIN_SHUTTER) {
-          shutter = MIN_SHUTTER;
-          // 反推所需光圈
-          aperture = Math.sqrt(shutter * Math.pow(2, effectiveEV));
-          aperture = Math.max(maxAperture, Math.min(aperture, 5.6));
-        }
-      }
-      
-    } else {
-      // 场景3：光线严重不足 (EV < 8)
-      if (flashMode === 'auto' || flashMode === 'on') {
-        // 使用闪光灯
-        useFlash = true;
-        shutter = SYNC_SHUTTER;
-        aperture = 5.6; // 闪光灯模式下的标准光圈
-      } else {
-        // 禁止闪光：只能延长快门或开大光圈
-        aperture = maxAperture;
-        shutter = (aperture * aperture) / Math.pow(2, effectiveEV);
-        
-        // 快门可能会很慢，需要提示用户使用三脚架
-        if (shutter > 1) {
-          // 限制在 1 秒以内（除非特殊情况）
-          shutter = Math.min(shutter, 1);
-        }
-        useFlash = false;
-      }
+    const maxAperture = Number(options.maxAperture) > 0 ? Number(options.maxAperture) : 2.8;
+    const flashMode = options.flashMode ?? 'off';
+    const light = 2 ** effectiveEV;
+    aperture = effectiveEV >= 12 ? Math.max(maxAperture, 8) : maxAperture;
+    if (aperture ** 2 / light < 1 / 1000) aperture = Math.max(aperture, 11);
+    shutter = aperture ** 2 / light;
+    useFlash = flashMode === 'on' || (flashMode === 'auto' && (effectiveEV < 8 || shutter > 1 / 30));
+    if (useFlash) {
+      aperture = Math.max(maxAperture, 5.6);
+      shutter = 1 / 60;
     }
-    
-    // 限制在合理范围内
-    shutter = Math.max(1/8000, Math.min(30, shutter));
-    aperture = Math.max(1.0, Math.min(22, aperture));
-    aperture = findClosestStandardAperture(aperture);
-    
     const closestShutter = findClosestStandardShutter(shutter);
     shutterDisplay = closestShutter.display;
     shutter = closestShutter.value;
@@ -325,6 +261,7 @@ export function calculateExposure(sceneEV: any, filmISO: any, mode: any, fixedVa
     targetShutter: shutterDisplay,
     isValid: true,
     filmISO: filmISO,
+    deviationStops: useFlash ? 0 : Math.log2(aperture ** 2 / shutter) - effectiveEV,
     mode: mode,
     useFlash: useFlash  // PS 模式下的闪光灯使用建议
   };

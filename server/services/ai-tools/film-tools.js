@@ -4,7 +4,7 @@
  * get_film_info, list_film_items (read)
  * update_inventory_item, record_film_purchase (write)
  */
-const { allAsync, getAsync, runAsync } = require('../../utils/db-helpers');
+const { allAsync, getAsync, runAsync, withTransaction } = require('../../utils/db-helpers');
 const { sanitizeToolResult } = require('./helpers');
 
 const VALID_STATUSES = ['in_stock', 'loaded', 'shot', 'sent_to_lab', 'developed', 'archived'];
@@ -189,15 +189,17 @@ const FILM_TOOLS = {
       const qty = Math.min(Math.max(Number(quantity) || 1, 1), 50);
       const createdIds = [];
 
+      await withTransaction(async () => {
       for (let i = 0; i < qty; i++) {
         const result = await runAsync(
-          `INSERT INTO film_items (film_id, status, purchase_price, purchase_channel, purchase_vendor, purchase_date, expiry_date, batch_number, purchase_note)
-           VALUES (?, 'in_stock', ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO film_items (film_id, status, purchase_price, purchase_channel, purchase_vendor, purchase_date, expiry_date, batch_number, purchase_note, updated_at)
+           VALUES (?, 'in_stock', ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
           [film_id, purchase_price ?? null, purchase_channel ?? null, purchase_vendor ?? null,
            purchase_date ?? null, expiry_date ?? null, batch_number ?? null, purchase_note ?? null]
         );
         createdIds.push(result.lastID);
       }
+      });
 
       return sanitizeToolResult(JSON.stringify({
         ok: true,

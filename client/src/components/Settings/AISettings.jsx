@@ -29,6 +29,9 @@ export default function AISettings() {
   const [testing, setTesting]     = useState(false);
   const [testResult, setTestResult] = useState(null);   // {success, model|message}
   const [apiKeyInput, setApiKeyInput] = useState('');   // 单独管理 Key 输入
+  const [endpointDraft, setEndpointDraft] = useState(null);
+  const [savingConnection, setSavingConnection] = useState(false);
+  const [connectionError, setConnectionError] = useState('');
   const [shortcuts, setShortcuts] = useState([]);
   const [editingId, setEditingId] = useState(null);
   const [editForm, setEditForm] = useState({ label: '', prompt: '', scope: 'general' });
@@ -48,6 +51,7 @@ export default function AISettings() {
   // ── 模型配置状态 ──
   const [modelList, setModelList] = useState([]);
   const [modelEditId, setModelEditId] = useState(null);
+  const [originalModel, setOriginalModel] = useState(null);
   const [modelEditForm, setModelEditForm] = useState({ name: '', model_id: '', provider: 'openai', capabilities: 'text', api_base_url: '', api_key: '' });
   const [modelAdding, setModelAdding] = useState(false);
   const [modelNewForm, setModelNewForm] = useState({ name: '', model_id: '', provider: 'openai', capabilities: 'text', api_base_url: '', api_key: '' });
@@ -69,17 +73,51 @@ export default function AISettings() {
     }
   }, []);
 
-  // 保存 API Key
-  const saveApiKey = useCallback(async () => {
-    if (!apiKeyInput.trim()) return;
+  async function refreshConnection() {
+    const { api_base_url, api_key_set, api_key_display } = await getAIConfig();
+    setConfig(prev => ({ ...prev, api_base_url, api_key_set, api_key_display }));
+    setEndpointDraft(null);
+  }
+
+  async function saveConnection() {
+    if (savingConnection || (endpointDraft === null && !apiKeyInput.trim())) return;
+    const address = (endpointDraft ?? config.api_base_url ?? '').trim();
     try {
-      await updateAIConfig({ api_key: apiKeyInput.trim() });
-      setConfig(prev => ({ ...prev, api_key_set: true }));
-      setApiKeyInput('');
-    } catch (err) {
-      console.error('[AISettings] 保存 Key 失败:', err);
+      const url = new URL(address);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
+    } catch {
+      setConnectionError('请输入完整的 HTTP 或 HTTPS 服务地址。');
+      return;
     }
-  }, [apiKeyInput]);
+    setSavingConnection(true);
+    setConnectionError('');
+    try {
+      await updateAIConfig({
+        api_base_url: address,
+        expected_api_base_url: config.api_base_url,
+        ...(apiKeyInput.trim() ? { api_key: apiKeyInput.trim() } : {}),
+      });
+      setApiKeyInput('');
+      await refreshConnection();
+    } catch (error) {
+      if (error.body?.code === 'CONFIG_ENDPOINT_CHANGED') {
+        setApiKeyInput('');
+        setEndpointDraft(null);
+        try {
+          await refreshConnection();
+          setConnectionError('模型服务地址已变更。请核对当前地址，再填写对应密钥。');
+        } catch {
+          setConnectionError('模型服务地址已变更。请重新打开设置查看当前地址。');
+        }
+      } else if (error.body?.code === 'ENV_KEY_ORIGIN_LOCKED') {
+        setConnectionError('请先在图库服务中为 AI_API_KEY 配置对应的 AI_API_BASE_URL，再更换端点。');
+      } else {
+        setConnectionError('未能核实连接设置。请检查图库连接后重试。');
+      }
+    } finally {
+      setSavingConnection(false);
+    }
+  }
 
   // 测试连接
   const handleTest = useCallback(async () => {
@@ -241,11 +279,21 @@ export default function AISettings() {
     }
   }, []);
 
+  function editModel(model) {
+    const form = { name: model.name, model_id: model.model_id, provider: model.provider || 'openai',
+      capabilities: model.capabilities || 'text', api_base_url: model.api_base_url || '', api_key: '' };
+    setOriginalModel(form);
+    setModelEditForm(form);
+    setModelEditId(model.id);
+  }
+
   const handleSaveModelEdit = useCallback(async () => {
     if (!modelEditForm.name.trim() || !modelEditForm.model_id.trim()) return;
     try {
-      const payload = { ...modelEditForm };
-      if (!payload.api_key) delete payload.api_key; // 不更新空密钥
+      const payload = Object.fromEntries(Object.entries(modelEditForm)
+        .filter(([key, value]) => value !== originalModel[key]));
+      if (payload.api_key) payload.api_base_url = modelEditForm.api_base_url || config.api_base_url;
+      if (!Object.keys(payload).length) { setModelEditId(null); return; }
       const updated = await updateConfiguredModel(modelEditId, payload);
       setModelList(prev => prev.map(m => m.id === modelEditId ? updated : m));
       setModelEditId(null);
@@ -253,7 +301,7 @@ export default function AISettings() {
     } catch (err) {
       console.error('[AISettings] 更新模型失败:', err);
     }
-  }, [modelEditId, modelEditForm]);
+  }, [modelEditId, modelEditForm, originalModel, config]);
 
   const handleDeleteModel = useCallback(async (id) => {
     try {
@@ -268,7 +316,8 @@ export default function AISettings() {
   const handleAddModel = useCallback(async () => {
     if (!modelNewForm.name.trim() || !modelNewForm.model_id.trim()) return;
     try {
-      const created = await createConfiguredModel(modelNewForm);
+      const created = await createConfiguredModel(modelNewForm.api_key && !modelNewForm.api_base_url
+        ? { ...modelNewForm, api_base_url: config.api_base_url } : modelNewForm);
       setModelList(prev => [...prev, created]);
       setModelNewForm({ name: '', model_id: '', provider: 'openai', capabilities: 'text', api_base_url: '', api_key: '' });
       setModelAdding(false);
@@ -276,7 +325,7 @@ export default function AISettings() {
     } catch (err) {
       console.error('[AISettings] 创建模型失败:', err);
     }
-  }, [modelNewForm]);
+  }, [modelNewForm, config]);
 
   if (!config) {
     return (
@@ -295,11 +344,13 @@ export default function AISettings() {
 
       <SettingsRow
         label="API 端点"
-        description="OpenAI 兼容的 API 地址（如 https://api.openai.com/v1）"
-        type="text"
-        value={config.api_base_url || ''}
-        onChange={(v) => updateField('api_base_url', v)}
-      />
+        description="填写 OpenAI 兼容地址。更换服务来源时，请同时填写该服务的密钥。"
+      >
+        <Input size="sm" variant="bordered" className="w-64" aria-label="API 端点"
+          value={endpointDraft ?? config.api_base_url ?? ''} isDisabled={savingConnection}
+          onValueChange={value => setEndpointDraft(value === config.api_base_url ? null : value)}
+          onKeyDown={event => event.key === 'Enter' && saveConnection()} />
+      </SettingsRow>
 
       <SettingsRow
         label="API Key"
@@ -311,17 +362,21 @@ export default function AISettings() {
             variant="bordered"
             className="w-56"
             type="password"
+            aria-label="模型服务密钥"
+            isDisabled={savingConnection}
             placeholder={config.api_key_set ? config.api_key_display : 'sk-...'}
             value={apiKeyInput}
             onValueChange={setApiKeyInput}
-            onKeyDown={(e) => e.key === 'Enter' && saveApiKey()}
+            onKeyDown={(e) => e.key === 'Enter' && saveConnection()}
           />
           <Button size="sm" variant="flat" color="primary"
-            isDisabled={!apiKeyInput.trim()} onPress={saveApiKey}>
-            保存
+            isDisabled={savingConnection || (endpointDraft === null && !apiKeyInput.trim())} onPress={saveConnection}>
+            保存连接
           </Button>
         </div>
       </SettingsRow>
+
+      {connectionError && <p role="alert" className="text-xs text-danger">{connectionError}</p>}
 
       <SettingsRow label="连接测试">
         <div className="flex items-center gap-3">
@@ -414,9 +469,8 @@ export default function AISettings() {
       <SettingsRow
         label="修改前确认"
         description="AI 修改数据（标签、评分、备注）前需用户点击确认"
-        type="switch"
-        value={!!config.confirm_before_write}
-        onChange={(v) => updateField('confirm_before_write', v ? 1 : 0)}
+        type="display"
+        value="始终确认"
       />
 
       <SettingsRow
@@ -789,7 +843,7 @@ export default function AISettings() {
                     </Button>
                   </Tooltip>
                   <Button size="sm" variant="light" isIconOnly
-                    onPress={() => { setModelEditId(m.id); setModelEditForm({ name: m.name, model_id: m.model_id, provider: m.provider || 'openai', capabilities: m.capabilities || 'text', api_base_url: m.api_base_url || '', api_key: '' }); }}>
+                    onPress={() => editModel(m)}>
                     <Pencil className="w-3.5 h-3.5" />
                   </Button>
                   <Button size="sm" variant="light" color="danger" isIconOnly

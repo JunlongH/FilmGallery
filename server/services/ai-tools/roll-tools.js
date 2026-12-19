@@ -150,7 +150,7 @@ const ROLL_TOOLS = {
       type: 'function',
       function: {
         name: 'set_roll_cover',
-        description: '设置胶卷的封面照片。低风险操作，自动执行。',
+        description: '设置胶卷的封面照片。需要用户确认。',
         parameters: {
           type: 'object',
           properties: {
@@ -162,7 +162,7 @@ const ROLL_TOOLS = {
       },
     },
     handler: async ({ roll_id, photo_id }) => {
-      const photo = await getAsync('SELECT id, roll_id, thumb_rel_path FROM photos WHERE id = ?', [photo_id]);
+      const photo = await getAsync('SELECT id, roll_id, thumb_rel_path FROM photos WHERE id = ? AND deleted_at IS NULL', [photo_id]);
       if (!photo) return sanitizeToolResult(JSON.stringify({ error: 'photo not found' }));
       if (photo.roll_id !== roll_id) {
         return sanitizeToolResult(JSON.stringify({ error: 'photo does not belong to this roll' }));
@@ -171,9 +171,7 @@ const ROLL_TOOLS = {
       const roll = await getAsync('SELECT id FROM rolls WHERE id = ?', [roll_id]);
       if (!roll) return sanitizeToolResult(JSON.stringify({ error: 'roll not found' }));
 
-      // 用 photo 的缩略图路径作为封面
-      const coverPath = photo.thumb_rel_path || null;
-      await runAsync('UPDATE rolls SET cover_photo_id = ?, cover_path = ? WHERE id = ?', [photo_id, coverPath, roll_id]);
+      await require('../roll-service').setRollCover(roll_id, { photoId: photo_id });
 
       return sanitizeToolResult(JSON.stringify({ ok: true, roll_id, cover_photo_id: photo_id }));
     },

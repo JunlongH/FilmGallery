@@ -1,33 +1,91 @@
-import React, { useContext, useState, useEffect, useMemo, useRef } from 'react';
-import { View, StyleSheet, Dimensions, ActivityIndicator, Platform, TouchableOpacity, Alert } from 'react-native';
+import { getDownloadFilename } from '@filmgallery/shared/downloadFilename';
+import { orderAlbumPhotosByDate } from '@filmgallery/shared/albumPhotoOrder';
+import React, { useCallback, useContext, useState, useEffect, useMemo, useRef } from 'react';
+import { View, StyleSheet, useWindowDimensions, ActivityIndicator, Platform, TouchableOpacity, ScrollView, Alert } from 'react-native';
 import { ApiContext } from '../../context/ApiContext';
-import { Chip, Text, Snackbar } from 'react-native-paper';
+import { Modal, Text, Snackbar } from 'react-native-paper';
 import { Icon } from '../../components/ui';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as MediaLibrary from 'expo-media-library';
 import ImageView from 'react-native-image-viewing';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import PhotoGesturePage, { PagerGestureContext } from './PhotoGesturePage';
 import TagEditModal from '../../components/TagEditModal';
 import NoteEditModal from '../../components/NoteEditModal';
 import AlbumPickerSheet, { type AlbumPickerAlbum } from '../../components/digital/AlbumPickerSheet';
 import ExifSheet from '../../components/digital/ExifSheet';
-import { api, getAuthToken } from '../../api/client';
-import { colors, spacing, radius } from '../../theme';
+import { api, getAuthRevision, getAuthToken } from '../../api/client';
+import { patchDigitalTimelinePhoto } from '../../api/digitalTimeline';
+import { applyPhotoFavorite } from '../../api/photoFavorites';
+import { isFavoritePhoto } from '../../utils/photoFavorite';
+import { colors } from '../../theme';
 import { getPhotoUrl } from '../../utils/urls';
-import { parseLocalDate, isDateOnlyString } from '../../utils/date';
+import { negativeFilmName } from '../../utils/negativeFilm';
+import { parseLocalDate, isDateOnlyString, photoCaptureDate } from '../../utils/date';
 import { useQueryData } from '../../hooks/useApiQuery';
-import { setQueryData, invalidateQueries } from '../../api/queryCache';
+import { getQueryData, setQueryData, invalidateQueries } from '../../api/queryCache';
+import { overviewPhotoPrefix } from '../../api/stats';
 import { useT } from '../../i18n';
 
 export default function PhotoViewScreen({ route, navigation }: any) {
   const { photo: initialPhoto, photoId, viewMode: initialViewMode = 'positive', photosKey, initialIndex = 0 } = route.params || {};
   const { baseUrl } = useContext(ApiContext);
   const t = useT();
+  const insets = useSafeAreaInsets();
   const cachedPhotos = useQueryData<any[]>(photosKey ?? null);
-  const photos = useMemo(() => cachedPhotos ?? (initialPhoto ? [initialPhoto] : []), [cachedPhotos, initialPhoto]);
-  const [photo, setPhoto] = useState(initialPhoto || photos[initialIndex] || null);
+  const [session, setSession] = useState<any[]>(() => {
+    if (!cachedPhotos?.length) return initialPhoto ? [initialPhoto] : [];
+    if (route.params?.negativeFilm) return cachedPhotos.filter(p => negativeFilmName(p) === route.params.negativeFilm);
+    if (route.params?.negativeOnly) return cachedPhotos.filter(p => p.negative_rel_path);
+    if (route.params?.albumDateOrder) return orderAlbumPhotosByDate(cachedPhotos, route.params.albumDateOrder);
+    return route.params?.reversed ? [...cachedPhotos].reverse() : cachedPhotos;
+  });
+  const [startIndex] = useState(() => {
+    const byId = session.findIndex(p => p.id === initialPhoto?.id);
+    return byId >= 0 ? byId : Math.max(0, Math.min(initialIndex, session.length - 1));
+  });
+  const [index, setIndex] = useState(startIndex);
+  const photos = useMemo(() => {
+    if (!cachedPhotos?.length) return session;
+    const byId = new Map(cachedPhotos.map(p => [p.id, p]));
+    return session.map(p => byId.get(p.id) ?? p);
+  }, [session, cachedPhotos]);
+  const summary = photos[index];
+  const [details, setDetails] = useState<Record<string, any>>({});
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailAttempt, retryDetail] = useState(0);
+  const detailsKey = route.params?.hydrateDetails && summary?.id != null
+    ? JSON.stringify([baseUrl, getAuthRevision(), summary.id]) : null;
+  const fullPhoto = detailsKey ? details[detailsKey] : undefined;
+  const photo = useMemo(() => fullPhoto ? { ...summary, ...fullPhoto } : summary, [summary, fullPhoto]);
+  const awaitingDetails = !!detailsKey && !fullPhoto;
+  const detailId = summary?.id;
+  useEffect(() => {
+    if (!detailsKey || !awaitingDetails) return;
+    let active = true;
+    setDetailError(null);
+    api.http.get(`/api/photos/single/${detailId}`)
+      .then(record => {
+        if (String(record?.id) !== String(detailId)) throw new Error('Photo details missing');
+        if (active) setDetails(rows => ({ ...rows, [detailsKey]: record }));
+      })
+      .catch(() => { if (active) setDetailError(detailsKey); });
+    return () => { active = false; };
+  }, [detailsKey, detailId, awaitingDetails, detailAttempt]);
   const [loading, setLoading] = useState(!initialPhoto && !!photoId && !photosKey);
-  const [index, setIndex] = useState(initialIndex);
-  const [startIndex] = useState(initialIndex);
+  const windowSize = useWindowDimensions();
+  const [viewport, setViewport] = useState({ width: windowSize.width, height: windowSize.height });
+  const [barsVisible, setBarsVisible] = useState(true);
+  const pager = useMemo(() => Gesture.Native(), []);
+  const wrapPager = useCallback((list: React.ReactElement) => <GestureDetector gesture={pager}>{list}</GestureDetector>, [pager]);
+  const toggleBars = useCallback(() => setBarsVisible(v => !v), []);
+  const closing = useRef(false);
+  const close = useCallback(() => {
+    if (closing.current || navigation.isFocused?.() === false) return;
+    closing.current = true;
+    navigation.goBack();
+  }, [navigation]);
   const [viewMode, setViewMode] = useState(initialViewMode);
   const [tagModalVisible, setTagModalVisible] = useState(false);
   const [noteModalVisible, setNoteModalVisible] = useState(false);
@@ -35,11 +93,19 @@ export default function PhotoViewScreen({ route, navigation }: any) {
   const [downloading, setDownloading] = useState(false);
   const [albumPickerVisible, setAlbumPickerVisible] = useState(false);
   const [exifSheetVisible, setExifSheetVisible] = useState(false);
-  const [infoExpanded, setInfoExpanded] = useState(false);
-  const [albumsForPhoto, setAlbumsForPhoto] = useState<any[]>([]);
+  const [panel, setPanel] = useState<'more' | 'info' | null>(null);
+  const [albumResult, setAlbumResult] = useState<{ id: any; albums: any[] } | null>(null);
+  const albumsForPhoto = albumResult?.id === photo?.id ? albumResult?.albums ?? [] : [];
   const [busy, setBusy] = useState(false);
+  const pendingLikes = useRef(new Set<string>());
+  const [savingLikes, setSavingLikes] = useState<ReadonlySet<string>>(() => new Set());
   const photoRef = useRef(photo);
-  useEffect(() => { photoRef.current = photo; }, [photo]);
+  photoRef.current = photo;
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const overlayRenderRef = useRef<{
     header: (() => React.ReactNode) | null;
@@ -48,102 +114,89 @@ export default function PhotoViewScreen({ route, navigation }: any) {
   const HeaderComponent = useMemo(() => () => overlayRenderRef.current.header?.() ?? null, []);
   const FooterComponent = useMemo(() => () => overlayRenderRef.current.footer?.() ?? null, []);
 
-  const isDigital = photo?.source_type === 'digital';
+  const isDigital = (photo?.source_type ?? route.params?.source_type) === 'digital';
 
   // Fetch photo data if only photoId was provided
   useEffect(() => {
     if (!initialPhoto && !photosKey && photoId && baseUrl) {
+      let active = true;
       setLoading(true);
       api.http.get(`/api/photos/single/${photoId}`)
-        .then((res) => setPhoto(res))
-        .catch(() => setSnack({ visible: true, msg: t('photo.loadFailed') }))
-        .finally(() => setLoading(false));
+        .then((res) => { if (active) setSession([res]); })
+        .catch(() => { if (active) setSnack({ visible: true, msg: t('photo.loadFailed') }); })
+        .finally(() => { if (active) setLoading(false); });
+      return () => { active = false; };
     }
   }, [initialPhoto, photosKey, photoId, baseUrl]);
 
-  // Keep current photo in sync with the cached list (e.g. updated elsewhere)
-  useEffect(() => {
-    if (photos.length > 0 && photos[index] && photos[index].id !== photo?.id) {
-      setPhoto(photos[index]);
-    }
-  }, [photos, index]);
+  const token = getAuthToken();
+  const images = useMemo(() => photos.map((p: any) => {
+    const negative = viewMode === 'negative' && !!p.negative_rel_path;
+    const uri = getPhotoUrl(baseUrl, p, negative ? 'negativeFull' : 'full') ?? '';
+    return {
+      id: p.id,
+      variant: negative ? 'negative' : 'positive',
+      uri,
+      thumbUri: negative
+        ? (p.negative_thumb_rel_path ? getPhotoUrl(baseUrl, p, 'negative') ?? undefined : undefined)
+        : getPhotoUrl(baseUrl, p, 'thumb') ?? undefined,
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    };
+  }), [photos, baseUrl, viewMode, token]);
 
-  const fullUrlFor = (p: any) =>
-    getPhotoUrl(baseUrl, p, viewMode === 'negative' && p.negative_rel_path ? 'negative' : 'full');
-
-  const images = useMemo(
-    () =>
-      photos.map((p: any) => ({
-        uri: fullUrlFor(p) || '',
-        thumbUri: getPhotoUrl(baseUrl, p, 'thumb') || undefined,
-        ...(getAuthToken() ? { headers: { Authorization: `Bearer ${getAuthToken()}` } } : {}),
-      })),
-    [photos, baseUrl, viewMode],
-  );
-
-  const anyNegatives = useMemo(
-    () => Array.isArray(photos) && photos.some((p: any) => p.negative_rel_path),
-    [photos],
-  );
-
-  if (loading) {
-    return (
-      <View style={[styles.container, styles.center]}>
-        <ActivityIndicator size="large" color={colors.primary} />
-        <Text style={{ marginTop: 16, color: colors.textSecondary }}>{t('photo.loading')}</Text>
-      </View>
-    );
-  }
-
-  if (!photo) {
-    return (
-      <View style={[styles.container, styles.center]}>
-        <Icon name="alert" size={48} color={colors.error} />
-        <Text style={{ marginTop: 16, color: colors.textSecondary }}>{t('photo.notFound')}</Text>
-      </View>
-    );
-  }
+  const updateSession = (id: any, patch: Record<string, unknown>) => {
+    if (detailsKey) setDetails(rows => rows[detailsKey] ? {
+      ...rows, [detailsKey]: { ...rows[detailsKey], ...patch },
+    } : rows);
+    setSession(rows => rows.map(row => row.id === id ? { ...row, ...patch } : row));
+  };
+  const updatePhoto = (id: any, patch: Record<string, unknown>) => {
+    updateSession(id, patch);
+    const current = photosKey && getQueryData<any[]>(photosKey);
+    if (current) setQueryData(photosKey, current.map((row: any) => row.id === id ? { ...row, ...patch } : row));
+    if (isDigital && baseUrl) patchDigitalTimelinePhoto(baseUrl, id, patch);
+  };
 
   const handleTagsSaved = (newTags: any) => {
-    setPhoto({ ...photo, tags: newTags });
-    if (photosKey && photos.length > 0) {
-      setQueryData(photosKey, photos.map((p: any) => (p.id === photo.id ? { ...p, tags: newTags } : p)));
-      invalidateQueries('tags@');
-    }
+    updatePhoto(photo.id, { tags: newTags });
+    invalidateQueries('tags@');
   };
 
   const handleNoteSaved = async (newNote: any) => {
     try {
       await api.http.put(`/api/photos/${photo.id}`, { caption: newNote });
-      setPhoto({ ...photo, caption: newNote });
-      if (photosKey && photos.length > 0) {
-        setQueryData(photosKey, photos.map((p: any) => (p.id === photo.id ? { ...p, caption: newNote } : p)));
-      }
+      updatePhoto(photo.id, { caption: newNote });
     } catch (e) {
       console.error('Failed saving note', (e as Error)?.message || e);
     }
   };
 
+  const likeKey = JSON.stringify([baseUrl, getAuthRevision(), photo?.id]);
   const toggleLike = async () => {
-    const next = photo?.rating === 1 ? 0 : 1;
+    if (pendingLikes.current.has(likeKey)) return;
+    pendingLikes.current.add(likeKey);
+    setSavingLikes(new Set(pendingLikes.current));
+    const next = isFavoritePhoto(photo) ? 0 : 1;
+    const revision = getAuthRevision();
     try {
       await api.http.put(`/api/photos/${photo.id}`, { rating: next });
-      setPhoto((prev: any) => ({ ...prev, rating: next }));
-      if (photosKey && photos.length > 0) {
-        setQueryData(photosKey, photos.map((p: any) => (p.id === photo.id ? { ...p, rating: next } : p)));
-      }
-      invalidateQueries('favorites@');
+      if (getAuthRevision() !== revision) return;
+      updateSession(photo.id, { rating: next });
+      const digital = (photo.source_type ?? route.params?.source_type) === 'digital' || photosKey === `favorites@${baseUrl}#digital`;
+      applyPhotoFavorite(baseUrl, digital ? 'digital' : 'film', photo, next, photosKey);
     } catch (e) {
       console.error('Failed toggling like', (e as Error)?.message || e);
+    } finally {
+      pendingLikes.current.delete(likeKey);
+      if (mounted.current) setSavingLikes(new Set(pendingLikes.current));
     }
   };
 
-  const isLiked = photo?.rating === 1;
+  const isLiked = isFavoritePhoto(photo);
 
   // Digital: load albums containing this photo for the "所属相册" chips.
   useEffect(() => {
-    if (!isDigital || !photo?.id) {
-      setAlbumsForPhoto([]);
+    if (!isDigital || !photo?.id || panel !== 'info') {
       return;
     }
     let cancelled = false;
@@ -151,13 +204,12 @@ export default function PhotoViewScreen({ route, navigation }: any) {
       .then((res: any) => {
         if (cancelled) return;
         const list: any[] = Array.isArray(res) ? res : (res?.data ?? []);
-        setAlbumsForPhoto(list);
+        setAlbumResult({ id: photo.id, albums: list });
       })
       .catch(() => { /* best-effort */ });
     return () => { cancelled = true; };
-  }, [isDigital, photo?.id]);
+  }, [isDigital, photo?.id, panel]);
 
-  const handleAddToAlbum = () => setAlbumPickerVisible(true);
 
   const handlePickerSelect = async (albumId: number, album: AlbumPickerAlbum) => {
     const targetPhotoId = photo?.id;
@@ -175,10 +227,12 @@ export default function PhotoViewScreen({ route, navigation }: any) {
         const res: any = await api.http.get('/api/albums', { photo_id: targetPhotoId });
         if (photoRef.current?.id === targetPhotoId) {
           const list: any[] = Array.isArray(res) ? res : (res?.data ?? []);
-          setAlbumsForPhoto(list);
+          setAlbumResult({ id: targetPhotoId, albums: list });
         }
       } catch { /* best-effort */ }
-      setSnack({ visible: true, msg: t('digital.photoView.addedToAlbum', { name: album?.title ?? '' }) });
+      if (mounted.current && photoRef.current?.id === targetPhotoId) {
+        setSnack({ visible: true, msg: t('digital.photoView.addedToAlbum', { name: album?.title ?? '' }) });
+      }
     } catch {
       /* surfaced via ApiErrorSnackbar */
     } finally {
@@ -197,16 +251,20 @@ export default function PhotoViewScreen({ route, navigation }: any) {
           text: t('common.delete'),
           style: 'destructive',
           onPress: async () => {
-            if (!photo?.id) return;
+            if (!mounted.current || photoRef.current?.id !== photo.id) return;
             setBusy(true);
             try {
               await api.photos.delete(photo.id);
+              invalidateQueries(overviewPhotoPrefix(baseUrl, 'digital'));
+              invalidateQueries('favorites@');
               invalidateQueries(`digitalPhotos@`);
               invalidateQueries(`digitalPhotosAggregate@`);
+              invalidateQueries(`digitalFacets@`);
               invalidateQueries(`digitalAlbumPhotos@`);
               invalidateQueries(`digitalAlbums@`);
+              invalidateQueries(`geoPhotos@${baseUrl}#`);
               setSnack({ visible: true, msg: t('digital.photoView.movedToTrash') });
-              setTimeout(() => navigation.goBack(), 1200);
+              if (mounted.current && photoRef.current?.id === photo.id) close();
             } catch {
               /* surfaced via ApiErrorSnackbar */
             } finally {
@@ -245,90 +303,42 @@ export default function PhotoViewScreen({ route, navigation }: any) {
       }
 
       const blob = await response.blob();
-      const fileName = `film_${photo.frame_number || photo.id}_${Date.now()}.jpg`;
-
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        try {
-          const base64 = ((reader.result as any) as string).split(',')[1];
-          const targetUri = FileSystem.documentDirectory + fileName;
-          await FileSystem.writeAsStringAsync(targetUri, base64, { encoding: 'base64' });
-          await requestPermissionsIfNeeded();
-          await MediaLibrary.saveToLibraryAsync(targetUri);
-          try {
-            await FileSystem.deleteAsync(targetUri, { idempotent: true });
-          } catch (_) {}
-          setSnack({ visible: true, msg: t('photo.saved', { name: fileName }) });
-        } catch (saveErr) {
-          setSnack({ visible: true, msg: t('photo.saveFailed', { message: (saveErr as Error).message }) });
-        } finally {
-          setDownloading(false);
-        }
-      };
-      reader.onerror = () => {
-        setSnack({ visible: true, msg: t('photo.processFailed') });
-        setDownloading(false);
-      };
-      reader.readAsDataURL(blob);
+      const fileName = getDownloadFilename(response.headers.get('content-disposition'),
+        photo.original_filename || photo.filename || `photo_${photo.id}`, response.headers.get('content-type') || blob.type);
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1]);
+        reader.onerror = () => reject(new Error(t('photo.processFailed')));
+        reader.readAsDataURL(blob);
+      });
+      const tempDir = `${FileSystem.cacheDirectory}filmgallery-download-${Date.now()}-${Math.random().toString(36).slice(2)}/`;
+      await FileSystem.makeDirectoryAsync(tempDir);
+      try {
+        const targetUri = tempDir + encodeURIComponent(fileName);
+        await FileSystem.writeAsStringAsync(targetUri, base64, { encoding: 'base64' });
+        await requestPermissionsIfNeeded();
+        await MediaLibrary.saveToLibraryAsync(targetUri);
+        setSnack({ visible: true, msg: t('photo.saved', { name: fileName }) });
+      } finally {
+        await FileSystem.deleteAsync(tempDir, { idempotent: true }).catch(() => {});
+      }
     } catch (e) {
       setSnack({ visible: true, msg: (e as Error).message || t('photo.downloadError') });
+    } finally {
       setDownloading(false);
     }
   };
 
+  const chromeInsets = { paddingLeft: 8 + insets.left, paddingRight: 8 + insets.right };
   const header = () => (
-    <View style={styles.headerRow} pointerEvents="box-none">
-      {anyNegatives && !isDigital && (
-        <TouchableOpacity
-          style={styles.ctrlBtn}
-          onPress={() => setViewMode((prev: any) => (prev === 'negative' ? 'positive' : 'negative'))}
-        >
-          <Icon name={viewMode === 'negative' ? 'palette' : 'contrast'} size={26} color="#fff" />
-        </TouchableOpacity>
-      )}
-      {isDigital && (
-        <TouchableOpacity
-          style={styles.ctrlBtn}
-          onPress={handleAddToAlbum}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          accessibilityLabel={t('digital.photoView.addToAlbum')}
-        >
-          <Icon name="folder-plus" size={26} color="#fff" />
-        </TouchableOpacity>
-      )}
-      {isDigital && (
-        <TouchableOpacity
-          style={styles.ctrlBtn}
-          onPress={handleDeletePhoto}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          accessibilityLabel={t('digital.photoView.deletePhoto')}
-        >
-          <Icon name="trash-2" size={26} color="#ff9e9e" />
-        </TouchableOpacity>
-      )}
-      <TouchableOpacity style={styles.ctrlBtn} onPress={downloadPhoto}>
-        <Icon name={downloading ? 'loader' : 'download'} size={26} color="#fff" />
+    <View style={[styles.headerRow, chromeInsets, { paddingTop: insets.top }]}>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('common.back')} onPress={close} style={styles.iconButton}>
+        <Icon name="chevron-left" size={27} color="#fff" />
       </TouchableOpacity>
-      <TouchableOpacity style={styles.ctrlBtn} onPress={toggleLike}>
-        <Icon
-          name="heart"
-          size={26}
-          color={isLiked ? '#ff9e9e' : '#fff'}
-          fill={isLiked ? '#ff9e9e' : 'transparent'}
-        />
-      </TouchableOpacity>
-      <TouchableOpacity style={styles.ctrlBtn} onPress={() => setNoteModalVisible(true)}>
-        <Icon name="file-text" size={26} color="#fff" />
-      </TouchableOpacity>
-      <TouchableOpacity style={styles.ctrlBtn} onPress={() => setTagModalVisible(true)}>
-        <Icon name="tags" size={26} color="#fff" />
-      </TouchableOpacity>
-      <TouchableOpacity
-        style={styles.ctrlBtn}
-        onPress={() => navigation.goBack()}
-        hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-      >
-        <Icon name="x" size={28} color="#fff" />
+      <Text style={styles.counter}>{String(index + 1).padStart(2, '0')} / {String(photos.length).padStart(2, '0')}</Text>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('tab.more')} disabled={awaitingDetails}
+        accessibilityState={{ disabled: awaitingDetails }} onPress={() => setPanel('more')} style={styles.iconButton}>
+        <Icon name="ellipsis" size={24} color={awaitingDetails ? '#aaa' : '#fff'} />
       </TouchableOpacity>
     </View>
   );
@@ -336,8 +346,10 @@ export default function PhotoViewScreen({ route, navigation }: any) {
   const exifSummary = useMemo(() => {
     if (!photo) return '';
     const parts: string[] = [];
-    if (photo.camera) parts.push(photo.camera);
-    if (photo.lens) parts.push(photo.lens);
+    const camera = photo.effective_camera !== undefined ? photo.effective_camera : photo.camera;
+    if (camera) parts.push(camera);
+    const lens = photo.effective_lens !== undefined ? photo.effective_lens : photo.lens;
+    if (lens) parts.push(lens);
     if (photo.focal_length != null && photo.focal_length !== '') parts.push(`${photo.focal_length}mm`);
     if (photo.aperture != null && photo.aperture !== '') parts.push(`f/${photo.aperture}`);
     if (photo.shutter_speed) parts.push(`${photo.shutter_speed}s`);
@@ -346,10 +358,11 @@ export default function PhotoViewScreen({ route, navigation }: any) {
   }, [photo]);
 
   const dateTakenText = useMemo(() => {
-    const d = parseLocalDate(photo?.date_taken);
+    const date = photoCaptureDate(photo);
+    const d = parseLocalDate(date);
     if (!d) return '';
-    return isDateOnlyString(photo.date_taken) ? d.toLocaleDateString() : d.toLocaleString();
-  }, [photo?.date_taken]);
+    return isDateOnlyString(date) ? d.toLocaleDateString() : d.toLocaleString();
+  }, [photo]);
 
   const gpsText = useMemo(() => {
     if (photo?.latitude == null || photo?.longitude == null) return '';
@@ -357,112 +370,138 @@ export default function PhotoViewScreen({ route, navigation }: any) {
   }, [photo?.latitude, photo?.longitude]);
 
   const footer = () => (
-    <View style={styles.footerContainer} pointerEvents="box-none">
-      {photo?.caption ? (
-        <View style={styles.noteOverlayBg}>
-          <View style={styles.noteOverlayInner}>
-            <Text style={styles.noteText}>{photo.caption}</Text>
-          </View>
-        </View>
-      ) : null}
-      {photo?.tags && photo.tags.length > 0 ? (
-        <View style={styles.tagsOverlayBg}>
-          <View style={styles.tagsOverlayInner}>
-            {photo.tags.map((tg: any, i: any) => (
-              <Chip key={i} style={styles.tagChip} textStyle={{ fontSize: 11 }}>
-                {typeof tg === 'object' ? tg.name : tg}
-              </Chip>
-            ))}
-          </View>
-        </View>
-      ) : null}
-      {isDigital && (
-        <View style={styles.digitalInfoBg}>
-          <TouchableOpacity
-            style={styles.digitalInfoToggle}
-            onPress={() => setInfoExpanded((v) => !v)}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          >
-            <Icon name="info" size={16} color="#fff" />
-            <Text style={styles.digitalInfoToggleLabel} numberOfLines={1}>
-              {exifSummary || t('digital.exif.title')}
-            </Text>
-            <Icon name={infoExpanded ? 'chevron-down' : 'chevron-up'} size={18} color="#fff" />
-          </TouchableOpacity>
-          {infoExpanded && (
-            <View style={styles.digitalInfoBody}>
-              {exifSummary ? (
-                <Text style={styles.digitalInfoLine}>{exifSummary}</Text>
-              ) : null}
-              {dateTakenText ? (
-                <Text style={styles.digitalInfoLine}>{dateTakenText}</Text>
-              ) : null}
-              {gpsText ? (
-                <Text style={styles.digitalInfoLine}>📍 {gpsText}</Text>
-              ) : null}
-              <TouchableOpacity
-                style={styles.viewExifLink}
-                onPress={() => setExifSheetVisible(true)}
-                hitSlop={{ top: 6, bottom: 6, left: 0, right: 0 }}
-              >
-                <Text style={styles.viewExifLinkText}>
-                  {t('digital.photoView.viewExif')}
-                </Text>
-                <Icon name="chevron-right" size={14} color="#9bd6ff" />
-              </TouchableOpacity>
-              {albumsForPhoto.length > 0 && (
-                <View style={styles.albumChipsRow}>
-                  <Text style={styles.albumChipsTitle}>
-                    {t('digital.albumsInTitle')}
-                  </Text>
-                  <View style={styles.albumChipsInner}>
-                    {albumsForPhoto.map((album) => (
-                      <Chip
-                        key={album.id}
-                        style={styles.albumChip}
-                        textStyle={styles.albumChipText}
-                        onPress={() =>
-                          navigation.navigate('DigitalAlbumDetail', {
-                            id: album.id,
-                            title: album.title,
-                          })
-                        }
-                      >
-                        {album.title}
-                      </Chip>
-                    ))}
-                  </View>
-                </View>
-              )}
-            </View>
-          )}
-        </View>
-      )}
+    <View style={[styles.toolbar, chromeInsets, { paddingBottom: Math.max(6, insets.bottom) }]}>
+      {awaitingDetails ? <View style={styles.pendingDetails}>
+        {detailError === detailsKey ? <TouchableOpacity accessibilityRole="button" onPress={() => retryDetail(n => n + 1)} style={styles.retryDetails}>
+          <Icon name="refresh-cw" size={17} color="#fff" />
+          <Text style={styles.toolLabel}>{t('photo.loadFailed')} · {t('common.retry')}</Text>
+        </TouchableOpacity> : <ActivityIndicator accessibilityLabel={t('photo.loading')} size="small" color="#fff" />}
+      </View> : <>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('photo.favorite')} disabled={savingLikes.has(likeKey)}
+        accessibilityState={{ selected: isLiked, busy: savingLikes.has(likeKey), disabled: savingLikes.has(likeKey) }}
+        onPress={toggleLike} style={styles.tool}>
+        <Icon name="heart" size={23} color={isLiked ? '#efb979' : '#fff'} fill={isLiked ? '#efb979' : 'transparent'} />
+        <Text style={[styles.toolLabel, isLiked && styles.activeLabel]}>{t('photo.favorite')}</Text>
+      </TouchableOpacity>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('photo.info')} onPress={() => setPanel('info')} style={styles.tool}>
+        <Icon name="info" size={23} color="#fff" />
+        <Text style={styles.toolLabel}>{t('photo.info')}</Text>
+      </TouchableOpacity>
+      </>}
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('photo.download')} accessibilityState={{ disabled: downloading, busy: downloading }}
+        disabled={downloading} onPress={downloadPhoto} style={styles.tool}>
+        {downloading ? <ActivityIndicator size="small" color="#fff" /> : <Icon name="download" size={23} color="#fff" />}
+        <Text style={styles.toolLabel}>{t('photo.download')}</Text>
+      </TouchableOpacity>
     </View>
   );
 
-  overlayRenderRef.current = { header, footer };
+  function menuAction(label: string, icon: string, onPress: () => void, destructive = false) {
+    const color = destructive ? '#ffa2a2' : '#f4eee7';
+    return (
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={label} style={styles.menuRow}
+        onPress={() => { setPanel(null); onPress(); }}>
+        <Icon name={icon} size={21} color={color} />
+        <Text style={[styles.menuText, { color }]}>{label}</Text>
+      </TouchableOpacity>
+    );
+  }
+
+  if (loading) {
+    return (
+      <View style={[styles.container, styles.center]}>
+        <ActivityIndicator size="large" color={colors.primary} />
+        <Text style={{ marginTop: 16, color: colors.textSecondary }}>{t('photo.loading')}</Text>
+      </View>
+    );
+  }
+
+  if (!photo) {
+    return (
+      <View style={[styles.container, styles.center]}>
+        <Icon name="alert" size={48} color={colors.error} />
+        <Text style={{ marginTop: 16, color: colors.textSecondary }}>{t('photo.notFound')}</Text>
+      </View>
+    );
+  }
+
+  overlayRenderRef.current = { header: barsVisible ? header : null, footer: barsVisible ? footer : null };
 
   return (
-    <View style={styles.container}>
-      <ImageView
-        images={images}
-        imageIndex={startIndex}
-        visible={true}
-        onRequestClose={() => navigation.goBack()}
-        onImageIndexChange={(i) => {
-          if (busy) return;
-          if (typeof i === 'number' && photos[i]) {
-            setIndex(i);
-            setPhoto(photos[i]);
-          }
-        }}
-        swipeToCloseEnabled={true}
-        doubleTapToZoomEnabled={true}
-        backgroundColor="black"
-        HeaderComponent={HeaderComponent}
-        FooterComponent={FooterComponent}
-      />
+    <View style={styles.container} onLayout={({ nativeEvent: { layout: { width, height } } }) => {
+      if (width && height) setViewport(prev => prev.width === width && prev.height === height ? prev : { width, height });
+    }}>
+      <PagerGestureContext.Provider value={pager}>
+        <ImageView
+          images={images}
+          imageIndex={startIndex}
+          visible={true}
+          keyExtractor={(item: any) => `${item.id}-${item.variant}`}
+          embedded
+          viewport={viewport}
+          PageComponent={PhotoGesturePage}
+          wrapPager={wrapPager}
+          onSingleTap={toggleBars}
+          onRequestClose={close}
+          onImageIndexChange={(i) => {
+            if (photos[i]) setIndex(i);
+          }}
+          swipeToCloseEnabled={true}
+          doubleTapToZoomEnabled={true}
+          backgroundColor="black"
+          HeaderComponent={HeaderComponent}
+          FooterComponent={FooterComponent}
+        />
+      </PagerGestureContext.Provider>
+
+      {panel && (
+        <Modal visible onDismiss={() => setPanel(null)} overlayAccessibilityLabel={t('common.close')}
+          style={styles.sheetAnchor}
+          contentContainerStyle={[styles.sheet, chromeInsets, { maxHeight: Math.max(120, viewport.height - insets.top - insets.bottom - 56) }]}>
+          <View style={styles.sheetHeader}>
+            <Text accessibilityRole="header" style={styles.sheetTitle}>{t(panel === 'more' ? 'tab.more' : 'photo.info')}</Text>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('common.close')}
+              onPress={() => setPanel(null)} style={styles.iconButton}>
+              <Icon name="x" size={22} color="#fff" />
+            </TouchableOpacity>
+          </View>
+          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetBody}>
+            {panel === 'more' ? (
+              <>
+                {!isDigital && !!photo.negative_rel_path && menuAction(
+                  t(viewMode === 'negative' ? 'photo.showPositive' : 'photo.showNegative'),
+                  viewMode === 'negative' ? 'palette' : 'contrast',
+                  () => setViewMode(viewMode === 'negative' ? 'positive' : 'negative'),
+                )}
+                {isDigital && menuAction(t('digital.photoView.addToAlbum'), 'folder-plus', () => setAlbumPickerVisible(true))}
+                {menuAction(t('photo.editNote'), 'file-text', () => setNoteModalVisible(true))}
+                {menuAction(t('photo.editTags'), 'tags', () => setTagModalVisible(true))}
+                {isDigital && menuAction(t('digital.photoView.deletePhoto'), 'trash-2', handleDeletePhoto, true)}
+              </>
+            ) : (
+              <>
+                {photo.caption ? <Text style={styles.infoText}>{photo.caption}</Text> : null}
+                {photo.tags?.length > 0 && <Text style={styles.tags}>{photo.tags.map((tag: any) => '#' + (tag?.name ?? tag)).join('   ')}</Text>}
+                {exifSummary ? <Text style={styles.infoText}>{exifSummary}</Text> : null}
+                {dateTakenText ? <Text style={styles.infoText}>{dateTakenText}</Text> : null}
+                {gpsText ? <Text style={styles.infoText}>GPS · {gpsText}</Text> : null}
+                {photo.filename ? <Text style={styles.infoText}>{photo.filename}</Text> : null}
+                {albumsForPhoto.length > 0 && <Text style={styles.tags}>{t('digital.albumsInTitle')}</Text>}
+                {albumsForPhoto.map(album => (
+                  <TouchableOpacity key={album.id} accessibilityRole="button" accessibilityLabel={album.title} style={styles.menuRow} onPress={() => {
+                    setPanel(null);
+                    navigation.push('DigitalAlbumDetail', { id: album.id, title: album.title });
+                  }}>
+                    <Icon name="folder" size={18} color="#efb979" />
+                    <Text style={styles.menuText}>{album.title}</Text>
+                  </TouchableOpacity>
+                ))}
+                {menuAction(t('digital.photoView.viewExif'), 'info', () => setExifSheetVisible(true))}
+              </>
+            )}
+          </ScrollView>
+        </Modal>
+      )}
 
       <TagEditModal
         visible={tagModalVisible}
@@ -493,7 +532,7 @@ export default function PhotoViewScreen({ route, navigation }: any) {
         duration={3000}
       >{snack.msg}</Snackbar>
       {busy && (
-        <View style={styles.busyOverlay} pointerEvents="box-none">
+        <View style={styles.busyOverlay} pointerEvents="auto" onStartShouldSetResponder={() => true}>
           <ActivityIndicator size="large" color={colors.primary} />
         </View>
       )}
@@ -511,122 +550,32 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   headerRow: {
-    position: 'absolute',
-    top: 48,
-    right: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    zIndex: 10,
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    backgroundColor: 'rgba(0,0,0,0.72)',
   },
-  ctrlBtn: {
-    marginHorizontal: 4,
-    padding: 8,
-    backgroundColor: 'rgba(0,0,0,0.4)',
-    borderRadius: radius.sm,
+  iconButton: { width: 48, height: 48, alignItems: 'center', justifyContent: 'center' },
+  counter: { color: '#fff', fontSize: 15, fontVariant: ['tabular-nums'], letterSpacing: 0.7 },
+  toolbar: {
+    flexDirection: 'row', alignItems: 'stretch', justifyContent: 'space-around',
+    backgroundColor: 'rgba(0,0,0,0.76)', paddingTop: 4,
   },
-  footerContainer: {
-    width: '100%',
-    paddingBottom: 24,
+  tool: { flex: 1, minHeight: 54, alignItems: 'center', justifyContent: 'center', gap: 4 },
+  pendingDetails: { flex: 2, alignItems: 'center', justifyContent: 'center' },
+  retryDetails: { minHeight: 48, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 8, gap: 4 },
+  toolLabel: { color: '#fff', textAlign: 'center', fontSize: 12 },
+  activeLabel: { color: '#efb979' },
+  sheetAnchor: { justifyContent: 'flex-end' },
+  sheet: {
+    borderTopLeftRadius: 18, borderTopRightRadius: 18, backgroundColor: '#211f1d',
+    overflow: 'hidden', paddingBottom: 8,
   },
-  tagsOverlayBg: {
-    paddingHorizontal: spacing.lg,
-    paddingBottom: 16,
-    paddingTop: 24,
-    backgroundColor: 'rgba(0,0,0,0.5)',
-  },
-  tagsOverlayInner: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-    paddingBottom: 4,
-  },
-  tagChip: {
-    margin: 4,
-    backgroundColor: 'rgba(255,255,255,0.85)',
-  },
-  noteOverlayBg: {
-    paddingHorizontal: spacing.md,
-    paddingTop: 16,
-    paddingBottom: 8,
-    alignItems: 'center',
-    backgroundColor: 'rgba(0,0,0,0.55)',
-  },
-  noteOverlayInner: {
-    alignSelf: 'center',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    maxWidth: '90%',
-    backgroundColor: 'rgba(0,0,0,0.4)',
-  },
-  noteText: {
-    color: '#fff',
-    fontSize: 14,
-    lineHeight: 18,
-    textAlign: 'center',
-  },
-  digitalInfoBg: {
-    backgroundColor: 'rgba(0,0,0,0.6)',
-    paddingHorizontal: spacing.md,
-    paddingTop: 8,
-    paddingBottom: 8,
-  },
-  digitalInfoToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingVertical: 4,
-  },
-  digitalInfoToggleLabel: {
-    flex: 1,
-    color: '#fff',
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  digitalInfoBody: {
-    paddingTop: 6,
-    paddingBottom: 4,
-    gap: 4,
-  },
-  digitalInfoLine: {
-    color: 'rgba(255,255,255,0.92)',
-    fontSize: 12,
-    lineHeight: 16,
-  },
-  viewExifLink: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-    marginTop: 4,
-    alignSelf: 'flex-start',
-  },
-  viewExifLinkText: {
-    color: '#9bd6ff',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  albumChipsRow: {
-    marginTop: 8,
-  },
-  albumChipsTitle: {
-    color: 'rgba(255,255,255,0.7)',
-    fontSize: 11,
-    textTransform: 'uppercase',
-    marginBottom: 4,
-  },
-  albumChipsInner: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 4,
-  },
-  albumChip: {
-    margin: 2,
-    backgroundColor: 'rgba(255,255,255,0.18)',
-  },
-  albumChipText: {
-    color: '#fff',
-    fontSize: 11,
-  },
+  sheetHeader: { paddingLeft: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  sheetTitle: { fontSize: 18, fontWeight: '600', color: '#faf7f3' },
+  sheetBody: { paddingHorizontal: 12, paddingBottom: 4 },
+  menuRow: { flexDirection: 'row', alignItems: 'center', minHeight: 48, gap: 12, paddingVertical: 8 },
+  menuText: { flexShrink: 1, color: '#f4eee7', fontSize: 15 },
+  infoText: { fontSize: 15, color: '#f4eee7', paddingVertical: 5 },
+  tags: { fontSize: 13, color: '#efb979', paddingVertical: 6 },
   busyOverlay: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: 'rgba(0,0,0,0.35)',

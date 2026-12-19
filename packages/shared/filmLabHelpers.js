@@ -12,8 +12,7 @@
 
 'use strict';
 
-// Debug flag - set to true for detailed logging
-const DEBUG_LUT = false;
+const { sampleLUT3DFloat } = require('./render/sample-lut');
 
 // ============================================================================
 // 反转状态计算
@@ -126,86 +125,31 @@ function packLUT3DForWebGL(data, size) {
  * @returns {Object|null} 合并后的 LUT { size, data }
  */
 function buildCombinedLUT(lut1, lut2) {
-  const a = lut1;
-  const b = lut2;
-  const base = a || b;
-  if (!base || !base.data) return null;
-  
-  const size = base.size;
-  const total = size * size * size;
-  const out = new Float32Array(total * 3);
-  
-  const aData = a ? a.data : null;
-  const aInt = a ? (a.intensity ?? 1.0) : 0;
-  const bData = b ? b.data : null;
-  const bInt = b ? (b.intensity ?? 1.0) : 0;
-  
-  // 调试日志 - 验证输入 LUT 数据
-  if (DEBUG_LUT) {
-    console.log('[buildCombinedLUT] Input:', {
-      hasLut1: !!a, lut1Size: a?.size, lut1Intensity: a?.intensity,
-      hasLut2: !!b, lut2Size: b?.size, lut2Intensity: b?.intensity,
-      aInt, bInt, total
-    });
-    
-    // 关键调试：打印 aData 中 red 位置的值（验证 LUT 数据本身是否正确）
-    if (aData && size >= 17) {
-      const redIdx = (size - 1) * 3;  // r=size-1, g=0, b=0
-      console.log('[buildCombinedLUT] aData verification:', {
-        'aData[0..8]': [aData[0], aData[1], aData[2], aData[3], aData[4], aData[5], aData[6], aData[7], aData[8]],
-        'aData at red (r=max,g=0,b=0)': [aData[redIdx], aData[redIdx+1], aData[redIdx+2]],
-        'aData length': aData.length
-      });
+  const valid = [lut1, lut2].filter(lut =>
+    lut?.size >= 2 && lut.data?.length === 3 * lut.size ** 3
+  );
+  if (!valid.length) return null;
+  const active = valid.filter(lut => (lut.intensity ?? 1) > 0);
+  if (active.length === 1 && (active[0].intensity ?? 1) >= 1) {
+    return { size: active[0].size, data: active[0].data, intensity: 1 };
+  }
+
+  const size = Math.max(...(active.length ? active : valid).map(lut => lut.size));
+  const data = new Float32Array(size ** 3 * 3);
+  let offset = 0;
+  for (let b = 0; b < size; b++) {
+    for (let g = 0; g < size; g++) {
+      for (let r = 0; r < size; r++) {
+        let rgb = [r / (size - 1), g / (size - 1), b / (size - 1)];
+        for (const lut of active) {
+          rgb = sampleLUT3DFloat(rgb[0], rgb[1], rgb[2], lut, lut.intensity ?? 1);
+        }
+        data.set(rgb, offset);
+        offset += 3;
+      }
     }
   }
-  
-  for (let i = 0, j = 0; i < total; i++, j += 3) {
-    // 重建原始归一化 RGB 从索引
-    const rIdx = i % size;
-    const gIdx = Math.floor(i / size) % size;
-    const bIdx = Math.floor(i / (size * size));
-    const r0 = rIdx / (size - 1);
-    const g0 = gIdx / (size - 1);
-    const b0 = bIdx / (size - 1);
-    
-    let r = r0, g = g0, bb = b0;
-    
-    // 应用第一个 LUT
-    if (aData && aInt > 0) {
-      const ar = aData[j];
-      const ag = aData[j + 1];
-      const ab = aData[j + 2];
-      r = r * (1 - aInt) + ar * aInt;
-      g = g * (1 - aInt) + ag * aInt;
-      bb = bb * (1 - aInt) + ab * aInt;
-    }
-    
-    // 应用第二个 LUT
-    if (bData && bInt > 0) {
-      const br = bData[j];
-      const bg = bData[j + 1];
-      const bbb = bData[j + 2];
-      r = r * (1 - bInt) + br * bInt;
-      g = g * (1 - bInt) + bg * bInt;
-      bb = bb * (1 - bInt) + bbb * bInt;
-    }
-    
-    out[j] = r;
-    out[j + 1] = g;
-    out[j + 2] = bb;
-  }
-  
-  // 调试：验证输出数据的几个关键点
-  if (DEBUG_LUT) {
-    console.log('[buildCombinedLUT] Output sample:',
-      'black:', out[0].toFixed(3), out[1].toFixed(3), out[2].toFixed(3),
-      'white:', out[(total-1)*3].toFixed(3), out[(total-1)*3+1].toFixed(3), out[(total-1)*3+2].toFixed(3),
-      'mid:', out[Math.floor(total/2)*3].toFixed(3), out[Math.floor(total/2)*3+1].toFixed(3), out[Math.floor(total/2)*3+2].toFixed(3)
-    );
-  }
-  
-  // intensity 设为 1.0，因为强度已经在合并过程中被应用（烘焙）
-  return { size, data: out, intensity: 1.0 };
+  return { size, data, intensity: 1 };
 }
 
 /**

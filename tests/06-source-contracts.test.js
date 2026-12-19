@@ -162,6 +162,6 @@ describe('#6 contract — backup retention stays bounded', () => {
     // `film.db.backup-${stamp}`, which broke when DB_PATH pointed elsewhere.
     const src = readFile(path.join(ROOT, 'server/utils/run-all-migrations.js'));
     expect(src).not.toMatch(/['"`]film\.db\.backup-/);
-    expect(src).toMatch(/dbBaseName/);
+    expect(src).toContain("path.basename(dbPath) + '.backup-'");
   });
 });

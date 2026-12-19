@@ -30,6 +30,10 @@ interface ParamsStepProps {
   filmIso?: string;
   fixedLensInfo?: FixedLensInfo;
   onNext: (params: ShotParams) => void;
+  onChange: (params: ShotParams) => void;
+  onQuickSave: (params: ShotParams) => void;
+  initialParams: ShotParams | null;
+  saving: boolean;
 }
 
 const ParamsStep: React.FC<ParamsStepProps> = ({
@@ -38,10 +42,13 @@ const ParamsStep: React.FC<ParamsStepProps> = ({
   filmIso,
   fixedLensInfo,
   onNext,
+  onChange, onQuickSave, initialParams, saving,
 }) => {
-  const [count, setCount] = useState(1);
-  const [shutterSpeed, setShutterSpeed] = useState('1/125');
-  const [aperture, setAperture] = useState<number | null>(5.6);
+  const [count, setCount] = useState(initialParams?.count ?? 1);
+  const [shutterSpeed, setShutterSpeed] = useState(initialParams?.shutterSpeed ?? '1/125');
+  const [aperture, setAperture] = useState<number | null>(initialParams?.aperture ?? 5.6);
+
+  React.useEffect(() => { onChange({ count, shutterSpeed, aperture }); }, [count, shutterSpeed, aperture, onChange]);
 
   const handleNext = () => {
     onNext({ count, shutterSpeed, aperture });
@@ -149,6 +156,9 @@ const ParamsStep: React.FC<ParamsStepProps> = ({
         </ScrollView>
       </View>
 
+      <TouchableOpacity style={styles.nextButton} disabled={saving} onPress={() => onQuickSave({ count, shutterSpeed, aperture })}>
+        <Text style={styles.nextButtonText}>{saving ? 'Saving…' : 'Save now'}</Text>
+      </TouchableOpacity>
       <TouchableOpacity style={styles.nextButton} onPress={handleNext}>
         <Text style={styles.nextButtonText}>Next</Text>
       </TouchableOpacity>

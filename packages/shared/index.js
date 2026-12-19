@@ -244,6 +244,8 @@ module.exports = {
   hslToRgb: hsl.hslToRgb,
   
   /** 应用 HSL 调整到单个像素 */
+  applyHSLFloat: hsl.applyHSLFloat,
+  hslToRgbFloat: hsl.hslToRgbFloat,
   applyHSL: hsl.applyHSL,
   
   /** 批量应用 HSL 到像素数组 */
@@ -278,6 +280,7 @@ module.exports = {
   migrateParams: exportParams.migrateParams,
   
   /** 序列化导出参数 */
+  serializeCube: exportParams.serializeCube,
   serializeParams: exportParams.serializeParams,
   
   /** 反序列化导出参数 */
@@ -300,6 +303,8 @@ module.exports = {
   LUMINANCE_CONFIG: splitTone.LUMINANCE_CONFIG,
   
   /** 应用分离色调 */
+  applySplitToneFloat: splitTone.applySplitToneFloat,
+  prepareSplitToneFloat: splitTone.prepareSplitToneFloat,
   applySplitTone: splitTone.applySplitTone,
   
   /** 批量应用分离色调 */
@@ -333,6 +338,8 @@ module.exports = {
   
   /** 计算有效的反转状态 */
   getEffectiveInverted: helpers.getEffectiveInverted,
+  getExifOrientation: require('./exifOrientation').getExifOrientation,
+  storedJpegParts: require('./exifOrientation').storedJpegParts,
   
   /** 检查是否为正片模式 */
   isPositiveMode: helpers.isPositiveMode,
@@ -411,6 +418,7 @@ module.exports = {
 
   /** 顶点着色器 */
   VERTEX_SHADER: shaders.VERTEX_SHADER,
+  VERTEX_SHADER_GL2: shaders.VERTEX_SHADER_GL2,
 
   /** 着色器版本 */
   SHADER_VERSION: shaders.SHADER_VERSION,

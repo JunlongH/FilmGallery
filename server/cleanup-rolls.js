@@ -1,86 +1,57 @@
 #!/usr/bin/env node
-// cleanup-rolls.js
-// - Deletes DB roll rows whose upload folder is missing
-// - Deletes upload roll folders that have no DB roll
+// A missing folder does not establish that the roll or its assets are unused.
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const sqlite = require('sqlite3');
 
-const fs = require('fs');
-const path = require('path');
-const db = require('./db');
+async function main(args) {
+  const id = args.length === 2 && args[0] === '--delete-roll' && /^\d+$/.test(args[1]) ? Number(args[1]) : null;
+  if (args.length && (!Number.isSafeInteger(id) || id < 1)) {
+    throw new Error('Usage: node server/cleanup-rolls.js [--delete-roll ID]');
+  }
 
-const uploadsDir = path.join(__dirname, 'uploads');
-const rollsDir = path.join(uploadsDir, 'rolls');
-
-function listDiskRollFolders() {
-  if (!fs.existsSync(rollsDir)) return [];
-  return fs.readdirSync(rollsDir).filter(name => {
-    const p = path.join(rollsDir, name);
-    return fs.statSync(p).isDirectory();
+  const dataRoot = process.env.DATA_ROOT || process.env.USER_DATA || __dirname;
+  const dbPath = path.resolve(process.env.DB_PATH || path.join(dataRoot, 'film.db'));
+  const uploads = process.env.DATA_ROOT ? path.join(dataRoot, 'uploads') : process.env.UPLOADS_ROOT || path.join(dataRoot, 'uploads');
+  // OPEN_READONLY prevents a missing NAS mount from creating a new empty library.
+  const db = await new Promise((resolve, reject) => {
+    const connection = new sqlite.Database(dbPath, sqlite.OPEN_READONLY, err => err ? reject(err) : resolve(connection));
   });
-}
-
-function getDbRolls() {
-  return new Promise((resolve, reject) => {
-    db.all('SELECT id, title FROM rolls', [], (err, rows) => {
-      if (err) return reject(err);
-      resolve(rows || []);
-    });
-  });
-}
-
-function deleteRollFromDb(rollId) {
-  return new Promise((resolve, reject) => {
-    // delete photos then roll (photos should have FOREIGN KEY CASCADE if configured)
-    db.run('DELETE FROM photos WHERE roll_id = ?', [rollId], function(err) {
-      if (err) return reject(err);
-      db.run('DELETE FROM rolls WHERE id = ?', [rollId], function(err2) {
-        if (err2) return reject(err2);
-        resolve({ photosDeleted: this.changes });
-      });
-    });
-  });
-}
-
-function rimrafDir(dirPath) {
-  if (!fs.existsSync(dirPath)) return false;
-  // recursively delete
-  fs.rmSync(dirPath, { recursive: true, force: true });
-  return true;
-}
-
-async function run() {
+  const all = sql => new Promise((resolve, reject) => db.all(sql, (err, rows) => err ? reject(err) : resolve(rows)));
   try {
-    console.log('Starting rolls cleanup...');
-
-    const diskFolders = listDiskRollFolders();
-    console.log('Disk roll folders:', diskFolders.length);
-
-    const dbRolls = await getDbRolls();
-    const dbRollIds = dbRolls.map(r => String(r.id));
-    console.log('DB rolls:', dbRollIds.length);
-
-    // 1) Delete DB rolls whose folder is missing
-    const rollsMissingFolder = dbRollIds.filter(id => !diskFolders.includes(id));
-    console.log('DB rolls with missing folders:', rollsMissingFolder.length ? rollsMissingFolder.join(', ') : '(none)');
-    for (const id of rollsMissingFolder) {
-      console.log(`Deleting roll ${id} from DB (folder missing)`);
-      await deleteRollFromDb(id);
+    const columns = await all('PRAGMA table_info(rolls)');
+    const hasFolderName = columns.some(column => column.name === 'folderName');
+    const rolls = await all(`SELECT id, ${hasFolderName ? 'folderName' : 'NULL AS folderName'} FROM rolls ORDER BY id`);
+    if (id === null) {
+      const dir = path.join(uploads, 'rolls');
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const disk = new Set(entries.filter(entry => entry.isDirectory() || entry.isSymbolicLink()).map(entry => entry.name));
+      const folders = new Set(rolls.map(roll => roll.folderName || String(roll.id)));
+      const missing = rolls.filter(roll => !disk.has(roll.folderName || String(roll.id))).map(roll => roll.id);
+      console.log(JSON.stringify({ database: dbPath, rollsDirectory: dir, missingFolderRollIds: missing,
+        foldersWithoutMatchingRoll: [...disk].filter(name => !folders.has(name)).sort() }, null, 2));
+      return;
     }
-
-    // 2) Remove disk folders that have no DB roll
-    const orphanDiskFolders = diskFolders.filter(f => !dbRollIds.includes(f));
-    console.log('Disk folders without DB roll:', orphanDiskFolders.length ? orphanDiskFolders.join(', ') : '(none)');
-    for (const f of orphanDiskFolders) {
-      const dir = path.join(rollsDir, f);
-      console.log(`Removing orphan folder ${dir}`);
-      rimrafDir(dir);
+    if (!rolls.some(roll => roll.id === id)) {
+      console.log(JSON.stringify({ deleted: 0 }));
+      return;
     }
+  } finally {
+    await new Promise((resolve, reject) => db.close(err => err ? reject(err) : resolve()));
+  }
 
-    console.log('Cleanup finished.');
-    process.exit(0);
-  } catch (err) {
-    console.error('Cleanup error:', err);
-    process.exit(2);
+  // Use the same transactional deletion and shared-file checks as the app.
+  // Refuse to follow a writable-path fallback to another database.
+  if (path.resolve(require('./config/db-config').getDbPath()) !== dbPath) throw new Error('Configured write database does not match the inspected library');
+  const writer = require('./db');
+  try {
+    console.log(JSON.stringify(await require('./services/roll-service').deleteRoll(id)));
+  } finally {
+    await new Promise((resolve, reject) => writer.close(err => err ? reject(err) : resolve()));
   }
 }
 
-if (require.main === module) run();
+if (require.main === module) main(process.argv.slice(2)).catch(error => {
+  console.error(error.message);
+  process.exitCode = 2;
+});

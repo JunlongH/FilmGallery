@@ -77,13 +77,13 @@ describe('Phase Q.4 — x 快捷键过滤输入框', () => {
 });
 
 describe('Phase Q.5 — renderOriginal 依赖补 rotationOffset', () => {
-  test('renderOriginal effect 依赖数组含 rotationOffset', () => {
+  test('原图对比随显示几何、EXIF 旋转和已提交裁剪更新', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
-    // 提取 renderOriginal effect 的依赖数组
-    const match = src.match(/renderOriginal\(\);[\s\S]*?\},\s*\[([^\]]+)\]/);
-    expect(match).not.toBeNull();
-    const deps = match[1];
-    expect(deps).toContain('rotationOffset');
+    const geometry = src.match(/const geometry = React\.useMemo\([\s\S]*?\},\s*\[([^\]]+)\]/);
+    expect(geometry[1]).toContain('rotationOffset');
+    const compare = src.match(/const canvas = origCanvasRef.current;[\s\S]*?drawScanRegion\(canvas, image, geometry, crop\);\s*\},\s*\[([^\]]+)\]/);
+    expect(compare[1]).toContain('geometry');
+    expect(compare[1]).toContain('committedCrop');
   });
 });
 
@@ -109,10 +109,12 @@ describe('Phase Q.6 — resolveFilmCurveParams SSOT', () => {
     expect(body).toContain('filmCurveShoulder:');
   });
 
-  test('downloadClientJPEG GPU 路径使用 resolveFilmCurveParams', () => {
+  test('downloads reuse the complete output recipe', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
-    // 应有 const filmCurveParams = resolveFilmCurveParams();
-    expect(src).toMatch(/const\s+filmCurveParams\s*=\s*resolveFilmCurveParams\(\)/);
+    const start = src.indexOf('const handleDownload');
+    const download = src.slice(start, src.indexOf('const triggerBlobDownload', start));
+    expect(download).toMatch(/const params = buildOutputParams\(\)/);
+    expect(download).toContain('smartRenderPositive(photoId, params, { format, sourceType })');
   });
 });
 
@@ -129,7 +131,7 @@ describe('Phase Q.7 — buildRenderCoreParams SSOT', () => {
     // 应有 getRenderCore callback（ref + params key 缓存）
     expect(src).toMatch(/getRenderCore\s*=\s*React\.useCallback/);
     expect(src).toMatch(/renderCoreRef/);
-    expect(src).toMatch(/stableSerializeParams/);
+    expect(src).toContain('builder !== buildRenderCoreParams');
   });
 });
 

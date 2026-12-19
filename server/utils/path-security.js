@@ -50,19 +50,23 @@ const getAllowedPaths = () => {
   const uploadsRoot = process.env.UPLOADS_ROOT ||
     (process.env.DATA_ROOT ? path.join(process.env.DATA_ROOT, 'uploads') : '/app/uploads');
 
+  const libraryRoots = process.env.SERVER_MODE === 'nas' && process.env.DATA_ROOT
+    ? [path.join(process.env.DATA_ROOT, 'exports'), uploadsRoot]
+    : [uploadsRoot];
+
   if (isOpenMode()) {
     const roots = process.platform === 'win32' ? ['C:\\', 'D:\\', 'E:\\'] : ['/'];
-    return [...new Set([uploadsRoot, ...roots])];
+    return [...new Set([...libraryRoots, ...roots])];
   }
 
   if (isAllMountedMode()) {
     const mounted = getMountedPaths();
-    return [...new Set([uploadsRoot, ...mounted])];
+    return [...new Set([...libraryRoots, ...mounted])];
   }
 
   const envPaths = process.env.ALLOWED_BROWSE_PATHS || '';
   const configuredPaths = envPaths.split(',').map(p => p.trim()).filter(p => p.length > 0);
-  const allPaths = [uploadsRoot, ...configuredPaths];
+  const allPaths = [...new Set([...libraryRoots, ...configuredPaths])];
 
   return allPaths.filter(p => {
     try {
@@ -83,34 +87,66 @@ const isPathBlocked = (targetPath) => {
   );
 };
 
-// True if the path is within an allowed root (and not blocked).
-const isPathAllowed = (targetPath) => {
-  if (!targetPath || typeof targetPath !== 'string') return false;
-  if (isPathBlocked(targetPath)) return false;
-  if (isOpenMode()) return true;
+function canonicalPath(target) {
+  const missing = [];
+  let current = path.resolve(target);
+  for (;;) {
+    try {
+      fs.lstatSync(current);
+      return path.join(fs.realpathSync(current), ...missing.reverse());
+    } catch (error) {
+      if (error.code !== 'ENOENT' || fs.lstatSync(current, { throwIfNoEntry: false })) throw error;
+      const parent = path.dirname(current);
+      if (parent === current) throw error;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
 
-  const allowedPaths = getAllowedPaths();
-  const normalizedTarget = path.normalize(targetPath);
+function isWithin(root, target) {
+  const rel = path.relative(root, target);
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
 
-  return allowedPaths.some(allowed => {
-    const normalizedAllowed = path.normalize(allowed);
-    return normalizedTarget === normalizedAllowed ||
-      normalizedTarget.startsWith(normalizedAllowed + path.sep);
-  });
-};
-
-/**
- * Verify that a resolved path stays confined within `root`.
- * Prevents traversal via ".." or absolute/symlink escapes.
- * @returns {boolean} true if the resolved target is inside root.
- */
-const isPathConfined = (root, targetPath) => {
+function isPathConfined(root, targetPath) {
   if (!root || !targetPath || typeof targetPath !== 'string') return false;
-  const resolvedRoot = fs.realpathSync && fs.existsSync(root) ? safeRealpath(root) : path.resolve(root);
-  const resolvedTarget = path.resolve(root, targetPath);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-};
+  try {
+    const target = path.resolve(root, targetPath);
+    return isWithin(path.resolve(root), target) && isWithin(canonicalPath(root), canonicalPath(target));
+  } catch {
+    return false;
+  }
+}
+
+function isPathAllowed(targetPath) {
+  if (typeof targetPath !== 'string' || !path.isAbsolute(targetPath) || isPathBlocked(targetPath)) return false;
+  try {
+    if (isPathBlocked(canonicalPath(targetPath))) return false;
+    return isOpenMode() || getAllowedPaths().some(root => isPathConfined(root, targetPath));
+  } catch {
+    return false;
+  }
+}
+
+// Keep desktop exports outside managed library files, including directory aliases.
+function isRenderExportPath(target) {
+  if (!isPathAllowed(target)) return false;
+  const data = process.env.DATA_ROOT;
+  const uploads = process.env.UPLOADS_ROOT || (data ? path.join(data, 'uploads') : '/app/uploads');
+  try {
+    const realTarget = canonicalPath(target);
+    if (isWithin(path.resolve(uploads), path.resolve(target)) || isWithin(canonicalPath(uploads), realTarget)) return false;
+    if (!data) return true;
+    const exportRoot = path.join(data, 'exports');
+    const realData = canonicalPath(data);
+    const realExports = path.join(realData, 'exports');
+    const withinData = isWithin(path.resolve(data), path.resolve(target)) || isWithin(realData, realTarget);
+    return !withinData || (isWithin(realExports, realTarget) && isPathConfined(exportRoot, target));
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Safe unlink — the only sanctioned way to delete a file by DB-derived path.
@@ -144,7 +180,7 @@ async function safeUnlink(rootDir, relPath, opts = {}) {
     }
     return { deleted: false, reason: 'unconfined' };
   }
-  const fullPath = path.join(rootDir, relPath);
+  const fullPath = path.resolve(rootDir, relPath);
   try {
     await fs.promises.unlink(fullPath);
     return { deleted: true };
@@ -157,20 +193,12 @@ async function safeUnlink(rootDir, relPath, opts = {}) {
   }
 }
 
-// realpathSync that never throws (falls back to resolve)
-function safeRealpath(p) {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
-
 module.exports = {
   BLOCKED_PATHS,
   isPathBlocked,
   isPathAllowed,
   isPathConfined,
+  isRenderExportPath,
   safeUnlink,
   getAllowedPaths,
   isOpenMode,

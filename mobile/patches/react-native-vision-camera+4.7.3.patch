@@ -1,0 +1,73 @@
+diff --git a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt
+index 0386478..a5d2f81 100644
+--- a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt
++++ b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt
+@@ -25,8 +25,8 @@
+   private val executor = CameraQueues.cameraExecutor
+   private val coroutineScope = CoroutineScope(executor.asCoroutineDispatcher())
+   private val cameraManager = reactContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+-  private var cameraProvider: ProcessCameraProvider? = null
+-  private var extensionsManager: ExtensionsManager? = null
++  @Volatile private var managers: Pair<ProcessCameraProvider, ExtensionsManager>? = null
++  private var invalidated = false
+ 
+   private val callback = object : CameraManager.AvailabilityCallback() {
+     private var deviceIds = cameraManager.cameraIdList.toMutableList()
+@@ -64,9 +64,11 @@
+     coroutineScope.launch {
+       try {
+         Log.i(TAG, "Initializing ProcessCameraProvider...")
+-        cameraProvider = ProcessCameraProvider.getInstance(reactContext).await(executor)
++        val cameraProvider = ProcessCameraProvider.getInstance(reactContext).await(executor)
+         Log.i(TAG, "Initializing ExtensionsManager...")
+-        extensionsManager = ExtensionsManager.getInstanceAsync(reactContext, cameraProvider!!).await(executor)
++        val extensionsManager = ExtensionsManager.getInstanceAsync(reactContext, cameraProvider).await(executor)
++        managers = Pair(cameraProvider, extensionsManager)
++        sendAvailableDevicesChangedEvent()
+         Log.i(TAG, "Successfully initialized!")
+       } catch (error: Throwable) {
+         Log.e(TAG, "Failed to initialize ProcessCameraProvider/ExtensionsManager! Error: ${error.message}", error)
+@@ -81,15 +83,15 @@
+     sendAvailableDevicesChangedEvent()
+   }
+ 
+-  override fun invalidate() {
++  @Synchronized override fun invalidate() {
++    invalidated = true
+     cameraManager.unregisterAvailabilityCallback(callback)
+     super.invalidate()
+   }
+ 
+   private fun getDevicesJson(): ReadableArray {
+     val devices = Arguments.createArray()
+-    val cameraProvider = cameraProvider ?: return devices
+-    val extensionsManager = extensionsManager ?: return devices
++    val (cameraProvider, extensionsManager) = managers ?: return devices
+ 
+     cameraProvider.availableCameraInfos.forEach { cameraInfo ->
+       val device = CameraDeviceDetails(cameraInfo, extensionsManager)
+@@ -98,7 +100,8 @@
+     return devices
+   }
+ 
+-  fun sendAvailableDevicesChangedEvent() {
++  @Synchronized fun sendAvailableDevicesChangedEvent() {
++    if (invalidated || managers == null || !reactContext.hasActiveReactInstance()) return
+     val eventEmitter = reactContext.getJSModule(RCTDeviceEventEmitter::class.java)
+     val devices = getDevicesJson()
+     eventEmitter.emit("CameraDevicesChanged", devices)
+@@ -114,10 +117,11 @@
+     )
+   }
+ 
+-  // Required for NativeEventEmitter, this is just a dummy implementation:
+-  @Suppress("unused", "UNUSED_PARAMETER")
++  @Suppress("unused")
+   @ReactMethod
+-  fun addListener(eventName: String) {}
++  fun addListener(eventName: String) {
++    if (eventName == "CameraDevicesChanged") sendAvailableDevicesChangedEvent()
++  }
+ 
+   @Suppress("unused", "UNUSED_PARAMETER")
+   @ReactMethod

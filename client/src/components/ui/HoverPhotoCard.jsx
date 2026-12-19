@@ -60,10 +60,9 @@ export function HoverPhotoCard({
   return (
     <div
       onClick={onPress}
-      className="group cursor-pointer overflow-hidden rounded-lg transition-all duration-200 hover:shadow-lg hover:scale-[1.02] bg-white dark:bg-zinc-800"
+      className={`group cursor-pointer overflow-hidden rounded-lg transition-shadow duration-200 hover:shadow-lg bg-white dark:bg-zinc-800 ${aspectRatio === 'auto' ? 'h-full' : ''}`}
     >
-      {/* Use padding-bottom trick for reliable aspect ratio */}
-      <div className="relative w-full" style={{ paddingBottom: aspectRatio === '1/1' ? '100%' : '75%' }}>
+      <div className="relative w-full" style={aspectRatio === 'auto' ? { height: '100%' } : { aspectRatio }}>
         <div className="absolute inset-0">
           {url ? (
             <img
@@ -73,12 +72,12 @@ export function HoverPhotoCard({
               style={{
                 width: '100%',
                 height: '100%',
-                objectFit: 'cover',
+                objectFit: aspectRatio === 'auto' ? 'contain' : 'cover',
                 objectPosition: 'center',
                 opacity: loaded ? 1 : 0,
                 transition: 'opacity 0.3s ease, transform 0.5s ease',
               }}
-              className="group-hover:scale-105"
+              className={aspectRatio === 'auto' ? undefined : 'group-hover:scale-105'}
             />
           ) : (
             <div className="w-full h-full flex items-center justify-center bg-zinc-100 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500">

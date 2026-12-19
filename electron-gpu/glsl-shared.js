@@ -41,7 +41,7 @@ const GLSL_FILM_CURVE = shaders.filmCurve.FILM_CURVE_GLSL;
  * @returns {string} Complete GLSL fragment shader source
  */
 function buildFragmentShader(isGL2) {
-  return shaders.buildFragmentShader({ isGL2, useCompositeCurve: true });
+  return shaders.buildFragmentShader({ isGL2, precision: 'highp', useCompositeCurve: true });
 }
 
 /**

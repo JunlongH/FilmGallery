@@ -1,4 +1,7 @@
 const express = require('express');
+const { captureDateSql } = require('../utils/capture-time');
+const { METADATA_JOINS, countMetadata } = require('../utils/photo-metadata-sql');
+const { costLedger, currencyCode, displayedCurrency } = require('../services/film/cost-ledger');
 const router = express.Router();
 const { allAsync, getAsync } = require('../utils/db-helpers');
 
@@ -16,20 +19,11 @@ router.get('/summary', async (req, res, next) => {
     const sql = `
       SELECT 
         (SELECT COUNT(*) FROM rolls) as total_rolls,
-        (SELECT COUNT(*) FROM photos p WHERE p.roll_id IN (SELECT id FROM rolls)${photoCondition}) as total_photos,
-        (SELECT COUNT(*) FROM photos p WHERE p.source_type = 'digital') as total_digital_photos,
+        (SELECT COUNT(*) FROM photos p WHERE p.deleted_at IS NULL AND p.roll_id IN (SELECT id FROM rolls)${photoCondition}) as total_photos,
+        (SELECT COUNT(*) FROM photos p WHERE p.source_type = 'digital' AND p.deleted_at IS NULL) as total_digital_photos,
         (SELECT COUNT(*) FROM film_items WHERE deleted_at IS NULL AND status = 'in_stock') as inventory_in_stock,
         (SELECT COUNT(*) FROM film_items WHERE deleted_at IS NULL) as inventory_total,
-        (
-          -- Inventory Purchase
-          (SELECT COALESCE(SUM(purchase_price + COALESCE(purchase_shipping_share, 0)), 0) FROM film_items WHERE deleted_at IS NULL)
-          +
-          -- Inventory Develop
-          (SELECT COALESCE(SUM(develop_price + COALESCE(develop_shipping, 0)), 0) FROM film_items WHERE deleted_at IS NULL)
-          +
-          -- Legacy Rolls (not linked to inventory)
-          (SELECT COALESCE(SUM(purchase_cost + develop_cost), 0) FROM rolls WHERE film_item_id IS NULL)
-        ) as total_cost
+        (${costLedger} SELECT COALESCE(SUM(purchase + develop), 0) FROM costs WHERE ${displayedCurrency('currency')}) AS total_cost
     `;
     const row = await getAsync(sql);
     res.json(row);
@@ -50,61 +44,9 @@ router.get('/gear', async (req, res, next) => {
         ? "p.source_type = 'digital'"
         : '1=1';
 
-    // Camera statistics - count photos per camera
-    // Priority: photo.camera > roll.camera (equipment or text)
-    const sqlCameras = `
-      SELECT camera_name as name, COUNT(*) as count FROM (
-        SELECT COALESCE(
-          (SELECT brand || ' ' || model FROM equip_cameras WHERE id = p.camera_equip_id),
-          p.camera,
-          (SELECT brand || ' ' || model FROM equip_cameras WHERE id = r.camera_equip_id),
-          r.camera
-        ) as camera_name
-        FROM photos p
-        LEFT JOIN rolls r ON p.roll_id = r.id
-        WHERE ${sourceTypeCondition}
-      ) 
-      WHERE camera_name IS NOT NULL AND camera_name != '' AND camera_name NOT IN ('-', '--', '—')
-      GROUP BY camera_name
-    `;
-
-    // Lens statistics - count photos per lens
-    // For fixed-lens cameras: always use camera's built-in lens description (ignore lens_equip_id)
-    // For interchangeable lens cameras: use lens_equip_id or text
-    const sqlLenses = `
-      SELECT lens_name as name, COUNT(*) as count FROM (
-        SELECT 
-          CASE 
-            -- Check if roll's camera is a fixed-lens camera
-            WHEN EXISTS (
-              SELECT 1 FROM equip_cameras c 
-              WHERE c.id = COALESCE(p.camera_equip_id, r.camera_equip_id) 
-              AND c.has_fixed_lens = 1
-            ) THEN (
-              -- Fixed lens camera: build full description from camera data
-              SELECT 
-                c.brand || ' ' || c.model || ' ' || 
-                CAST(CAST(c.fixed_lens_focal_length AS INTEGER) AS TEXT) || 'mm f/' || 
-                c.fixed_lens_max_aperture
-              FROM equip_cameras c 
-              WHERE c.id = COALESCE(p.camera_equip_id, r.camera_equip_id)
-            )
-            ELSE COALESCE(
-              -- Photo's own lens
-              (SELECT name FROM equip_lenses WHERE id = p.lens_equip_id),
-              p.lens,
-              -- Roll's lens
-              (SELECT name FROM equip_lenses WHERE id = r.lens_equip_id),
-              r.lens
-            )
-          END as lens_name
-        FROM photos p
-        LEFT JOIN rolls r ON p.roll_id = r.id
-        WHERE ${sourceTypeCondition}
-      )
-      WHERE lens_name IS NOT NULL AND lens_name != '' AND lens_name NOT IN ('-', '--', '—')
-      GROUP BY lens_name
-    `;
+    const where = `p.deleted_at IS NULL AND ${sourceTypeCondition}`;
+    const sqlCameras = countMetadata('camera', where, 'name', 'LIMIT 10');
+    const sqlLenses = countMetadata('lens', where, 'name', 'LIMIT 10');
 
     // Film statistics - count photos per film stock
     const sqlFilms = `
@@ -112,8 +54,9 @@ router.get('/gear', async (req, res, next) => {
       FROM photos p
       LEFT JOIN rolls r ON p.roll_id = r.id
       JOIN films f ON r.filmId = f.id
-      WHERE ${sourceTypeCondition}
+      WHERE ${where}
       GROUP BY f.name
+      ORDER BY count DESC, f.name ASC LIMIT 10
     `;
 
     const [cameras, lenses, films] = await Promise.all([
@@ -124,38 +67,7 @@ router.get('/gear', async (req, res, next) => {
       mode === 'digital' ? Promise.resolve([]) : allAsync(sqlFilms)
     ]);
 
-    // Normalize lens name for deduplication
-    // Handles: "35.0mm" → "35mm", "f/3.50" → "f/3.5"
-    const normalizeLensName = (name) => {
-      if (!name) return '';
-      return name
-        // Normalize decimal focal lengths: 35.0mm → 35mm
-        .replace(/(\d+)\.0+mm/g, '$1mm')
-        // Normalize decimal apertures: f/3.50 → f/3.5
-        .replace(/f\/(\d+)\.0+$/g, 'f/$1')
-        // Trim extra spaces
-        .replace(/\s+/g, ' ')
-        .trim();
-    };
-
-    // Merge duplicates with normalization for lenses
-    const merge = (arr, normalize = false) => {
-      const map = {};
-      arr.forEach(item => {
-        if (!item.name) return;
-        const key = normalize ? normalizeLensName(item.name) : item.name;
-        map[key] = (map[key] || 0) + item.count;
-      });
-      return Object.entries(map)
-        .map(([name, count]) => ({ name, count }))
-        .sort((a, b) => b.count - a.count);
-    };
-
-    res.json({
-      cameras: merge(cameras).slice(0, 10),
-      lenses: merge(lenses, true).slice(0, 10),
-      films: films.sort((a, b) => b.count - a.count).slice(0, 10)
-    });
+    res.json({ cameras, lenses, films });
   } catch (err) {
     next(err);
   }
@@ -181,108 +93,19 @@ router.get('/activity', async (req, res, next) => {
 // GET /api/stats/costs
 router.get('/costs', async (req, res, next) => {
   try {
-    const summary = `
-      SELECT 
-        (
-          (SELECT COALESCE(SUM(purchase_price + COALESCE(purchase_shipping_share, 0)), 0) FROM film_items WHERE deleted_at IS NULL)
-          +
-          (SELECT COALESCE(SUM(purchase_cost), 0) FROM rolls WHERE film_item_id IS NULL)
-        ) as total_purchase,
-        (
-          (SELECT COALESCE(SUM(develop_price + COALESCE(develop_shipping, 0)), 0) FROM film_items WHERE deleted_at IS NULL)
-          +
-          (SELECT COALESCE(SUM(develop_cost), 0) FROM rolls WHERE film_item_id IS NULL)
-        ) as total_develop,
-        0 as avg_purchase,
-        0 as avg_develop,
-        (SELECT COUNT(*) FROM rolls) as roll_count
-    `;
-    
-    const monthly = `
-      WITH monthly_data AS (
-        SELECT 
-          strftime('%Y-%m', COALESCE(purchase_date, created_at)) as month,
-          SUM(purchase_price + COALESCE(purchase_shipping_share, 0)) as purchase,
-          0 as develop
-        FROM film_items
-        WHERE deleted_at IS NULL
-        GROUP BY month
-
-        UNION ALL
-
-        SELECT 
-          strftime('%Y-%m', develop_date) as month,
-          0 as purchase,
-          SUM(develop_price + COALESCE(develop_shipping, 0)) as develop
-        FROM film_items
-        WHERE deleted_at IS NULL AND develop_date IS NOT NULL
-        GROUP BY month
-
-        UNION ALL
-
-        SELECT 
-          strftime('%Y-%m', start_date) as month,
-          SUM(purchase_cost) as purchase,
-          SUM(develop_cost) as develop
-        FROM rolls
-        WHERE film_item_id IS NULL AND start_date IS NOT NULL
-        GROUP BY month
-      )
-      SELECT 
-        month,
-        SUM(purchase) as purchase,
-        SUM(develop) as develop
-      FROM monthly_data
-      WHERE month IS NOT NULL
-      GROUP BY month
-      ORDER BY month ASC
-    `;
-    
-    const byFilm = `
-      WITH film_costs AS (
-        SELECT 
-          f.name,
-          COUNT(*) as count,
-          SUM(fi.purchase_price + COALESCE(fi.purchase_shipping_share, 0)) as purchase,
-          SUM(fi.develop_price + COALESCE(fi.develop_shipping, 0)) as develop
-        FROM film_items fi
-        JOIN films f ON fi.film_id = f.id
-        WHERE fi.deleted_at IS NULL
-        GROUP BY f.name
-
-        UNION ALL
-
-        SELECT 
-          f.name,
-          COUNT(*) as count,
-          SUM(r.purchase_cost) as purchase,
-          SUM(r.develop_cost) as develop
-        FROM rolls r
-        JOIN films f ON r.filmId = f.id
-        WHERE r.film_item_id IS NULL
-        GROUP BY f.name
-      )
-      SELECT 
-        name,
-        SUM(count) as rolls,
-        SUM(purchase) as purchase,
-        SUM(develop) as develop
-      FROM film_costs
-      GROUP BY name
-      ORDER BY purchase DESC
-    `;
-
-    const [summaryRow, monthlyRows, filmRows] = await Promise.all([
-      getAsync(summary),
-      allAsync(monthly),
-      allAsync(byFilm)
+    const home = displayedCurrency('currency');
+    const [summary, monthly, byFilm, byCurrency] = await Promise.all([
+      getAsync(`${costLedger} SELECT COALESCE(SUM(purchase), 0) AS total_purchase,
+        COALESCE(SUM(develop), 0) AS total_develop, 0 AS avg_purchase, 0 AS avg_develop,
+        (SELECT COUNT(*) FROM rolls) AS roll_count FROM costs WHERE ${home}`),
+      allAsync(`${costLedger} SELECT month, SUM(purchase) AS purchase, SUM(develop) AS develop
+        FROM costs WHERE ${home} AND month IS NOT NULL GROUP BY month ORDER BY month`),
+      allAsync(`${costLedger} SELECT f.name, COUNT(DISTINCT entity) AS rolls, SUM(purchase) AS purchase, SUM(develop) AS develop
+        FROM costs JOIN films f ON f.id = costs.film_id WHERE ${home} GROUP BY f.name ORDER BY purchase DESC`),
+      allAsync(`${costLedger} SELECT currency, SUM(purchase) AS purchase, SUM(develop) AS develop
+        FROM costs GROUP BY currency ORDER BY currency`),
     ]);
-
-    res.json({
-      summary: summaryRow,
-      monthly: monthlyRows,
-      byFilm: filmRows
-    });
+    res.json({ summary, monthly, byFilm, byCurrency });
   } catch (err) {
     next(err);
   }
@@ -291,10 +114,12 @@ router.get('/costs', async (req, res, next) => {
 // GET /api/stats/ratings
 router.get('/ratings', async (req, res, next) => {
   try {
+    const { clause } = require('../../packages/shared/photographyMode').buildSourceTypeClause(req.query.mode);
+    const modeFilter = clause ? `AND ${clause}` : '';
     const distribution = `
       SELECT rating, COUNT(*) as count
-      FROM photos
-      WHERE rating IS NOT NULL AND rating > 0
+      FROM photos p
+      WHERE p.deleted_at IS NULL AND rating IS NOT NULL AND rating > 0 ${modeFilter}
       GROUP BY rating
       ORDER BY rating ASC
     `;
@@ -304,8 +129,8 @@ router.get('/ratings', async (req, res, next) => {
         strftime('%Y-%m', taken_at) as month,
         AVG(rating) as avg_rating,
         COUNT(*) as count
-      FROM photos
-      WHERE taken_at IS NOT NULL AND rating IS NOT NULL AND rating > 0
+      FROM photos p
+      WHERE p.deleted_at IS NULL AND taken_at IS NOT NULL AND rating IS NOT NULL AND rating > 0 ${modeFilter}
       GROUP BY month
       ORDER BY month ASC
     `;
@@ -315,8 +140,8 @@ router.get('/ratings', async (req, res, next) => {
         camera,
         AVG(rating) as avg_rating,
         COUNT(*) as count
-      FROM photos
-      WHERE camera IS NOT NULL AND camera != '' AND rating IS NOT NULL AND rating > 0
+      FROM photos p
+      WHERE p.deleted_at IS NULL AND camera IS NOT NULL AND camera != '' AND rating IS NOT NULL AND rating > 0 ${modeFilter}
       GROUP BY camera
       ORDER BY avg_rating DESC
       LIMIT 10
@@ -359,7 +184,7 @@ router.get('/locations', async (req, res, next) => {
           p.roll_id as roll_id
         FROM photos p
         JOIN locations l ON p.location_id = l.id
-        WHERE p.location_id IS NOT NULL AND l.city_name IS NOT NULL AND l.city_name != ''
+        WHERE p.deleted_at IS NULL AND p.location_id IS NOT NULL AND l.city_name IS NOT NULL AND l.city_name != ''
         ${modeFilter}
 
         UNION ALL
@@ -371,7 +196,7 @@ router.get('/locations', async (req, res, next) => {
           p.id as photo_id,
           p.roll_id as roll_id
         FROM photos p
-        WHERE p.city IS NOT NULL AND p.city != ''
+        WHERE p.deleted_at IS NULL AND p.city IS NOT NULL AND p.city != ''
           ${modeFilter}
           AND (p.location_id IS NULL OR NOT EXISTS (
             SELECT 1 FROM locations l
@@ -401,12 +226,14 @@ router.get('/locations', async (req, res, next) => {
 // GET /api/stats/temporal
 router.get('/temporal', async (req, res, next) => {
   try {
+    const { clause } = require('../../packages/shared/photographyMode').buildSourceTypeClause(req.query.mode);
+    const modeFilter = clause ? `AND ${clause}` : '';
     const dayOfWeek = `
       SELECT 
         CAST(strftime('%w', taken_at) AS INTEGER) as day,
         COUNT(*) as count
-      FROM photos
-      WHERE taken_at IS NOT NULL
+      FROM photos p
+      WHERE p.deleted_at IS NULL AND taken_at IS NOT NULL ${modeFilter}
       GROUP BY day
       ORDER BY day ASC
     `;
@@ -415,8 +242,8 @@ router.get('/temporal', async (req, res, next) => {
       SELECT 
         CAST(strftime('%H', taken_at) AS INTEGER) as hour,
         COUNT(*) as count
-      FROM photos
-      WHERE taken_at IS NOT NULL
+      FROM photos p
+      WHERE p.deleted_at IS NULL AND taken_at IS NOT NULL ${modeFilter}
       GROUP BY hour
       ORDER BY hour ASC
     `;
@@ -442,23 +269,13 @@ router.get('/themes', async (req, res, next) => {
   try {
     const { buildSourceTypeClause } = require('../../packages/shared/photographyMode');
     const { clause } = buildSourceTypeClause(req.query.mode);
-    const sql = clause ? `
+    const sql = `
       SELECT
         t.name,
         COUNT(p.id) as photo_count
       FROM tags t
       LEFT JOIN photo_tags pt ON t.id = pt.tag_id
-      LEFT JOIN photos p ON p.id = pt.photo_id AND ${clause}
-      GROUP BY t.id
-      HAVING photo_count > 0
-      ORDER BY photo_count DESC
-      LIMIT 15
-    ` : `
-      SELECT
-        t.name,
-        COUNT(pt.photo_id) as photo_count
-      FROM tags t
-      LEFT JOIN photo_tags pt ON t.id = pt.tag_id
+      LEFT JOIN photos p ON p.id = pt.photo_id AND p.deleted_at IS NULL ${clause ? `AND ${clause}` : ''}
       GROUP BY t.id
       HAVING photo_count > 0
       ORDER BY photo_count DESC
@@ -477,7 +294,8 @@ router.get('/inventory', async (req, res, next) => {
   try {
     const sqlValue = `
       SELECT 
-        SUM(purchase_price + COALESCE(purchase_shipping_share, 0)) as total_value,
+        COALESCE(SUM(CASE WHEN ${displayedCurrency(currencyCode('purchase_currency'))} THEN
+          COALESCE(purchase_price, 0) + COALESCE(purchase_shipping_share, 0) END), 0) as total_value,
         COUNT(*) as total_count
       FROM film_items 
       WHERE status = 'in_stock' AND deleted_at IS NULL
@@ -495,23 +313,27 @@ router.get('/inventory', async (req, res, next) => {
     `;
 
     const sqlChannel = `
-      SELECT purchase_channel, COUNT(*) as count, SUM(purchase_price) as total_spend
+      SELECT purchase_channel, COUNT(*) as count, COALESCE(SUM(CASE WHEN ${displayedCurrency(currencyCode('purchase_currency'))}
+        THEN COALESCE(purchase_price, 0) + COALESCE(purchase_shipping_share, 0) END), 0) as total_spend
       FROM film_items
       WHERE deleted_at IS NULL
       GROUP BY purchase_channel
       ORDER BY total_spend DESC
     `;
 
-    const [valueRow, expiringRows, channelRows] = await Promise.all([
+    const [valueRow, expiringRows, channelRows, byCurrency] = await Promise.all([
       getAsync(sqlValue),
       allAsync(sqlExpiring),
-      allAsync(sqlChannel)
+      allAsync(sqlChannel),
+      allAsync(`SELECT ${currencyCode('purchase_currency')} AS currency,
+        SUM(COALESCE(purchase_price, 0) + COALESCE(purchase_shipping_share, 0)) AS total_value
+        FROM film_items WHERE status = 'in_stock' AND deleted_at IS NULL GROUP BY currency ORDER BY currency`)
     ]);
 
     res.json({
       value: valueRow,
       expiring: expiringRows,
-      channels: channelRows
+      channels: channelRows, byCurrency
     });
   } catch (err) {
     next(err);
@@ -522,18 +344,7 @@ router.get('/inventory', async (req, res, next) => {
 
 router.get('/digital/cameras', async (req, res, next) => {
   try {
-    const rows = await allAsync(`
-      SELECT COALESCE(
-        (SELECT brand || ' ' || model FROM equip_cameras WHERE id = p.camera_equip_id),
-        p.camera
-      ) as camera_name, COUNT(*) as count
-      FROM photos p
-      WHERE p.source_type = 'digital' AND p.deleted_at IS NULL
-      GROUP BY camera_name
-      HAVING camera_name IS NOT NULL AND camera_name != ''
-      ORDER BY count DESC
-      LIMIT 20
-    `);
+    const rows = await allAsync(countMetadata('camera', "p.source_type = 'digital' AND p.deleted_at IS NULL", 'camera_name', 'LIMIT 20'));
     res.json(rows);
   } catch (err) { next(err); }
 });
@@ -564,9 +375,9 @@ router.get('/digital/focal-lengths', async (req, res, next) => {
 router.get('/digital/monthly', async (req, res, next) => {
   try {
     const rows = await allAsync(`
-      SELECT strftime('%Y-%m', date_taken) as month, COUNT(*) as count
-      FROM photos
-      WHERE source_type = 'digital' AND deleted_at IS NULL AND date_taken IS NOT NULL
+      SELECT strftime('%Y-%m', ${captureDateSql('p')}) as month, COUNT(*) as count
+      FROM photos p
+      WHERE p.source_type = 'digital' AND p.deleted_at IS NULL AND ${captureDateSql('p')} IS NOT NULL
       GROUP BY month
       ORDER BY month ASC
     `);
@@ -577,11 +388,12 @@ router.get('/digital/monthly', async (req, res, next) => {
 router.get('/digital/sensors', async (req, res, next) => {
   try {
     const rows = await allAsync(`
-      SELECT ec.sensor_format as format, COUNT(*) as count
+      SELECT meta_camera.sensor_format as format, COUNT(*) as count
       FROM photos p
-      JOIN equip_cameras ec ON p.camera_equip_id = ec.id
-      WHERE p.source_type = 'digital' AND p.deleted_at IS NULL AND ec.sensor_format IS NOT NULL
-      GROUP BY ec.sensor_format
+      LEFT JOIN rolls r ON r.id = p.roll_id
+      ${METADATA_JOINS}
+      WHERE p.source_type = 'digital' AND p.deleted_at IS NULL AND meta_camera.sensor_format IS NOT NULL
+      GROUP BY meta_camera.sensor_format
       ORDER BY count DESC
     `);
     res.json(rows);

@@ -1,63 +1,22 @@
-#!/bin/bash
-# FilmGallery - 创建发布包脚本
-# 生成用户下载的一键部署包
-
-set -e
-
-VERSION=${1:-$(date +%Y%m%d)}
-RELEASE_DIR="filmgallery-deploy-${VERSION}"
-
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  创建 FilmGallery 发布包"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
-echo "版本: $VERSION"
-echo "目标目录: $RELEASE_DIR"
-echo ""
-
-# 创建发布目录
-rm -rf "$RELEASE_DIR"
-mkdir -p "$RELEASE_DIR"
-
-# 复制部署文件
-echo "[1/4] 复制部署文件..."
-cp release/docker-compose.yml "$RELEASE_DIR/"
-cp release/.env.example "$RELEASE_DIR/"
-cp release/README.md "$RELEASE_DIR/"
-
-# 复制部署脚本（可选）
-echo "[2/4] 复制部署脚本..."
-cp deploy.sh "$RELEASE_DIR/"
-cp deploy.ps1 "$RELEASE_DIR/"
-chmod +x "$RELEASE_DIR/deploy.sh"
-
-# 复制文档
-echo "[3/4] 复制文档..."
-mkdir -p "$RELEASE_DIR/docs"
-cp ../QUICKSTART.md "$RELEASE_DIR/docs/"
-cp ../DEPLOYMENT.md "$RELEASE_DIR/docs/"
-
-# 创建压缩包
-echo "[4/4] 创建压缩包..."
-tar -czf "${RELEASE_DIR}.tar.gz" "$RELEASE_DIR"
-zip -r "${RELEASE_DIR}.zip" "$RELEASE_DIR" > /dev/null
-
-# 计算文件大小
-TAR_SIZE=$(du -h "${RELEASE_DIR}.tar.gz" | cut -f1)
-ZIP_SIZE=$(du -h "${RELEASE_DIR}.zip" | cut -f1)
-
-echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  ✓ 发布包创建成功！"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
-echo "生成的文件:"
-echo "  ${RELEASE_DIR}.tar.gz (${TAR_SIZE})"
-echo "  ${RELEASE_DIR}.zip (${ZIP_SIZE})"
-echo ""
-echo "用户使用方法:"
-echo "  1. 下载并解压"
-echo "  2. cd ${RELEASE_DIR}"
-echo "  3. cp .env.example .env"
-echo "  4. docker-compose up -d"
-echo ""
+#!/usr/bin/env bash
+set -euo pipefail
+source_dir=$(cd "$(dirname "$0")" && pwd)
+version=${1:-z4pro-local}
+[[ "$version" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "Invalid tag" >&2; exit 2; }
+release="filmgallery-deploy-$version"
+[[ ! -e "$release" && ! -e "$release.tar.gz" && ! -e "$release.zip" ]] || { echo "Output exists" >&2; exit 1; }
+platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "filmgallery/server:$version")
+[[ "$platform" == linux/amd64 ]] || { echo "Build the Z4Pro image first" >&2; exit 1; }
+mkdir "$release"
+for file in docker-compose.yml deploy.sh deploy.ps1 test-deployment.sh test-deployment.ps1 check-deployment.js restore-library.py check-library.py; do
+    cp -- "$source_dir/$file" "$release/"
+done
+mkdir "$release/tests"
+cp -- "$source_dir/tests/test-library-persistence.py" "$source_dir/tests/test-backup-roundtrip.py" "$source_dir/tests/test-restore-library.py" "$source_dir/tests/test-check-library.py" "$release/tests/"
+for file in .env.example README.md DEPLOYMENT.md; do
+    sed "s/z4pro-local/$version/g" "$source_dir/$file" > "$release/$file"
+done
+docker save -o "$release/filmgallery-image.tar" "filmgallery/server:$version"
+tar -czf "$release.tar.gz" "$release"
+zip -qr "$release.zip" "$release"
+echo "$release.tar.gz and $release.zip"

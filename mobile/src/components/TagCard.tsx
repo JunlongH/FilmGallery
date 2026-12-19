@@ -1,42 +1,33 @@
 import React from 'react';
-import { View, StyleSheet, type StyleProp, type ViewStyle } from 'react-native';
-import { Card, useTheme } from 'react-native-paper';
+import { Text, TouchableOpacity, View, StyleSheet, type StyleProp, type ViewStyle } from 'react-native';
 import CachedImage from './CachedImage';
-import CoverOverlay from './CoverOverlay';
-import TouchScale from './TouchScale';
-import SkeletonBox from './SkeletonBox';
+import { Icon } from './ui';
+import { useGalleryPalette } from '../theme/gallery';
 
-export interface TagCardProps {
-  coverUri?: string | null;
-  title?: string;
-  subtitle?: string;
+interface TagCardProps {
+  coverUri: string | null;
+  title: string;
+  subtitle: string;
   style?: StyleProp<ViewStyle>;
-  loading?: boolean;
-  onPress?: () => void;
+  onPress: () => void;
 }
 
-export default function TagCard({ coverUri, title, subtitle, style, loading = false, onPress }: TagCardProps) {
-  const theme = useTheme();
+export default function TagCard({ coverUri, title, subtitle, style, onPress }: TagCardProps) {
+  const palette = useGalleryPalette();
   return (
-    <TouchScale style={style} onPress={onPress} disabled={loading}>
-      <Card style={[styles.card, { backgroundColor: theme.colors.surface }]} mode="elevated">
-        <View style={styles.square}>
-          {loading ? (
-            <SkeletonBox width={'100%'} height={'100%'} />
-          ) : coverUri ? (
-            <CachedImage uri={coverUri} contentFit="cover" style={styles.image} />
-          ) : (
-            <View style={[styles.image, { backgroundColor: theme.colors.surfaceVariant }]} />
-          )}
-          <CoverOverlay title={title} leftText={subtitle} rightText={''} />
-        </View>
-      </Card>
-    </TouchScale>
+    <TouchableOpacity accessibilityRole="button" style={style} onPress={onPress} activeOpacity={0.85}>
+      <View style={[styles.cover, { backgroundColor: palette.mutedSurface }]}>
+        {coverUri ? <CachedImage uri={coverUri} contentFit="cover" style={StyleSheet.absoluteFill} />
+          : <Icon name="image" size={26} color={palette.secondary} />}
+      </View>
+      <Text numberOfLines={2} style={[styles.title, { color: palette.text }]}>{title}</Text>
+      <Text style={[styles.count, { color: palette.secondary }]}>{subtitle}</Text>
+    </TouchableOpacity>
   );
 }
 
 const styles = StyleSheet.create({
-  card: { borderRadius: 8, overflow: 'hidden' },
-  square: { width: '100%', aspectRatio: 1, position: 'relative' },
-  image: { width: '100%', height: '100%' },
+  cover: { width: '100%', aspectRatio: 1, borderRadius: 5, overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
+  title: { fontSize: 15, lineHeight: 20, fontWeight: '600', marginTop: 7 },
+  count: { fontSize: 12, lineHeight: 17, marginTop: 1 },
 });

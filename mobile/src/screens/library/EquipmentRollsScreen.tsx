@@ -4,9 +4,9 @@
  */
 import React, { useContext, useLayoutEffect, useMemo } from 'react';
 import { View, FlatList, StyleSheet, RefreshControl, TouchableOpacity } from 'react-native';
-import { Card, Title, Paragraph, Text, useTheme } from 'react-native-paper';
-import CachedImage from '../../components/CachedImage';
-import CoverOverlay from '../../components/CoverOverlay';
+import { Text, useTheme } from 'react-native-paper';
+import FilmCard from '../../components/FilmCard';
+import { buildUploadUrl } from '../../utils/urlHelper';
 import SkeletonBox from '../../components/SkeletonBox';
 import { spacing, radius } from '../../theme';
 import { ApiContext } from '../../context/ApiContext';
@@ -42,13 +42,14 @@ export default function EquipmentRollsScreen({ route, navigation }: any) {
       headerRight: () => (
         <TouchableOpacity
           style={{ marginRight: 16, padding: 4 }}
+          accessibilityRole="button" accessibilityLabel={t('common.refresh')}
           onPress={refresh}
         >
           <Icon name="refresh-cw" size={20} color={theme.colors.primary} />
         </TouchableOpacity>
       )
     });
-  }, [navigation, theme, refresh]);
+  }, [navigation, theme, refresh, t]);
 
   const getTypeLabel = () => {
     switch (type) {
@@ -61,45 +62,20 @@ export default function EquipmentRollsScreen({ route, navigation }: any) {
   };
 
   const renderItem = ({ item }: any) => {
-    let coverUrl = null;
-    if (item.coverPath) {
-      coverUrl = `${baseUrl}${item.coverPath}`;
-    } else if (item.cover_photo) {
-      coverUrl = `${baseUrl}/uploads/${item.cover_photo}`;
-    }
-
-    const dateRange = item.start_date 
-      ? `${format(parseLocalDate(item.start_date)!, 'yyyy-MM-dd')}${item.end_date ? ` - ${format(parseLocalDate(item.end_date)!, 'yyyy-MM-dd')}` : ''}`
-      : '';
-
+    const title = item.title || t('home.rollFallback', { id: item.id });
+    const dates = [item.start_date, item.end_date].map(value => parseLocalDate(value))
+      .filter((date): date is Date => !!date && Number.isFinite(date.getTime()))
+      .map(date => format(date, 'yyyy-MM-dd'));
     return (
-      <Card 
-        style={styles.card} 
-        onPress={() => navigation.navigate('RollDetail', { 
-          rollId: item.id, 
-          rollName: item.title || t('home.rollFallback', { id: item.id }) 
-        })}
-        mode="elevated"
-      >
-        {coverUrl ? (
-          <View style={styles.coverWrapper}>
-            <CachedImage uri={coverUrl} style={styles.cover} contentFit="cover" />
-            <CoverOverlay 
-              title={item.title || t('home.rollFallback', { id: item.id })}
-              leftText={item.film_name_joined || item.film_type || t('home.unknownFilm')}
-              rightText={dateRange}
-            />
-          </View>
-        ) : (
-          <Card.Content style={styles.cardContent}>
-            <Title style={styles.cardTitle}>{item.title || t('home.rollFallback', { id: item.id })}</Title>
-            <Paragraph style={styles.meta}>
-              {item.film_name_joined || item.film_type || t('home.unknownFilm')}
-            </Paragraph>
-            {dateRange ? <Paragraph style={styles.dateText}>{dateRange}</Paragraph> : null}
-          </Card.Content>
-        )}
-      </Card>
+      <FilmCard
+        title={title}
+        coverUri={buildUploadUrl(item.coverPath || item.cover_photo, baseUrl)}
+        leftText={item.film_name_joined || item.film_type || t('home.unknownFilm')}
+        rightText={dates.join(' – ')}
+        aspectRatio={2.25}
+        style={styles.card}
+        onPress={() => navigation.navigate('RollDetail', { rollId: item.id, rollName: title })}
+      />
     );
   };
 
@@ -170,35 +146,6 @@ const styles = StyleSheet.create({
   card: {
     marginBottom: spacing.md,
     overflow: 'hidden',
-  },
-  coverWrapper: {
-    position: 'relative',
-    width: '100%',
-    height: 200,
-  },
-  cover: {
-    width: '100%',
-    height: '100%',
-  },
-  cardContent: {
-    paddingVertical: spacing.md,
-  },
-  cardTitle: {
-    fontSize: 18,
-    fontWeight: '600' as const,
-    marginBottom: spacing.xs,
-  },
-  meta: {
-    fontSize: 14,
-    opacity: 0.7,
-    marginBottom: spacing.xs,
-  },
-  dateText: {
-    fontSize: 12,
-    opacity: 0.5,
-  },
-  loader: {
-    marginTop: spacing.xl,
   },
   skeletonCard: {
     borderRadius: radius.md,

@@ -28,10 +28,12 @@ const NewRollForm = lazy(() => import('./components/NewRollForm'));
 const RollDetail = lazy(() => import('./components/RollDetail'));
 const FilmLibrary = lazy(() => import('./components/FilmLibrary'));
 const Favorites = lazy(() => import('./components/Favorites'));
+const RecentlyDeleted = lazy(() => import('./components/RecentlyDeleted'));
 const TagGallery = lazy(() => import('./components/TagGallery'));
 const EquipmentManager = lazy(() => import('./components/EquipmentManager'));
 const LutLibrary = lazy(() => import('./components/Settings/LutLibrary'));
 const Settings = lazy(() => import('./components/Settings'));
+const ServerSettings = lazy(() => import('./components/Settings/ServerSettings'));
 const AIPanel = lazy(() => import('./components/AIPanel/AIPanel'));
 
 // 数码页面
@@ -67,6 +69,7 @@ function FilmRoutes() {
       <Route path="/rolls/:id" element={<RollDetail />} />
       <Route path="/films" element={<FilmLibrary />} />
       <Route path="/favorites" element={<Favorites mode="film" />} />
+      <Route path="/recently-deleted" element={<RecentlyDeleted key="film" mode="film" />} />
       <Route path="/themes" element={<TagGallery mode="film" />} />
       <Route path="/themes/:tagId" element={<TagGallery mode="film" />} />
       <Route path="/equipment" element={<EquipmentManager />} />
@@ -88,6 +91,7 @@ function DigitalRoutes() {
       <Route path="/calendar" element={<CalendarView mode="digital" />} />
       <Route path="/map" element={<MapPage mode="digital" />} />
       <Route path="/favorites" element={<Favorites mode="digital" />} />
+      <Route path="/recently-deleted" element={<RecentlyDeleted key="digital" mode="digital" />} />
       <Route path="/themes" element={<TagGallery mode="digital" />} />
       <Route path="/themes/:tagId" element={<TagGallery mode="digital" />} />
       <Route path="/stats" element={<Statistics workspace="digital" />} />
@@ -226,24 +230,32 @@ function Layout() {
 
 function AuthGate({ children }) {
   const [authenticated, setAuthenticated] = useState(() => !!getAuthToken());
+  const [showServerSettings, setShowServerSettings] = useState(false);
 
   useEffect(() => {
-    const showLogin = () => {
-      clearAuthToken();
-      setAuthenticated(false);
+    const syncSession = () => {
+      const signedIn = !!getAuthToken();
+      if (!signedIn) queryClient.clear();
+      setAuthenticated(signedIn);
     };
-    const onLogin = () => setAuthenticated(true);
-    setOnUnauthorized(showLogin);
-    window.addEventListener('fg-authenticated', onLogin);
-    if (!getAuthToken()) setAuthenticated(false);
+    setOnUnauthorized(clearAuthToken);
+    window.addEventListener('fg-auth-token-changed', syncSession);
+    syncSession();
     return () => {
-      window.removeEventListener('fg-authenticated', onLogin);
+      window.removeEventListener('fg-auth-token-changed', syncSession);
       setOnUnauthorized(null);
     };
   }, []);
 
   if (!authenticated) {
-    return <div className="min-h-screen bg-white dark:bg-zinc-900 p-8"><PairingSettings manageUnauthorized={false} /></div>;
+    return <div className="min-h-screen bg-white dark:bg-zinc-900 p-8">
+      {window.__electron && <button type="button" className="mb-4 rounded border px-4 py-2 dark:text-white" onClick={() => setShowServerSettings(value => !value)}>
+        {showServerSettings ? '返回登录' : '服务器连接设置'}
+      </button>}
+      {showServerSettings
+        ? <Suspense fallback={<PageLoading />}><ServerSettings /></Suspense>
+        : <PairingSettings />}
+    </div>;
   }
   return children;
 }

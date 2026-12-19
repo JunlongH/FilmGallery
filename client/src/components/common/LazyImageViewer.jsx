@@ -11,7 +11,7 @@ const ImageViewer = lazy(() => import('../ImageViewer'));
 
 export default function LazyImageViewer(props) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<span hidden data-agent-ui-block="" />}>
       <ImageViewer {...props} />
     </Suspense>
   );

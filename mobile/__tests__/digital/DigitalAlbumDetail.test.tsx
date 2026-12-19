@@ -15,7 +15,7 @@
 // module-level handle), and @react-navigation.
 
 import React from 'react';
-import { Provider as PaperProvider } from 'react-native-paper';
+import { Menu, Provider as PaperProvider } from 'react-native-paper';
 import TestRenderer, { act } from 'react-test-renderer';
 
 const mockGet = jest.fn();
@@ -63,8 +63,9 @@ jest.mock('../../src/components/digital/AlbumPickerSheet', () => {
   };
 });
 
+const mockNavigation = { navigate: jest.fn(), push: jest.fn(), setOptions: jest.fn() };
 jest.mock('@react-navigation/native', () => ({
-  useNavigation: () => ({ navigate: jest.fn(), setOptions: jest.fn() }),
+  useNavigation: () => mockNavigation,
   useRoute: () => ({ params: { id: 7, title: 'My Album' } }),
 }));
 
@@ -101,8 +102,9 @@ function findBtnOnPressByLabel(r: any, label: string): (() => void) | undefined 
   return undefined;
 }
 
+const mountedScreens: TestRenderer.ReactTestRenderer[] = [];
 function renderScreen() {
-  return TestRenderer.create(
+  const screen = TestRenderer.create(
     React.createElement(
       PaperProvider,
       null,
@@ -113,7 +115,13 @@ function renderScreen() {
       ),
     ),
   );
+  mountedScreens.push(screen);
+  return screen;
 }
+
+afterEach(async () => {
+  await act(async () => { mountedScreens.splice(0).forEach(screen => screen.unmount()); });
+});
 
 async function settle(r: any, ticks = 3) {
   for (let i = 0; i < ticks; i++) {
@@ -133,6 +141,58 @@ beforeEach(() => {
 });
 
 describe('DigitalAlbumDetailScreen (C-11)', () => {
+  test('date and manual modes keep the tapped ID, index and viewer direction together', async () => {
+    const photos = [
+      { ...makePhoto(1), date_taken: '2025-06-01', time_taken: '09:30:00' },
+      { ...makePhoto(2), date_taken: null },
+      { ...makePhoto(3), effective_date_taken: '2025-06-01', effective_time_taken: '11:00:00' },
+    ];
+    setQueryData(`digitalAlbumPhotos@${BASE}.${ALBUM_ID}`, photos);
+    mockGet.mockResolvedValue([]);
+    let r: any;
+    await act(async () => { r = renderScreen(); });
+    const cases = [
+      ['拍摄时间 · 最新在前', [3, 1, 2], 'desc', false],
+      ['拍摄时间 · 最早在前', [1, 3, 2], 'asc', false],
+      ['手动顺序', [1, 2, 3], undefined, false],
+      ['手动顺序 · 逆序', [3, 2, 1], undefined, true],
+    ] as const;
+    for (const [label, ids, direction, reversed] of cases) {
+      const menu = r.root.findByType(Menu);
+      await act(async () => menu.props.anchor.props.onPress());
+      const option = React.Children.toArray(menu.props.children)
+        .find((item: any) => item.props.title === label) as React.ReactElement<any>;
+      await act(async () => option.props.onPress());
+      expect(gridProps.photos.map((p: any) => p.id)).toEqual(ids);
+      gridProps.onPhotoPress(gridProps.photos[1], 1);
+      expect(mockNavigation.navigate).toHaveBeenLastCalledWith('PhotoView', expect.objectContaining({
+        photo: expect.objectContaining({ id: ids[1] }), initialIndex: 1, albumDateOrder: direction, reversed,
+      }));
+    }
+    expect(photos.map(p => p.id)).toEqual([1, 2, 3]);
+  });
+
+  test('parent album shows only chronological options and opens its recursive list', async () => {
+    setQueryData(`digitalAlbums@${BASE}`, [
+      { id: 6, title: 'Travel' }, { id: 7, parent_id: 6, title: 'Hong Kong' },
+      { id: 8, parent_id: 7, title: 'Child' },
+    ]);
+    mockGet.mockImplementation(async (path: string) => path.endsWith('?recursive=1') ? [makePhoto(4)] : {});
+    let r: any;
+    await act(async () => { r = renderScreen(); });
+    await settle(r);
+    expect(mockNavigation.setOptions).toHaveBeenLastCalledWith(expect.objectContaining({ title: '相册 / Travel' }));
+    await act(async () => findBtnOnPressByLabel(r, 'Child')!());
+    expect(mockNavigation.push).toHaveBeenCalledWith('DigitalAlbumDetail', { id: 8, title: 'Child' });
+    const menu = r.root.findByType(Menu);
+    expect(React.Children.toArray(menu.props.children).map((item: any) => item.props.title))
+      .toEqual(['拍摄时间 · 最新在前', '拍摄时间 · 最早在前']);
+    gridProps.onPhotoPress(gridProps.photos[0], 0);
+    expect(mockNavigation.navigate).toHaveBeenLastCalledWith('PhotoView', expect.objectContaining({
+      photosKey: `digitalAlbumPhotos@${BASE}.7.recursive`, albumDateOrder: 'desc',
+    }));
+  });
+
   test('loads album title + photo grid', async () => {
     mockGet.mockImplementation((path: string) => {
       if (path === `/api/albums/${ALBUM_ID}/photos`) {
@@ -150,6 +210,14 @@ describe('DigitalAlbumDetailScreen (C-11)', () => {
 
     const texts = labelsOf(r);
     expect(texts.some((s: string) => s === 'Vacation 2024')).toBe(true);
+    expect(texts).not.toContain('子相册');
+    expect(texts).not.toContain('新建子相册');
+    const options = mockNavigation.setOptions.mock.calls.at(-1)?.[0];
+    await act(async () => options.headerRight().props.onPress());
+    expect(labelsOf(r)).toContain('新建子相册');
+    expect(labelsOf(r)).toContain('导入数码照片');
+    await act(async () => findBtnOnPressByLabel(r, '导入数码照片')!());
+    expect(mockNavigation.navigate).toHaveBeenCalledWith('DigitalImport', { albumId: 7, albumTitle: 'Vacation 2024' });
     expect(gridProps.photos).toHaveLength(3);
   });
 

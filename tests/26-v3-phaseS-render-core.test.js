@@ -131,7 +131,8 @@ describe('S.2c — 错误边界', () => {
 
   test('renderError UI banner 存在', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
-    expect(src).toMatch(/renderError &&/);
+    expect(src).toMatch(/\(sourceLoadError \|\| renderError\) &&/);
+    expect(src).toMatch(/图像加载失败/);
     expect(src).toMatch(/渲染失败/);
     expect(src).toMatch(/重试/);
   });
@@ -144,8 +145,10 @@ describe('S.3 — 直方图读回优化 (P0-3)', () => {
   test('使用 256×256 scratch canvas 替代全画布 getImageData', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
     expect(src).toMatch(/histogramScratchRef/);
-    expect(src).toMatch(/SCRATCH_SIZE/);
-    expect(src).toMatch(/256/);
+    expect(src).toMatch(/readHistogramSample\(canvas, histogramScratchRef\.current/);
+    const sampler = readClientSrc('components/FilmLab/utils.js');
+    expect(sampler).toMatch(/const size = 256/);
+    expect(sampler).toMatch(/getImageData\(0, 0, size, size\)/);
   });
 
   test('不再有全画布 getImageData 用于直方图（WebGL 路径）', () => {
@@ -186,12 +189,7 @@ describe('S.5 — RenderCore filmCurve LUT 预构建 (P1-13)', () => {
   });
 
   test('processPixelFloat 使用预构建 LUT（不再每像素查 FILM_CURVE_PROFILES）', () => {
-    const src = readSharedSrc('shared/render/RenderCore.js');
-    // 查找 processPixelFloat 方法体内的 Film Curve 段
-    // X2.2: signature now accepts optional `out` parameter
-    const methodStart = src.indexOf('processPixelFloat(r, g, b, out)');
-    const methodEnd = src.indexOf('// CPU 像素处理');
-    const floatSection = src.substring(methodStart, methodEnd);
+    const floatSection = RenderCore.prototype.processPixelFloat.toString();
     // 不应有每像素 FILM_CURVE_PROFILES 查找（已移到 prepareLUTs）
     expect(floatSection).not.toMatch(/FILM_CURVE_PROFILES\[p\.filmCurveProfile\]/);
     // 应使用预构建 LUT
@@ -271,7 +269,7 @@ describe('S.6 — RenderCore 实例复用 (P1-14)', () => {
     const src = readClientSrc('components/FilmLab/FilmLab.jsx');
     expect(src).toMatch(/getRenderCore\s*=\s*React\.useCallback/);
     expect(src).toMatch(/renderCoreRef/);
-    expect(src).toMatch(/stableSerializeParams/);
+    expect(src).toContain('builder !== buildRenderCoreParams');
   });
 
   test('不再有裸 new RenderCore(buildRenderCoreParams()) 在 FilmLab.jsx', () => {

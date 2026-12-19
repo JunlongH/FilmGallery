@@ -23,7 +23,7 @@
 | 模式 | 数据存储 | FilmLab 处理 | 适用场景 |
 |------|----------|--------------|---------|
 | **本地模式** | PC 本地 | PC GPU | 单机使用 |
-| **远程模式** | NAS Docker | ❌ 禁用 | 仅数据同步 |
+| **远程模式** | NAS Docker | ❌ 禁用 | 相册浏览、数据同步、JPEG 导入 |
 | **混合模式** ⭐ | NAS Docker | PC GPU | 多设备 + FilmLab |
 
 ### 架构图
@@ -77,33 +77,11 @@ FilmGallery Setup x.x.x.exe
 
 ### 方式二：NAS Docker 部署（推荐多设备）
 
-详见 [docker/README.md](./docker/README.md)
-
-```bash
-# 1. 加载镜像
-docker load -i filmgallery-nas-latest.tar
-
-# 2. 创建配置
-cat > docker-compose.yml << EOF
-version: '3.8'
-services:
-  filmgallery:
-    image: filmgallery-nas:latest
-    ports:
-      - "4000:4000"
-    environment:
-      - SERVER_MODE=nas
-      - DATA_ROOT=/mnt/photos/FilmGallery
-      - ALLOW_ALL_MOUNTED_PATHS=true
-    volumes:
-      - /volume1/photos:/mnt/photos
-EOF
-
-# 3. 启动
-docker-compose up -d
-```
+把照片、`film.db`、账户和 LUT 保存在独立的 NAS 共享文件夹。部署包放在另一个目录，设置 `FILMGALLERY_LIBRARY_PATH` 指向相册文件夹，再按指南导入镜像。卸载 Compose 项目后，重新挂载同一文件夹即可找回相册。[安装与卸载验收](./docker/DEPLOYMENT.md)
 
 ### 方式三：从源码运行（开发者）
+
+开发环境需要 Node.js 22.19.0 或更高版本。侧栏的「界面操作」使用 Pi，请在 AI 设置中配置支持工具调用的文本模型。
 
 ```bash
 # 安装依赖
@@ -202,7 +180,7 @@ npm run dev
 cd client && npm run build
 
 # 构建 Docker 镜像
-docker build -t filmgallery-nas -f docker/Dockerfile .
+docker build --platform linux/amd64 -t filmgallery/server:z4pro-local -f docker/Dockerfile .
 
 # 运行测试
 npm test

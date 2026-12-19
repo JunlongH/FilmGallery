@@ -4,9 +4,10 @@
   "description": "Film Manager desktop app (Electron + Express backend + React frontend)",
   "main": "server.js",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
+    "test:pi-ui": "node --test services/pi-ui/planner.node.mjs",
     "start:server": "node server.js",
     "start:server:dev": "nodemon --watch . --ext js,json --exec \"node server.js\"",
     "rebuild:dev": "npm rebuild",
@@ -22,8 +23,11 @@
   "author": "JunlongHuang",
   "license": "MIT",
   "dependencies": {
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
     "@filmgallery/libraw-native": "file:../packages/@filmgallery/libraw-native",
     "@filmgallery/shared": "file:../packages/shared",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "body-parser": "^1.20.2",
     "bonjour-service": "^1.3.0",
     "compression": "^1.8.1",
@@ -38,7 +42,8 @@
     "piexifjs": "^1.0.6",
     "sharp": "^0.34.5",
     "sqlite3": "^5.1.7",
-    "uuid": "^9.0.1"
+    "uuid": "^9.0.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@electron/rebuild": "^4.2.0",

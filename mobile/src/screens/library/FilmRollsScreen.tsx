@@ -1,8 +1,8 @@
 import React, { useContext, useMemo } from 'react';
 import { View, FlatList, StyleSheet, RefreshControl, TouchableOpacity } from 'react-native';
-import { Card, Title, Paragraph, Text, useTheme } from 'react-native-paper';
-import CachedImage from '../../components/CachedImage';
-import CoverOverlay from '../../components/CoverOverlay';
+import { Text, useTheme } from 'react-native-paper';
+import FilmCard from '../../components/FilmCard';
+import { buildUploadUrl } from '../../utils/urlHelper';
 import SkeletonBox from '../../components/SkeletonBox';
 import { spacing, radius } from '../../theme';
 import { ApiContext } from '../../context/ApiContext';
@@ -25,7 +25,7 @@ export default function FilmRollsScreen({ route, navigation }: any) {
     () => api.http.get('/api/rolls'),
   );
   const rolls = useMemo(
-    () => (data ?? []).filter((r: any) => r.filmId === filmId),
+    () => (data ?? []).filter((r: any) => String(r.filmId ?? r.film_id) === String(filmId)),
     [data, filmId],
   );
   const error = rolls.length === 0 && queryError ? t('home.error') : null;
@@ -40,44 +40,30 @@ export default function FilmRollsScreen({ route, navigation }: any) {
       headerRight: () => (
         <TouchableOpacity
           style={{ marginRight: 16, padding: 4 }}
+          accessibilityRole="button" accessibilityLabel={t('common.refresh')}
           onPress={refresh}
         >
           <Icon name="refresh-cw" size={20} color={theme.colors.primary} />
         </TouchableOpacity>
       )
     });
-  }, [navigation, theme, refresh]);
+  }, [navigation, theme, refresh, t]);
 
   const renderItem = ({ item }: any) => {
-    let coverUrl = null;
-    if (item.coverPath) {
-      coverUrl = `${baseUrl}${item.coverPath}`;
-    } else if (item.cover_photo) {
-       coverUrl = `${baseUrl}/uploads/${item.cover_photo}`;
-    }
-
+    const title = item.title || t('home.rollFallback', { id: item.id });
+    const dates = [item.start_date, item.end_date].map(value => parseLocalDate(value))
+      .filter((date): date is Date => !!date && Number.isFinite(date.getTime()))
+      .map(date => format(date, 'yyyy-MM-dd'));
     return (
-      <Card 
-        style={[styles.card, { backgroundColor: theme.colors.surface }]} 
-        onPress={() => navigation.navigate('RollDetail', { rollId: item.id, rollName: item.title || t('home.rollFallback', { id: item.id }) })}
-        mode="elevated"
-      >
-        {coverUrl ? (
-          <View style={styles.coverWrapper}>
-            <CachedImage uri={coverUrl} style={styles.cover} contentFit="cover" />
-            <CoverOverlay 
-              title={item.title || t('home.rollFallback', { id: item.id })}
-              leftText={(item.film_name_joined || item.film_type || t('home.unknownFilm'))}
-              rightText={`${item.start_date ? format(parseLocalDate(item.start_date)!, 'yyyy-MM-dd') : ''}${item.end_date ? ` - ${format(parseLocalDate(item.end_date)!, 'yyyy-MM-dd')}` : ''}`}
-            />
-          </View>
-        ) : (
-          <Card.Content style={styles.cardContent}>
-            <Title style={[styles.cardTitle, { color: theme.colors.onSurface }]}>{item.title || t('home.rollFallback', { id: item.id })}</Title>
-            <Paragraph style={[styles.meta, { color: theme.colors.onSurfaceVariant }]}>{item.film_name_joined || item.film_type || t('home.unknownFilm')}</Paragraph>
-          </Card.Content>
-        )}
-      </Card>
+      <FilmCard
+        title={title}
+        coverUri={buildUploadUrl(item.coverPath || item.cover_photo, baseUrl)}
+        leftText={item.film_name_joined || item.film_type || t('home.unknownFilm')}
+        rightText={dates.join(' – ')}
+        aspectRatio={2.25}
+        style={styles.card}
+        onPress={() => navigation.navigate('RollDetail', { rollId: item.id, rollName: title })}
+      />
     );
   };
 
@@ -126,59 +112,6 @@ const styles = StyleSheet.create({
     marginBottom: spacing.lg,
     borderRadius: radius.md,
     overflow: 'hidden',
-  },
-  coverWrapper: { position: 'relative' },
-  cover: {
-    height: 160,
-  },
-  overlayFilmInfo: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    backgroundColor: 'rgba(0,0,0,0.40)',
-    padding: 8,
-  },
-  overlayTitle: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: 'bold' as const,
-    marginBottom: 4,
-  },
-  overlayRow: { flexDirection: 'row', justifyContent: 'space-between' },
-  overlayFilmText: { color: '#eee', fontSize: 12, fontWeight: '500' as const },
-  overlayDateText: { color: '#eee', fontSize: 12 },
-  yearBadge: {
-    position: 'absolute',
-    top: spacing.sm,
-    left: spacing.sm,
-    backgroundColor: 'rgba(0,0,0,0.45)',
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radius.sm,
-  },
-  yearBadgeText: { color: '#fff', fontSize: 12, fontWeight: '600' as const, letterSpacing: 0.5 },
-  cardContent: {
-    paddingTop: spacing.md,
-  },
-  cardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: spacing.xs,
-  },
-  cardTitle: {
-    fontWeight: '600' as const,
-    fontSize: 18,
-  },
-  dateText: {
-    fontSize: 12,
-  },
-  meta: {
-    fontSize: 14,
-  },
-  loader: {
-    marginTop: 50,
   },
   errorContainer: {
     padding: spacing.md,

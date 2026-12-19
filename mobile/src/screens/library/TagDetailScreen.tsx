@@ -1,85 +1,34 @@
-import React, { useContext, useMemo } from 'react';
-import { View, FlatList, StyleSheet, TouchableOpacity, Dimensions } from 'react-native';
-import { useTheme } from 'react-native-paper';
+import React, { useContext } from 'react';
+import { ActivityIndicator, Text, View } from 'react-native';
+import { Button } from 'react-native-paper';
 import { ApiContext } from '../../context/ApiContext';
 import { api } from '../../api/client';
-import CachedImage from '../../components/CachedImage';
-import SkeletonBox from '../../components/SkeletonBox';
-import { getPhotoUrl } from '../../utils/urls';
+import DigitalPhotoGrid from '../../components/digital/DigitalPhotoGrid';
 import { useApiQuery } from '../../hooks/useApiQuery';
 import { useLibraryMode } from '../../hooks/useLibraryMode';
-
-const numColumns = 3;
-const screenWidth = Dimensions.get('window').width;
-const tileSize = screenWidth / numColumns;
-const ROW_HEIGHT = tileSize + 2; // tile + 2*margin(1)
+import { useT } from '../../i18n';
+import { useGalleryPalette } from '../../theme/gallery';
 
 export default function TagDetailScreen({ route, navigation }: any) {
-  const theme = useTheme();
+  const palette = useGalleryPalette();
+  const t = useT();
   const { tagId } = route.params;
   const { baseUrl } = useContext(ApiContext);
   const mode = useLibraryMode();
-
   const photosKey = baseUrl ? `tagPhotos:${tagId}@${baseUrl}#${mode}` : null;
-  const { data, loading } = useApiQuery<any[]>(
-    photosKey,
-    () => api.http.get(`/api/tags/${tagId}/photos`, { mode }),
+  const { data, loading, error, refreshing, refresh } = useApiQuery<any[]>(
+    photosKey, () => api.http.get(`/api/tags/${tagId}/photos`, { mode }),
   );
-  const photos = useMemo(() => data ?? [], [data]);
-
-  const renderItem = ({ item, index }: any) => {
-    const thumbUrl = getPhotoUrl(baseUrl, item, 'thumb');
-
-    return (
-      <TouchableOpacity
-        onPress={() => navigation.navigate('PhotoView', { photo: item, rollId: item.roll_id, photosKey, initialIndex: index, viewMode: 'positive' })}
-      >
-        <CachedImage
-          uri={thumbUrl || ""}
-          style={{ width: tileSize, height: tileSize, margin: 1 }}
-          contentFit="cover"
-        />
-      </TouchableOpacity>
-    );
-  };
-
-  if (loading) {
-    return (
-      <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
-        <View style={styles.skeletonGrid}>
-          {Array.from({ length: 12 }).map((_, i) => (
-            <SkeletonBox key={i} width={tileSize - 2} height={tileSize - 2} style={styles.skeletonTile} />
-          ))}
-        </View>
-      </View>
-    );
-  }
-
-  return (
-    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
-      <FlatList
-        data={photos}
-        renderItem={renderItem}
-        keyExtractor={item => item.id.toString()}
-        numColumns={numColumns}
-        contentContainerStyle={styles.listContent}
-        initialNumToRender={15}
-        windowSize={7}
-        maxToRenderPerBatch={15}
-        removeClippedSubviews={true}
-        getItemLayout={(_, index) => ({
-          length: ROW_HEIGHT,
-          offset: ROW_HEIGHT * Math.floor(index / numColumns),
-          index,
-        })}
-      />
-    </View>
-  );
+  return <DigitalPhotoGrid key={photosKey} photos={data ?? []} baseUrl={baseUrl}
+    refreshing={refreshing} onRefresh={refresh}
+    onPhotoPress={(photo, index) => navigation.navigate('PhotoView', {
+      photo, rollId: photo.roll_id, photosKey, initialIndex: index, viewMode: 'positive', source_type: mode,
+    })}
+    ListEmptyComponent={<View style={{ alignItems: 'center', padding: 32 }}>
+      {baseUrl && loading ? <ActivityIndicator color={palette.accent} /> : <>
+        <Text style={{ color: palette.secondary }}>{t(!baseUrl || error ? 'home.error' : 'overview.emptyTitle')}</Text>
+        {!baseUrl ? <Button onPress={() => navigation.navigate('Settings')}>{t('gallery.serverSettings')}</Button>
+          : error ? <Button onPress={refresh}>{t('common.retry')}</Button> : null}
+      </>}
+    </View>} />;
 }
-
-const styles = StyleSheet.create({
-  container: { flex: 1 },
-  listContent: { paddingBottom: 20 },
-  skeletonGrid: { flexDirection: 'row', flexWrap: 'wrap' },
-  skeletonTile: { margin: 1 },
-});

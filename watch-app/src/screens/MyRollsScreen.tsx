@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -7,7 +7,7 @@ import {
   TouchableOpacity,
   ActivityIndicator,
 } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { api } from '../services/api';
 import { Roll } from '../types';
 
@@ -17,23 +17,29 @@ const MyRollsScreen: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadRolls();
-  }, []);
-
-  const loadRolls = async () => {
+  const loaded = useRef(false);
+  const requestId = useRef(0);
+  const loadRolls = useCallback(async () => {
+    const id = ++requestId.current;
+    if (!loaded.current) setLoading(true);
+    setError(null);
     try {
-      setLoading(true);
-      setError(null);
       const data = await api.getRolls();
+      if (id !== requestId.current) return;
       setRolls(data);
+      loaded.current = true;
     } catch (err: any) {
-      console.error('Failed to load rolls:', err);
+      if (id !== requestId.current) return;
       setError(err.message || 'Failed to load rolls');
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
-  };
+  }, []);
+
+  useFocusEffect(useCallback(() => {
+    void loadRolls();
+    return () => { requestId.current += 1; };
+  }, [loadRolls]));
 
   const handleSelectRoll = (roll: Roll) => {
     navigation.navigate('RollDetail', { roll });
@@ -80,7 +86,7 @@ const MyRollsScreen: React.FC = () => {
     );
   }
 
-  if (error) {
+  if (error && !loaded.current) {
     return (
       <View style={styles.errorContainer}>
         <Text style={styles.errorText}>{error}</Text>
@@ -93,6 +99,9 @@ const MyRollsScreen: React.FC = () => {
 
   return (
     <View style={styles.container}>
+      {error ? <TouchableOpacity onPress={loadRolls} style={styles.retryButton} accessibilityRole="button">
+        <Text style={styles.retryText}>{error} · Retry</Text>
+      </TouchableOpacity> : null}
       {rolls.length === 0 ? (
         <View style={styles.emptyContainer}>
           <Text style={styles.emptyText}>No rolls found</Text>

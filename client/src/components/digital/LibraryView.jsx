@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Button, Input, Select, SelectItem, Spinner,
   Modal, ModalContent, ModalHeader, ModalBody, ModalFooter,
@@ -16,10 +16,19 @@ import {
 } from '../../api';
 import { getCacheStrategy } from '../../lib';
 import { groupPhotosByDate } from '../../lib/dateGroups';
+import { refreshPhotoVisibility } from '../../lib/photoVisibility';
+import { buildLibraryDateFilters } from '../../lib/libraryDateFilters.mjs';
+import { unfiledCameraFilter } from '../../lib/unfiledCameraFilter.mjs';
+import { agentUi } from '../AIPanel/agentUi.mjs';
+import { libraryPhotoState } from '../../lib/libraryPhotoState.mjs';
+import { albumAdditionSummary, refreshAlbumMembership } from '../../lib/albumMembership';
 import PhotoGrid from '../PhotoGrid';
+import AdaptivePhotoGrid from '../AdaptivePhotoGrid';
+import usePhotoGridFocus from '../../hooks/usePhotoGridFocus';
 import PhotoItem from '../PhotoItem';
 import TagEditModal from '../TagEditModal';
 import ImageViewer from '../common/LazyImageViewer';
+import SelectedAlbumReview from './albums/SelectedAlbumReview';
 
 const PAGE_SIZE = 100;
 
@@ -45,6 +54,23 @@ function writePref(key, value) {
   try { localStorage.setItem(key, value); } catch { /* ignore */ }
 }
 
+// Keep every loaded offset page subscribed. A removal on page one can move
+// a photo across each later page boundary.
+function combinePages(pages) {
+  const rows = new Map();
+  for (const result of pages) {
+    for (const photo of result.data?.data || []) rows.set(photo.id, photo);
+  }
+  const data = pages[pages.length - 1].data;
+  const libraryId = data?.libraryId && pages.every(page => page.data?.libraryId === data.libraryId) ? data.libraryId : null;
+  return {
+    photos: [...rows.values()], libraryId, data, total: data?.total ?? pages[0].data?.total ?? 0,
+    isLoading: pages.some(result => result.isLoading),
+    isFetching: pages.some(result => result.isFetching),
+    isError: pages.some(result => result.isError),
+  };
+}
+
 export default function LibraryView() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -62,6 +88,7 @@ export default function LibraryView() {
     return v === 'month' || v === 'day' ? v : 'month';
   });
   const [favoriteOnly, setFavoriteOnly] = useState(false);
+  const [unfiled, setUnfiled] = useState(false);
   const [yearsSel, setYearsSel] = useState([]);
   const [monthsSel, setMonthsSel] = useState([]);
   const [camerasSel, setCamerasSel] = useState([]);
@@ -71,14 +98,30 @@ export default function LibraryView() {
     return sid ? { id: Number(sid), label: null } : null;
   });
   const [page, setPage] = useState(1);
-  const [pagesMap, setPagesMap] = useState(() => new Map());
+  // Bound NAS reads when returning to a library with many pages already open.
+  const readLanes = useRef(Array.from({ length: 4 }, () => Promise.resolve()));
   const [selectionMode, setSelectionMode] = useState(false);
   const [selection, setSelection] = useState(new Set());
+  const [selectionLibrary, setSelectionLibrary] = useState(null);
   const [showAlbumPicker, setShowAlbumPicker] = useState(false);
+  const [albumNotice, setAlbumNotice] = useState('');
   const [viewerIndex, setViewerIndex] = useState(null);
+  const { setThumbnail, setGrid, restoreFocus } = usePhotoGridFocus();
+  const returnToPhoto = useRef(null);
+  const openedPhoto = useRef(null);
+
+  useEffect(() => {
+    if (viewerIndex !== null || returnToPhoto.current == null) return;
+    const { id } = returnToPhoto.current;
+    returnToPhoto.current = null;
+    restoreFocus(id, openedPhoto.current);
+    openedPhoto.current = null;
+  }, [viewerIndex, restoreFocus]);
   const [editingTagsPhoto, setEditingTagsPhoto] = useState(null);
 
   const searchRef = useRef('');
+  const selectionEpoch = useRef(0);
+  const [batchError, setBatchError] = useState('');
 
   useEffect(() => {
     writePref(VIEW_MODE_KEY, viewMode);
@@ -101,8 +144,12 @@ export default function LibraryView() {
   }, [keyword]);
 
   const resetPages = useCallback(() => {
+    selectionEpoch.current++;
+    setAlbumNotice('');
+    setBatchError('');
+    setSelection(new Set());
+    setShowAlbumPicker(false);
     setPage(1);
-    setPagesMap(new Map());
   }, []);
 
   function toggleValue(list, setList, value) {
@@ -123,9 +170,9 @@ export default function LibraryView() {
     ? 'date_desc'
     : sortKey;
   const sortSpec = SORT_OPTIONS.find(o => o.key === effectiveSortKey) || SORT_OPTIONS[0];
-  const monthParams = useMemo(
-    () => [...new Set(monthsSel.map(k => k.split('-')[1]))],
-    [monthsSel]
+  const dateFilters = useMemo(
+    () => buildLibraryDateFilters(yearsSel, monthsSel),
+    [yearsSel, monthsSel]
   );
 
   const filtersKey = useMemo(() => JSON.stringify({
@@ -133,37 +180,92 @@ export default function LibraryView() {
     sort: sortSpec.sort,
     order: sortSpec.order,
     favorite: favoriteOnly,
-    year: [...yearsSel].sort(),
-    month: [...monthParams].sort(),
+    unfiled,
+    year: dateFilters.year || null,
+    ym: dateFilters.ym || null,
+    dateFilterEmpty: dateFilters.isEmpty,
     camera: [...camerasSel].sort(),
     lens: [...lensesSel].sort(),
     session_id: sessionFilter?.id || null,
-  }), [search, sortSpec, favoriteOnly, yearsSel, monthParams, camerasSel, lensesSel, sessionFilter]);
+  }), [search, sortSpec, favoriteOnly, unfiled, dateFilters, camerasSel, lensesSel, sessionFilter]);
 
-  const { data, isLoading, isFetching } = useQuery({
-    queryKey: ['library-photos', filtersKey, page],
-    queryFn: () => searchPhotos({
-      mode: 'digital',
-      page,
-      pageSize: PAGE_SIZE,
-      q: search || undefined,
-      sort: sortSpec.sort,
-      order: sortSpec.order,
-      favorite: favoriteOnly ? 'true' : undefined,
-      year: yearsSel.length ? yearsSel.join(',') : undefined,
-      month: monthParams.length ? monthParams.join(',') : undefined,
-      camera: camerasSel.length ? camerasSel.join(',') : undefined,
-      lens: lensesSel.length ? lensesSel.join(',') : undefined,
-      session_id: sessionFilter?.id || undefined,
-    }),
-    ...getCacheStrategy('digitalPhotos'),
+  const { photos, libraryId: gridLibrary, data, total, isLoading, isFetching, isError } = useQueries({
+    queries: Array.from({ length: page }, (_, index) => ({
+      queryKey: ['library-photos', filtersKey, index + 1],
+      queryFn: ({ signal }) => {
+        if (dateFilters.isEmpty) return { data: [], total: 0, hasMore: false };
+        const lane = index % readLanes.current.length;
+        const read = readLanes.current[lane].then(() => {
+          signal.throwIfAborted();
+          return searchPhotos({
+            mode: 'digital',
+            include_library_id: '1',
+            page: index + 1,
+            pageSize: PAGE_SIZE,
+            q: search || undefined,
+            sort: sortSpec.sort,
+            order: sortSpec.order,
+            favorite: favoriteOnly ? 'true' : undefined,
+            album_id: unfiled ? 'none' : undefined,
+            year: dateFilters.year,
+            // Preserve exact YYYY-MM matches from the year/month facet.
+            ym: dateFilters.ym,
+            camera: camerasSel.length ? camerasSel : undefined,
+            lens: lensesSel.length ? lensesSel.join(',') : undefined,
+            session_id: sessionFilter?.id || undefined,
+          }, { signal });
+        });
+        readLanes.current[lane] = read.catch(() => {});
+        return read;
+      },
+      ...getCacheStrategy('digitalPhotos'),
+      refetchOnWindowFocus: 'always',
+      refetchOnMount: 'always',
+    })),
+    combine: combinePages,
   });
+  const refetch = () => queryClient.refetchQueries({ queryKey: ['library-photos', filtersKey], type: 'active' });
+  useEffect(() => {
+    if (page > 1 && data && !data.data.length && !isFetching && !isError) {
+      setPage(Math.max(1, Math.min(page, Math.ceil(data.total / (data.pageSize || PAGE_SIZE)))));
+    }
+  }, [page, data, isFetching, isError]);
+
+  useEffect(() => {
+    if (!data || isFetching || isError || !selection.size) return;
+    const visible = new Set(photos.map(photo => photo.id));
+    const remaining = [...selection].filter(id => visible.has(id));
+    if (remaining.length !== selection.size) setSelection(new Set(remaining));
+  }, [data, photos, isFetching, isError, selection]);
 
   const { data: facets } = useQuery({
     queryKey: ['photo-facets', 'digital'],
     queryFn: () => getPhotoFacets({ mode: 'digital' }),
     ...getCacheStrategy('digitalPhotos'),
   });
+
+  useLayoutEffect(() => {
+    if (!facets?.cameras?.length || selectionMode || viewerIndex !== null || editingTagsPhoto || showAlbumPicker) return;
+    return agentUi.register('library_search', {
+      active: 'digital_library',
+      actions: { find_unfiled_by_camera(message) {
+        const filter = unfiledCameraFilter(message, facets.cameras);
+        if (filter.notice) return filter;
+        resetPages();
+        setKeyword('');
+        searchRef.current = '';
+        setSearch('');
+        setYearsSel([filter.year]);
+        setMonthsSel([]);
+        setCamerasSel([filter.camera]);
+        setLensesSel([]);
+        setSessionFilter(null);
+        setFavoriteOnly(false);
+        setUnfiled(true);
+        return { notice: `已按拍摄年 ${filter.year}、相机「${filter.camera}」、未加入任何有效相册筛选。结果显示在图库中。` };
+      } },
+    });
+  }, [facets, selectionMode, viewerIndex, editingTagsPhoto, showAlbumPicker, resetPages, filtersKey, keyword]);
 
   const { data: sessions = [] } = useQuery({
     queryKey: ['digital-sessions'],
@@ -177,29 +279,6 @@ export default function LibraryView() {
     ...getCacheStrategy('tags'),
   });
 
-  useEffect(() => {
-    if (!data || !Array.isArray(data.data)) return;
-    setPagesMap(prev => {
-      const next = new Map(prev);
-      next.set(page, data.data);
-      return next;
-    });
-  }, [data, page]);
-
-  const photos = useMemo(() => {
-    const seen = new Set();
-    const arr = [];
-    for (const p of [...pagesMap.keys()].sort((a, b) => a - b)) {
-      for (const photo of pagesMap.get(p)) {
-        if (!seen.has(photo.id)) {
-          seen.add(photo.id);
-          arr.push(photo);
-        }
-      }
-    }
-    return arr;
-  }, [pagesMap]);
-
   const dateSections = useMemo(() => {
     if (viewMode !== 'date') return [];
     const raw = groupPhotosByDate(photos, groupBy, 'Unknown date');
@@ -211,7 +290,6 @@ export default function LibraryView() {
     });
   }, [photos, groupBy, viewMode]);
 
-  const total = data?.total ?? 0;
   const hasMore = data?.hasMore ?? false;
 
   const sessionLabel = useMemo(() => {
@@ -222,10 +300,11 @@ export default function LibraryView() {
   }, [sessionFilter, sessions]);
 
   const hasRailFilter = yearsSel.length > 0 || monthsSel.length > 0
-    || camerasSel.length > 0 || lensesSel.length > 0 || favoriteOnly;
+    || camerasSel.length > 0 || lensesSel.length > 0 || favoriteOnly || unfiled;
 
   function clearFilters() {
     resetPages();
+    setUnfiled(false);
     setYearsSel([]);
     setMonthsSel([]);
     setCamerasSel([]);
@@ -241,81 +320,107 @@ export default function LibraryView() {
   }
 
   function toggleSelectionMode() {
+    selectionEpoch.current++;
+    setBatchError('');
     setSelectionMode(prev => !prev);
     setSelection(new Set());
   }
 
-  function invalidateLibrary({ albums = false, facets = false } = {}) {
-    queryClient.invalidateQueries({ queryKey: ['library-photos'] });
-    if (albums) queryClient.invalidateQueries({ queryKey: ['albums'] });
-    if (facets) queryClient.invalidateQueries({ queryKey: ['photo-facets'] });
+  function updateVisiblePages(ids, fields, remove) {
+    queryClient.setQueriesData({ queryKey: ['library-photos', filtersKey] }, old => {
+      if (!old || !old.data.some(photo => ids.has(photo.id))) return old;
+      const rows = remove ? old.data.filter(photo => !ids.has(photo.id))
+        : old.data.map(photo => ids.has(photo.id) ? { ...photo, ...fields } : photo);
+      return { ...old, data: rows };
+    });
   }
 
-  const favoriteMutation = useMutation({
-    mutationFn: async ({ ids, rating }) => {
+  const batchMutation = useMutation({
+    mutationFn: async ({ ids, action, rating }) => {
+      const succeeded = new Set();
       for (let i = 0; i < ids.length; i += 5) {
-        await Promise.all(ids.slice(i, i + 5).map(id => updatePhoto(id, { rating })));
+        const batch = ids.slice(i, i + 5);
+        const results = await Promise.allSettled(batch.map(id =>
+          action === 'delete' ? deletePhoto(id) : updatePhoto(id, { rating })));
+        results.forEach((result, index) => {
+          if (result.status === 'fulfilled') succeeded.add(batch[index]);
+        });
       }
+      return succeeded;
     },
-    onSuccess: () => {
-      resetPages();
-      invalidateLibrary();
-      setSelection(new Set());
+    onSuccess: (succeeded, { ids, action, rating, epoch }) => {
+      const deleting = action === 'delete';
+      if (selectionEpoch.current === epoch) {
+        updateVisiblePages(succeeded, { rating }, deleting || (favoriteOnly && !rating));
+        setSelection(prev => new Set([...prev].filter(id => !succeeded.has(id))));
+      }
+      refreshPhotoVisibility(queryClient, !deleting);
+      if (selectionEpoch.current !== epoch || succeeded.size === ids.length) return;
+      const verb = deleting ? 'Removed' : 'Updated';
+      setBatchError(`${verb} ${succeeded.size} of ${ids.length} photos. ${ids.length - succeeded.size} failed. Retry the remaining photos using the same action.`);
     },
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: async (ids) => {
-      for (let i = 0; i < ids.length; i += 5) {
-        await Promise.all(ids.slice(i, i + 5).map(id => deletePhoto(id)));
-      }
-    },
-    onSuccess: () => {
-      resetPages();
-      invalidateLibrary({ albums: true, facets: true });
-      setSelection(new Set());
-    },
-  });
+  function startBatch(action, rating) {
+    if (batchMutation.isPending || !selection.size) return;
+    setBatchError('');
+    batchMutation.mutate({ ids: [...selection], action, rating, epoch: selectionEpoch.current });
+  }
 
   const addToAlbumMutation = useMutation({
-    mutationFn: ({ albumId, ids }) => addAlbumPhotos(albumId, ids),
-    onSuccess: () => {
-      resetPages();
-      invalidateLibrary({ albums: true });
+    retry: false,
+    mutationFn: ({ album, ids }) => addAlbumPhotos(album.id, ids),
+    onSuccess: (result, { album, ids, epoch }) => {
+      refreshAlbumMembership(queryClient, album.id, ids);
+      if (selectionEpoch.current !== epoch) return;
+      setAlbumNotice(`${album.title} · ${albumAdditionSummary(result, ids)}`);
       setSelection(new Set());
       setShowAlbumPicker(false);
     },
+    onError: error => {
+      if (error.status === 404) queryClient.invalidateQueries({ queryKey: ['albums'] });
+    },
   });
+
+  function openAlbumPicker() {
+    selectionEpoch.current++;
+    addToAlbumMutation.reset();
+    setAlbumNotice('');
+    setShowAlbumPicker(true);
+  }
+
+  function closeAlbumPicker() {
+    selectionEpoch.current++;
+    setShowAlbumPicker(false);
+  }
+
+  function submitAlbum(album) {
+    if (!selection.size || addToAlbumMutation.isPending) return;
+    addToAlbumMutation.mutate({ album, ids: [...selection], epoch: selectionEpoch.current });
+  }
 
   const updatePhotoMutation = useMutation({
     mutationFn: ({ id, data }) => updatePhoto(id, data),
     onSuccess: (_res, { id, data }) => {
       if (data.tags) {
-        invalidateLibrary();
-        queryClient.invalidateQueries({ queryKey: ['tags'] });
         window.dispatchEvent(new Event('refresh-tags'));
       } else {
-        setPagesMap(prev => {
-          const next = new Map(prev);
-          for (const [pg, arr] of next) {
-            next.set(pg, arr.map(p => (p.id === id ? { ...p, ...data } : p)));
-          }
-          return next;
-        });
-        invalidateLibrary();
+        updateVisiblePages(new Set([id]), data, favoriteOnly && data.rating === 0);
       }
+      refreshPhotoVisibility(queryClient, data.rating !== undefined);
     },
   });
+
+  function removeDeletedPhoto(id) {
+    updateVisiblePages(new Set([id]), {}, true);
+    setSelection(prev => new Set([...prev].filter(selected => selected !== id)));
+    refreshPhotoVisibility(queryClient);
+  }
 
   const singleDeleteMutation = useMutation({
     mutationFn: (id) => deletePhoto(id),
     onSuccess: (_res, id) => {
-      setPagesMap(prev => {
-        const next = new Map();
-        for (const [pg, arr] of prev) next.set(pg, arr.filter(p => p.id !== id));
-        return next;
-      });
-      invalidateLibrary({ albums: true, facets: true });
+      removeDeletedPhoto(id);
     },
   });
 
@@ -329,19 +434,33 @@ export default function LibraryView() {
     const ids = [...selection];
     if (ids.length === 0) return;
     if (window.confirm(`Delete the ${ids.length} selected photo(s)? They will be removed from the library (disk files are kept).`)) {
-      deleteMutation.mutate(ids);
+      startBatch('delete');
     }
   }
 
-  const isEmptyLibrary = !isLoading && total === 0 && photos.length === 0
-    && !hasRailFilter && !sessionFilter && !search;
+  const photoState = libraryPhotoState({ data, isLoading, isFetching, isError, photoCount: photos.length,
+    hasFilters: hasRailFilter || !!sessionFilter || !!search });
+  const clearReviewedSelection = useCallback(() => {
+    selectionEpoch.current++;
+    setSelection(new Set());
+    setShowAlbumPicker(false);
+  }, []);
+  const livePhotoIds = useMemo(() => new Set(photos.map(photo => photo.id)), [photos]);
+  useLayoutEffect(() => {
+    if (selection.size && gridLibrary && selectionLibrary !== gridLibrary) clearReviewedSelection();
+  }, [selection, selectionLibrary, gridLibrary, clearReviewedSelection]);
+  const albumReview = <SelectedAlbumReview selection={selection} libraryId={gridLibrary} clearSelection={clearReviewedSelection}
+    eligible={selectionMode && viewerIndex === null && !showAlbumPicker && !editingTagsPhoto && !isError &&
+      !!gridLibrary && selectionLibrary === gridLibrary &&
+      !batchMutation.isPending && !addToAlbumMutation.isPending && [...selection].every(id => livePhotoIds.has(id))} />;
 
-  if (isEmptyLibrary) {
+  if (photoState.showEmptyLibrary) {
     return (
       <div className="flex flex-col min-h-full bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 p-6 md:p-8">
         <div className="mb-8">
           <h2 className="text-3xl font-bold tracking-tight">Library</h2>
           <p className="text-zinc-500 dark:text-zinc-400 mt-1">Your digital photo collection</p>
+          {albumReview}
         </div>
         <div className="flex-1 flex flex-col items-center justify-center text-center">
           <div className="w-24 h-24 rounded-full bg-zinc-100/50 dark:bg-zinc-800/50 flex items-center justify-center mb-6">
@@ -467,9 +586,11 @@ export default function LibraryView() {
           >
             {selectionMode ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />} Select
           </Button>
+          {albumReview}
         </div>
       </div>
 
+      {batchError && <p role="alert" className="text-sm text-danger mb-3">{batchError}</p>}
       <div className="flex gap-6 items-start">
         <aside className="w-56 shrink-0">
           <div className="flex items-center justify-between mb-3">
@@ -484,6 +605,10 @@ export default function LibraryView() {
               </button>
             )}
           </div>
+          <label className="mb-3 flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={unfiled} onChange={event => { resetPages(); setUnfiled(event.target.checked); }} />
+            未加入任何相册
+          </label>
           <FilterSection title="Date" defaultOpen>
             {(facets?.years || []).map(y => (
               <YearGroup
@@ -535,21 +660,27 @@ export default function LibraryView() {
             </div>
           )}
 
-          {isLoading ? (
+          {photoState.showError && (
+            <div role="alert" className="flex items-center justify-between gap-4 rounded-lg border border-red-300 dark:border-red-800 p-4 mb-4 text-sm text-red-700 dark:text-red-300">
+              <span>Could not load {page === 1 ? 'photos' : 'more photos'}. Please try again.</span>
+              <Button size="sm" variant="flat" onPress={() => refetch()}>Retry</Button>
+            </div>
+          )}
+          {photoState.showInitialLoading ? (
             <div className="flex justify-center py-16">
               <Spinner size="lg" color="primary" />
             </div>
-          ) : photos.length === 0 ? (
+          ) : photoState.showNoMatches ? (
             <div className="py-16 text-center text-sm text-zinc-500 dark:text-zinc-400">
               No matching photos — try adjusting your filters.
             </div>
-          ) : (
+          ) : photos.length > 0 ? (
             <>
               {selectionMode ? (
                 <PhotoGrid
                   photos={photos}
                   selection={selection}
-                  onSelectionChange={setSelection}
+                  onSelectionChange={next => { setSelectionLibrary(gridLibrary); setSelection(next); }}
                 />
               ) : viewMode === 'date' ? (
                 <div>
@@ -561,43 +692,42 @@ export default function LibraryView() {
                       {section.label}
                       <span className="ml-1.5 text-zinc-400 dark:text-zinc-500 font-normal">· {section.photos.length}</span>
                     </h3>,
-                    <div key={`${section.key}-g`} className="photo-grid mb-6">
-                      {section.photos.map((p, i) => (
-                        <PhotoItem
-                          key={p.id}
-                          p={p}
-                          index={section.startIndex + i}
-                          viewMode="positive"
-                          onSelect={(idx) => setViewerIndex(idx)}
-                          onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
-                          onEditTags={(photo) => setEditingTagsPhoto(photo)}
-                          onDeletePhoto={handleDeleteOne}
-                        />
-                      ))}
-                    </div>,
+                    <AdaptivePhotoGrid key={`${section.key}-g`} className="mb-6" photos={section.photos} gallerySize={photos.length}
+                      ref={grid => setGrid(section.key, section.photos, grid)} renderPhoto={(p, i) => (
+                      <PhotoItem
+                        key={p.id}
+                        thumbnailRef={node => setThumbnail(p.id, node)}
+                        p={p}
+                        index={section.startIndex + i}
+                        viewMode="positive"
+                        onSelect={(idx) => { openedPhoto.current = p.id; setViewerIndex(idx); }}
+                        onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
+                        onEditTags={(photo) => setEditingTagsPhoto(photo)}
+                        onDeletePhoto={handleDeleteOne}
+                      />
+                    )} />,
                   ])}
                 </div>
               ) : (
-                <div className="photo-grid">
-                  {photos.map((p, idx) => (
-                    <PhotoItem
-                      key={p.id}
-                      p={p}
-                      index={idx}
-                      viewMode="positive"
-                      onSelect={(i) => setViewerIndex(i)}
-                      onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
-                      onEditTags={(photo) => setEditingTagsPhoto(photo)}
-                      onDeletePhoto={handleDeleteOne}
-                    />
-                  ))}
-                </div>
+                <AdaptivePhotoGrid photos={photos} ref={grid => setGrid('all', photos, grid)} renderPhoto={(p, idx) => (
+                  <PhotoItem
+                    key={p.id}
+                    thumbnailRef={node => setThumbnail(p.id, node)}
+                    p={p}
+                    index={idx}
+                    viewMode="positive"
+                    onSelect={(i) => { openedPhoto.current = p.id; setViewerIndex(i); }}
+                    onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
+                    onEditTags={(photo) => setEditingTagsPhoto(photo)}
+                    onDeletePhoto={handleDeleteOne}
+                  />
+                )} />
               )}
               <div className="flex flex-col items-center gap-2 mt-6">
                 <span className="text-xs text-zinc-500 dark:text-zinc-400">
                   {photos.length} / {total} loaded
                 </span>
-                {hasMore && (
+                {hasMore && !isError && (
                   <Button
                     size="sm"
                     variant="flat"
@@ -609,29 +739,31 @@ export default function LibraryView() {
                 )}
               </div>
             </>
-          )}
+          ) : null}
         </main>
       </div>
 
       {selectionMode && selection.size > 0 && (
         <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-xl bg-white dark:bg-zinc-800 shadow-lg border border-zinc-200 dark:border-zinc-700 px-4 py-2">
           <span className="text-sm text-zinc-600 dark:text-zinc-300 mr-1">{selection.size} selected</span>
-          <Button size="sm" variant="flat" onPress={() => setShowAlbumPicker(true)}>
+          <Button size="sm" variant="flat" isDisabled={batchMutation.isPending} onPress={openAlbumPicker}>
             <BookMarked className="w-4 h-4" /> Add to album
           </Button>
           <Button
             size="sm"
             variant="flat"
-            isLoading={favoriteMutation.isPending}
-            onPress={() => favoriteMutation.mutate({ ids: [...selection], rating: 1 })}
+            isDisabled={batchMutation.isPending}
+            isLoading={batchMutation.isPending && batchMutation.variables?.rating === 1}
+            onPress={() => startBatch('favorite', 1)}
           >
             <Heart className="w-4 h-4" /> Favorite
           </Button>
           <Button
             size="sm"
             variant="flat"
-            isLoading={favoriteMutation.isPending}
-            onPress={() => favoriteMutation.mutate({ ids: [...selection], rating: 0 })}
+            isDisabled={batchMutation.isPending}
+            isLoading={batchMutation.isPending && batchMutation.variables?.rating === 0}
+            onPress={() => startBatch('favorite', 0)}
           >
             <Heart className="w-4 h-4" /> Unfavorite
           </Button>
@@ -639,12 +771,13 @@ export default function LibraryView() {
             size="sm"
             variant="flat"
             color="danger"
-            isLoading={deleteMutation.isPending}
+            isDisabled={batchMutation.isPending}
+            isLoading={batchMutation.isPending && batchMutation.variables?.action === 'delete'}
             onPress={handleBatchDelete}
           >
             <Trash2 className="w-4 h-4" /> Delete
           </Button>
-          <Button size="sm" variant="light" onPress={() => setSelection(new Set())}>
+          <Button size="sm" variant="light" onPress={() => { selectionEpoch.current++; setBatchError(''); setSelection(new Set()); }}>
             Clear
           </Button>
         </div>
@@ -667,16 +800,26 @@ export default function LibraryView() {
       )}
 
       {viewerIndex !== null && (
-        <ImageViewer images={photos} index={viewerIndex} onClose={() => setViewerIndex(null)} />
+        <ImageViewer images={photos} index={viewerIndex} preserveIdentity onPhotoUpdate={change => change?.rating === undefined && queryClient.invalidateQueries({ queryKey: ['library-photos'] })} onPhotoDeleted={removeDeletedPhoto} onClose={(id) => {
+          returnToPhoto.current = { id };
+          setViewerIndex(null);
+        }} />
       )}
 
       <AlbumPickerModal
         isOpen={showAlbumPicker}
-        onClose={() => setShowAlbumPicker(false)}
-        count={selection.size}
+        onClose={closeAlbumPicker}
         isPending={addToAlbumMutation.isPending}
-        onPick={(album) => addToAlbumMutation.mutate({ albumId: album.id, ids: [...selection] })}
+        error={addToAlbumMutation.error}
+        failedAlbum={addToAlbumMutation.variables?.album}
+        onPick={submitAlbum}
       />
+      {albumNotice && (
+        <div role="status" className="fixed bottom-4 right-4 z-50 flex items-center gap-2 rounded-lg bg-zinc-900 px-4 py-2 text-sm text-white shadow-lg">
+          {albumNotice}
+          <button type="button" aria-label="Dismiss" onClick={() => setAlbumNotice('')}><X size={16} /></button>
+        </div>
+      )}
     </div>
   );
 }
@@ -766,8 +909,8 @@ function FacetValueList({ rows, selected, onToggle }) {
   );
 }
 
-function AlbumPickerModal({ isOpen, onClose, count, isPending, onPick }) {
-  const { data: albums = [], isLoading } = useQuery({
+function AlbumPickerModal({ isOpen, onClose, error, failedAlbum, isPending, onPick }) {
+  const { data: albums = [], isLoading, isError, refetch } = useQuery({
     queryKey: ['albums'],
     queryFn: () => getAlbums(),
     enabled: isOpen,
@@ -779,10 +922,18 @@ function AlbumPickerModal({ isOpen, onClose, count, isPending, onPick }) {
       <ModalContent>
         <ModalHeader>Add to album</ModalHeader>
         <ModalBody>
+          {error && <div role="alert" className="text-sm text-danger">
+            Could not add photos to {failedAlbum?.title}. {error.message}
+            {failedAlbum && albums.some(album => album.id === failedAlbum.id) && (
+              <Button size="sm" variant="light" onPress={() => onPick(failedAlbum)}>Retry</Button>
+            )}
+          </div>}
           {isLoading ? (
             <div className="flex justify-center py-10">
               <Spinner size="lg" color="primary" />
             </div>
+          ) : isError ? (
+            <div role="alert">Could not load albums. <Button size="sm" onPress={() => refetch()}>Reload albums</Button></div>
           ) : albums.length === 0 ? (
             <div className="py-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
               No albums yet — create one on the Albums page first.

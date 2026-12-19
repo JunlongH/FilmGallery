@@ -45,3 +45,9 @@ export function parseLocalDate(value: any): Date | null {
   const d = new Date(normalized);
   return isNaN(d.getTime()) ? null : d;
 }
+
+export function photoCaptureDate(photo?: { date_taken?: string | null; effective_date_taken?: string | null; effective_time_taken?: string | null } | null) {
+  if (photo?.effective_date_taken === undefined) return photo?.date_taken;
+  if (!photo.effective_date_taken || !photo.effective_time_taken) return photo.effective_date_taken;
+  return `${photo.effective_date_taken}T${photo.effective_time_taken}`;
+}

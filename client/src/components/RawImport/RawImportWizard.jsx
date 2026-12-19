@@ -14,7 +14,6 @@ import {
   getRawDecoderStatus,
   getSupportedRawFormats,
   previewRawFile,
-  extractRawMetadata,
   importRawFile
 } from '../../api';
 
@@ -24,8 +23,7 @@ const DEFAULT_OPTIONS = {
   whiteBalance: 'camera',
   quality: 'high',
   halfSize: false,
-  autoRotate: true,
-  outputFormat: 'tiff'
+  saveOriginalRaw: false
 };
 
 // 色彩空间选项
@@ -42,9 +40,7 @@ const COLOR_SPACES = [
 const WHITE_BALANCE_OPTIONS = [
   { value: 'camera', label: '相机白平衡' },
   { value: 'auto', label: '自动白平衡' },
-  { value: 'daylight', label: '日光' },
-  { value: 'tungsten', label: '钨丝灯' },
-  { value: 'fluorescent', label: '荧光灯' }
+  { value: 'daylight', label: '日光' }
 ];
 
 // 质量选项
@@ -52,12 +48,6 @@ const QUALITY_OPTIONS = [
   { value: 'preview', label: '预览 (快速)' },
   { value: 'standard', label: '标准' },
   { value: 'high', label: '高质量' }
-];
-
-// 输出格式选项
-const OUTPUT_FORMATS = [
-  { value: 'tiff', label: 'TIFF (16-bit, 推荐)' },
-  { value: 'ppm', label: 'PPM (无压缩)' }
 ];
 
 export default function RawImportWizard({ 
@@ -82,6 +72,8 @@ export default function RawImportWizard({
   
   const fileInputRef = useRef(null);
   const dropZoneRef = useRef(null);
+  const previewRequest = useRef(null);
+  useEffect(() => () => previewRequest.current?.abort(), []);
 
   // 初始化：检查解码器状态
   useEffect(() => {
@@ -95,9 +87,6 @@ export default function RawImportWizard({
     try {
       const status = await getRawDecoderStatus();
       setDecoderStatus(status);
-      if (!status.available) {
-        setError('RAW 解码器不可用。请确保已安装 dcraw。');
-      }
     } catch (err) {
       setError('无法检查 RAW 解码器状态');
       console.error('Failed to check decoder status:', err);
@@ -108,7 +97,8 @@ export default function RawImportWizard({
     try {
       const result = await getSupportedRawFormats();
       if (result.success) {
-        setSupportedFormats(result.formats);
+        const formats = result.formats?.extensions || result.formats;
+        if (Array.isArray(formats)) setSupportedFormats(formats.map(ext => ext.replace(/^\./, '').toLowerCase()));
       }
     } catch (err) {
       console.error('Failed to load supported formats:', err);
@@ -118,8 +108,7 @@ export default function RawImportWizard({
   // 文件验证
   const isValidRawFile = useCallback((file) => {
     const ext = file.name.split('.').pop().toLowerCase();
-    return supportedFormats.includes(ext) || 
-           ['dng', 'cr2', 'cr3', 'arw', 'nef', 'orf', 'raf', 'rw2', 'pef', 'srw', 'raw', '3fr', 'fff', 'iiq', 'dcr', 'kdc', 'mrw', 'x3f'].includes(ext);
+    return supportedFormats.includes(ext);
   }, [supportedFormats]);
 
   // 处理文件选择
@@ -180,18 +169,25 @@ export default function RawImportWizard({
   const handleFileInputChange = (e) => {
     if (e.target.files?.length > 0) {
       handleFiles(e.target.files);
+      e.target.value = '';
     }
   };
 
   // 移除文件
   const removeFile = (fileId) => {
+    if (previewData?.fileId === fileId) setPreviewData(null);
     setFiles(prev => prev.filter(f => f.id !== fileId));
   };
 
   // 预览文件
   const previewFile = async (fileItem) => {
+    if (fileItem.preview) { setPreviewData(fileItem.preview); return; }
+    previewRequest.current?.abort();
+    const request = new AbortController();
+    previewRequest.current = request;
     setPreviewLoading(true);
     setPreviewData(null);
+    setError(null);
     
     try {
       // 更新文件状态
@@ -199,31 +195,35 @@ export default function RawImportWizard({
         f.id === fileItem.id ? { ...f, status: 'previewing' } : f
       ));
 
-      // 获取预览和元数据
-      const [preview, metadata] = await Promise.all([
-        previewRawFile(fileItem.file),
-        extractRawMetadata(fileItem.file)
-      ]);
-
+      const { isComputeAvailable } = await import('../../services/ComputeService');
+      const compute = await isComputeAvailable();
+      request.signal.throwIfAborted();
+      let result;
+      if (compute) {
+        const preview = await previewRawFile(fileItem.file, request.signal);
+        result = preview.result;
+      } else {
+        const { decodeFilmSource } = await import('../../services/filmSourceDecode');
+        const decoded = await decodeFilmSource(await fileItem.file.arrayBuffer(), 'raw', 1024, request.signal, false, { rawPreview: true });
+        result = { previewUrl: decoded.canvas.toDataURL('image/jpeg', 0.85), metadata: decoded.metadata };
+      }
+      request.signal.throwIfAborted();
+      const preview = { fileId: fileItem.id, fileName: fileItem.name, ...result };
       setFiles(prev => prev.map(f => 
         f.id === fileItem.id 
-          ? { ...f, status: 'pending', preview: preview.previewPath, metadata: metadata.metadata } 
+          ? { ...f, status: 'pending', preview }
           : f
       ));
 
-      setPreviewData({
-        fileId: fileItem.id,
-        fileName: fileItem.name,
-        previewUrl: preview.success ? preview.previewPath : null,
-        metadata: metadata.success ? metadata.metadata : null
-      });
+      setPreviewData(preview);
     } catch (err) {
-      console.error('Preview failed:', err);
+      if (request.signal.aborted) return;
+      setError(err.message || '无法生成 RAW 预览');
       setFiles(prev => prev.map(f => 
         f.id === fileItem.id ? { ...f, status: 'pending', error: err.message } : f
       ));
     } finally {
-      setPreviewLoading(false);
+      if (previewRequest.current === request) setPreviewLoading(false);
     }
   };
 
@@ -313,6 +313,9 @@ export default function RawImportWizard({
 
   // 关闭/重置
   const handleClose = () => {
+    previewRequest.current?.abort();
+    previewRequest.current = null;
+    setPreviewLoading(false);
     setStep(1);
     setFiles([]);
     setOptions(DEFAULT_OPTIONS);
@@ -339,7 +342,7 @@ export default function RawImportWizard({
         {/* 标题栏 */}
         <div className="raw-import-wizard-header">
           <h2>RAW 文件导入</h2>
-          <button className="close-btn" onClick={handleClose}>&times;</button>
+          <button className="close-btn" disabled={importing} onClick={step === 4 ? handleComplete : handleClose}>&times;</button>
         </div>
 
         {/* 步骤指示器 */}
@@ -375,14 +378,7 @@ export default function RawImportWizard({
         {decoderStatus && !decoderStatus.available && (
           <div className="raw-import-warning">
             <h4>⚠️ RAW 解码器未安装</h4>
-            <p>需要安装 dcraw 才能解码 RAW 文件。</p>
-            <p>
-              Windows: 下载 dcraw.exe 并添加到 PATH
-              <br />
-              Mac: <code>brew install dcraw</code>
-              <br />
-              Linux: <code>sudo apt install dcraw</code>
-            </p>
+            <p>服务器未能加载 LibRaw。请检查服务器的 RAW 解码组件。</p>
           </div>
         )}
 
@@ -437,12 +433,12 @@ export default function RawImportWizard({
                           <button 
                             className="preview-btn"
                             onClick={(e) => { e.stopPropagation(); previewFile(fileItem); }}
-                            disabled={previewLoading}
+                            aria-label={`预览 ${fileItem.name}`} disabled={previewLoading}
                           >
                             👁️
                           </button>
                           <button 
-                            className="remove-btn"
+                            className="remove-btn" disabled={previewLoading}
                             onClick={(e) => { e.stopPropagation(); removeFile(fileItem.id); }}
                           >
                             ✕
@@ -476,10 +472,10 @@ export default function RawImportWizard({
                         <span className="label">相机:</span>
                         <span className="value">{previewData.metadata.camera || 'N/A'}</span>
                       </div>
-                      {previewData.metadata.timestamp && (
+                      {previewData.metadata.date && (
                         <div className="metadata-item">
                           <span className="label">拍摄时间:</span>
-                          <span className="value">{new Date(previewData.metadata.timestamp).toLocaleString()}</span>
+                          <span className="value">{new Date(previewData.metadata.date).toLocaleString()}</span>
                         </div>
                       )}
                     </div>
@@ -504,6 +500,9 @@ export default function RawImportWizard({
                       <option key={cs.value} value={cs.value}>{cs.label}</option>
                     ))}
                   </select>
+                  {options.colorSpace === 'raw' && (
+                    <small>相机原生通道需要专用配置才能还原颜色。要在 FilmLab 中直接调色，请选择 sRGB 或其他有配置的色彩空间。</small>
+                  )}
                 </div>
 
                 {/* 白平衡 */}
@@ -535,14 +534,7 @@ export default function RawImportWizard({
                 {/* 输出格式 */}
                 <div className="option-group">
                   <label>输出格式</label>
-                  <select 
-                    value={options.outputFormat}
-                    onChange={(e) => updateOption('outputFormat', e.target.value)}
-                  >
-                    {OUTPUT_FORMATS.map(f => (
-                      <option key={f.value} value={f.value}>{f.label}</option>
-                    ))}
-                  </select>
+                  <span>16 位 TIFF</span>
                 </div>
 
                 {/* 半尺寸选项 */}
@@ -557,15 +549,15 @@ export default function RawImportWizard({
                   </label>
                 </div>
 
-                {/* 自动旋转 */}
+                {/* 保留上传原件 */}
                 <div className="option-group checkbox">
                   <label>
                     <input 
                       type="checkbox"
-                      checked={options.autoRotate}
-                      onChange={(e) => updateOption('autoRotate', e.target.checked)}
+                      checked={options.saveOriginalRaw}
+                      onChange={(e) => updateOption('saveOriginalRaw', e.target.checked)}
                     />
-                    自动旋转
+                    一并保存原始 RAW 文件
                   </label>
                 </div>
               </div>

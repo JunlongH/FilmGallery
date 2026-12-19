@@ -1,5 +1,5 @@
 // src/components/NewRollForm.jsx
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { getFilms, getMetadataOptions, createRollUnified, updateRoll, getFilmItems } from '../api';
@@ -31,7 +31,8 @@ export default function NewRollForm({ onCreated }) {
   // const [previews, setPreviews] = useState([]); // Replaced by useFilePreviews
   const previews = useFilePreviews(files);
   const [uploadProgress, setUploadProgress] = useState(null);
-  const [useTwoStep, setUseTwoStep] = useState(false); // default simplified pipeline
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [dialog, setDialog] = useState({ isOpen: false, title: '', message: '' });
   const [rollLocations, setRollLocations] = useState([]);
   const PROCESS_PRESETS = ['C-41', 'E-6', 'BW', 'ECN-2'];
@@ -103,7 +104,7 @@ export default function NewRollForm({ onCreated }) {
           develop_lab: info.develop_lab || '',
           develop_process: info.develop_process || '',
           develop_date: info.develop_date || '',
-          develop_cost: info.develop_cost || '',
+          develop_cost: info.develop_cost ?? '',
           develop_note: info.develop_note || ''
         }));
       }
@@ -207,6 +208,9 @@ export default function NewRollForm({ onCreated }) {
 
   async function handleSubmit(e) {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
     try {
       if (startDate && endDate && new Date(startDate) > new Date(endDate)) {
         showAlert('Invalid Date', 'Start date cannot be later than end date');
@@ -232,7 +236,8 @@ export default function NewRollForm({ onCreated }) {
         scan_lab: scanLab || null,
         scan_date: scanDate || null,
         scan_cost: scanCost ? Number(scanCost) : null,
-        scan_notes: scanNotes || null
+        scan_notes: scanNotes || null,
+        ...Object.fromEntries(Object.entries(develop).filter(([, value]) => value !== '' && value != null))
       };
       const fields = useInventory && filmItemId
         ? { ...fieldsBase, film_item_id: filmItemId }
@@ -277,17 +282,15 @@ export default function NewRollForm({ onCreated }) {
       const res = await createRollUnified({
         fields,
         files,
-        useTwoStep,
         isNegative,
         uploadType,
         isOriginal: isOriginalUpload,
         onProgress: p => setUploadProgress(p)
       });
-      setUploadProgress(null);
       if (res && res.ok) {
         setFiles([]); 
         try {
-          await updateRoll(res.roll.id, { locations: rollLocations.map(l => l.location_id), ...develop });
+          await updateRoll(res.roll.id, { locations: rollLocations.map(l => l.location_id) });
           
           // Film item status is already updated by the server based on its current state:
           // - If was 'sent_to_lab' -> becomes 'developed' (scans uploaded)
@@ -311,21 +314,16 @@ export default function NewRollForm({ onCreated }) {
       console.error('Upload error:', err);
       console.error('Error stack:', err.stack);
       
-      // Provide more user-friendly error messages
       let errorMessage = err.message || String(err);
-      
-      // Check for common OneDrive/TIF upload issues
-      if (errorMessage.includes('timeout') || errorMessage.includes('timed out')) {
-        errorMessage = '上传超时。请检查：\n1. TIF文件是否过大（建议<100MB）\n2. OneDrive是否正在同步（可暂停同步后重试）\n3. 网络连接是否稳定';
-      } else if (errorMessage.includes('EBUSY') || errorMessage.includes('EPERM') || errorMessage.includes('locked')) {
-        errorMessage = '文件被占用，无法上传。可能原因：\n1. OneDrive正在同步该文件夹\n2. 其他程序正在访问文件\n\n建议：暂停OneDrive同步，稍后重试';
-      } else if (errorMessage.includes('Failed to process') || errorMessage.includes('Sharp')) {
-        errorMessage = '图片处理失败。可能原因：\n1. TIF文件损坏或格式不支持\n2. 文件过大导致内存不足\n\n建议：尝试较小的文件或转换为JPEG格式';
-      } else if (errorMessage.includes('OneDrive')) {
-        errorMessage = 'OneDrive同步冲突。建议：\n1. 暂停OneDrive同步\n2. 稍等片刻后重试\n3. 或将文件移动到非OneDrive目录';
+      if (/network error|failed to (?:fetch|connect)|timeout|timed out/i.test(errorMessage)) {
+        errorMessage = '连接中断或请求超时。请先检查图库中是否已创建胶卷，再决定是否重试。\n\n' + errorMessage;
       }
-      
+
       showAlert('上传错误', errorMessage);
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+      setUploadProgress(null);
     }
   }
 
@@ -658,15 +656,7 @@ export default function NewRollForm({ onCreated }) {
                 <span style={{ color: '#334155' }}>上传原始底片 (Upload Original)</span>
               </label>
               
-              <label style={{ display:'flex', alignItems:'center', gap:8, cursor: 'pointer', userSelect:'none' }}>
-                <input 
-                  type="checkbox" 
-                  checked={useTwoStep} 
-                  onChange={e=>setUseTwoStep(e.target.checked)} 
-                  style={{ width: 15, height: 15, accentColor: '#0ea5e9' }}
-                />
-                <span style={{ color: '#334155' }}>Two-step upload</span>
-              </label>
+
             </div>
 
             {/* Hint Text */}
@@ -886,13 +876,13 @@ export default function NewRollForm({ onCreated }) {
           color: '#1e40af',
           border: '1px solid #93c5fd'
         }}>
-          Uploading: {uploadProgress}%
+          {uploadProgress >= 100 ? 'Processing on server…' : `Uploading: ${uploadProgress}%`}
         </div>
       )}
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: 12 }}>
-        <button className="fg-btn fg-btn-primary" type="submit" disabled={uploadProgress !== null} style={{ minWidth: 140, padding: '12px 24px', fontSize: 15, fontWeight: 600 }}>
-          {uploadProgress !== null ? 'Uploading...' : 'Create Roll'}
+        <button className="fg-btn fg-btn-primary" type="submit" disabled={submitting} style={{ minWidth: 140, padding: '12px 24px', fontSize: 15, fontWeight: 600 }}>
+          {submitting ? (uploadProgress === null || uploadProgress >= 100 ? 'Processing…' : 'Uploading…') : 'Create Roll'}
         </button>
       </div>
       {showMapper && (

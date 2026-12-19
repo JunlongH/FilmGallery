@@ -2,6 +2,7 @@
  * AI 路由
  * 
  * POST /api/ai/chat          — 发送消息（SSE 流式响应）
+ * POST /api/ai/ui-intent     — 从客户端当前可用的界面动作中选择一步
  * GET  /api/ai/config        — 获取配置（API Key 脱敏）
  * PUT  /api/ai/config        — 更新配置
  * POST /api/ai/config/test   — 测试连接
@@ -20,29 +21,57 @@ const path    = require('path');
 const fs      = require('fs');
 const sharp   = require('sharp');
 
-const { getAIConfig, updateAIConfig, isAIAvailable } = require('../services/ai-config');
+const { getAIConfig, updateAIConfig, bindModelCredentials, bindLoadedModel, isAIAvailable, getKeyMigrationError } = require('../services/ai-config');
 const aiGateway    = require('../services/ai-gateway');
 const orchestrator = require('../services/ai-orchestrator');
-const { getAsync, allAsync, runAsync } = require('../utils/db-helpers');
+const { getAsync, allAsync, runAsync, withTransaction } = require('../utils/db-helpers');
 const { uploadsDir, rollsDir } = require('../config/paths');
+const { decryptApiKey, encryptApiKey } = require('../services/ai-keystore');
+const planUiIntent = require('./ai-ui-intent');
 
 // 图片分辨率映射（最长边像素）
 const RESOLUTIONS = { low: 240, medium: 768, high: 1024, full: 2048 };
 
+async function decodeModelKey(model) {
+  if (!model?.api_key) return model;
+  model = bindLoadedModel(model);
+  if (!model.api_key) return model;
+  const stored = model.api_key;
+  model.api_key = decryptApiKey(stored);
+  if (model.api_key && !stored.startsWith('enc:') && !stored.startsWith('aes:')) {
+    await runAsync('UPDATE ai_models SET api_key = ? WHERE id = ? AND api_key = ?', [encryptApiKey(model.api_key), model.id, stored]);
+  }
+  return model;
+}
+
 // ─── 中间件：AI 可用性检查（配置端点免检） ───
 router.use(async (req, res, next) => {
+  if (getKeyMigrationError?.()) return res.status(503).json({ error: 'AI key migration failed; restore key storage and restart the server.' });
   if (req.path.startsWith('/config')) return next();
   if (req.path.startsWith('/conversations')) return next();
   if (req.path.startsWith('/shortcuts')) return next();
   if (req.path.startsWith('/templates')) return next();
   if (req.path.startsWith('/models')) return next();
   if (req.path.startsWith('/confirm')) return next();
-  const available = await isAIAvailable();
+  try {
+  let available = await isAIAvailable();
+  if (req.path === '/ui-intent' && process.env.AI_ENABLED !== '0' && process.env.AI_ENABLED !== 'false') {
+    const model = await getAsync('SELECT id, model_id, api_base_url, api_key, (SELECT api_base_url FROM ai_config WHERE id = 1) AS stored_global_base FROM ai_models WHERE enabled = 1 AND is_default_text = 1 ORDER BY sort_order, id LIMIT 1');
+    res.locals.uiModel = await decodeModelKey(model);
+    available = available || !!res.locals.uiModel?.api_key;
+  }
+  if (!available && req.path === '/chat' && req.body?.model_id && process.env.AI_ENABLED !== '0' && process.env.AI_ENABLED !== 'false') {
+    const model = await getAsync('SELECT api_key FROM ai_models WHERE id = ? AND enabled = 1', [req.body.model_id]);
+    available = !!(model?.api_key && decryptApiKey(model.api_key));
+  }
   if (!available) {
     return res.status(503).json({ error: 'AI 未配置。请在设置中填写 API Key。' });
   }
   next();
+  } catch (err) { next(err); }
 });
+
+router.post('/ui-intent', planUiIntent);
 
 // ─────────────── POST /chat — SSE 流式聊天 ───────────────
 router.post('/chat', async (req, res, next) => {
@@ -58,7 +87,9 @@ router.post('/chat', async (req, res, next) => {
   res.setHeader('X-Accel-Buffering', 'no');   // 禁止 Nginx 缓冲
   res.flushHeaders();
 
-  const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+  const controller = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+  const send = (data) => { if (!controller.signal.aborted) res.write(`data: ${JSON.stringify(data)}\n\n`); };
 
   try {
     const imageContents = await prepareImageAttachments(attachments);
@@ -72,7 +103,7 @@ router.post('/chat', async (req, res, next) => {
     // 加载模型配置（如指定）
     let modelOverride = null;
     if (model_id) {
-      modelOverride = await getAsync('SELECT * FROM ai_models WHERE id = ? AND enabled = 1', [model_id]);
+      modelOverride = await decodeModelKey(await getAsync('SELECT *, (SELECT api_base_url FROM ai_config WHERE id = 1) AS stored_global_base FROM ai_models WHERE id = ? AND enabled = 1', [model_id]));
     }
 
     for await (const event of orchestrator.handleMessage({
@@ -82,6 +113,7 @@ router.post('/chat', async (req, res, next) => {
       imageContents,
       template,
       modelOverride,
+      signal: controller.signal,
     })) {
       send(event);
     }
@@ -89,8 +121,7 @@ router.post('/chat', async (req, res, next) => {
     console.error('[AI Chat Error]', err);
     send({ type: 'error', message: err.message || 'Internal server error' });
   } finally {
-    res.write('data: [DONE]\n\n');
-    res.end();
+    if (!controller.signal.aborted) { res.write('data: [DONE]\n\n'); res.end(); }
   }
 });
 
@@ -142,6 +173,8 @@ router.put('/config', async (req, res, next) => {
     await updateAIConfig(req.body);
     res.json({ success: true });
   } catch (err) {
+    if (err.code === 'CONFIG_ENDPOINT_CHANGED') return res.status(409).json({ code: err.code, error: err.message });
+    if (err.code === 'ENV_KEY_ORIGIN_LOCKED') return res.status(400).json({ code: err.code, error: err.message });
     res.status(400).json({ error: err.message });
   }
 });
@@ -171,15 +204,31 @@ router.get('/config/models', async (req, res, next) => {
 // GET /conversations
 router.get('/conversations', async (req, res, next) => {
   try {
+    const search = String(req.query.search || '').trim();
+    const params = [];
+    let where = '';
+    let limit = 50;
+    if (search) {
+      const escaped = search.replace(/[\\%_]/g, '\\$&');
+      where = `WHERE c.title LIKE ? ESCAPE '\\' OR EXISTS (
+        SELECT 1 FROM ai_messages matched
+        WHERE matched.conversation_id = c.id AND matched.content LIKE ? ESCAPE '\\'
+      )`;
+      params.push(`%${escaped}%`, `%${escaped}%`);
+      limit = 200;
+    }
+    params.push(limit);
     const convs = await allAsync(`
       SELECT c.id, c.title, c.platform, c.created_at, c.updated_at,
-             COUNT(m.id) AS message_count
+             (SELECT COUNT(*) FROM ai_messages counted WHERE counted.conversation_id = c.id) AS message_count,
+             (SELECT summary.content FROM ai_messages summary
+              WHERE summary.conversation_id = c.id AND summary.role = 'user'
+              ORDER BY summary.created_at ASC LIMIT 1) AS summary
       FROM ai_conversations c
-      LEFT JOIN ai_messages m ON m.conversation_id = c.id
-      GROUP BY c.id
+      ${where}
       ORDER BY c.updated_at DESC
-      LIMIT 50
-    `);
+      LIMIT ?
+    `, params);
     res.json(convs);
   } catch (err) {
     next(err);
@@ -435,6 +484,7 @@ router.get('/models/configured', async (req, res, next) => {
     // 脱敏 api_key
     const safe = rows.map(r => {
       const out = { ...r };
+      if (out.api_key) out.api_key = decryptApiKey(out.api_key);
       if (out.api_key) {
         const k = out.api_key;
         out.api_key_display = k.length > 8
@@ -464,6 +514,7 @@ router.post('/models/configured', async (req, res, next) => {
     }
     const now = new Date().toISOString();
 
+    const credential = await bindModelCredentials({}, { api_base_url, api_key });
     // 如果设为默认，先取消同类型的其他默认
     if (is_default_text) {
       await runAsync('UPDATE ai_models SET is_default_text = 0');
@@ -476,7 +527,7 @@ router.post('/models/configured', async (req, res, next) => {
       `INSERT INTO ai_models (name, model_id, provider, capabilities, api_base_url, api_key, enabled, is_default_text, is_default_vision, sort_order, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [name.trim(), model_id.trim(), provider || 'openai', capabilities || 'text',
-       api_base_url || null, api_key || null, enabled ?? 1,
+       credential.base, credential.key, enabled ?? 1,
        is_default_text ?? 0, is_default_vision ?? 0, sort_order ?? 99, now, now]
     );
     const row = await getAsync('SELECT * FROM ai_models WHERE id = ?', [result.lastID]);
@@ -492,42 +543,26 @@ router.post('/models/configured', async (req, res, next) => {
 // PUT /models/configured/:id — 更新模型
 router.put('/models/configured/:id', async (req, res, next) => {
   try {
-    const existing = await getAsync('SELECT * FROM ai_models WHERE id = ?', [req.params.id]);
-    if (!existing) return res.status(404).json({ error: 'Not found' });
-
-    const { name, model_id, provider, capabilities, api_base_url, api_key, enabled, is_default_text, is_default_vision, sort_order } = req.body;
-    const now = new Date().toISOString();
-
-    if (is_default_text) {
-      await runAsync('UPDATE ai_models SET is_default_text = 0');
-    }
-    if (is_default_vision) {
-      await runAsync('UPDATE ai_models SET is_default_vision = 0');
-    }
-
-    await runAsync(
-      `UPDATE ai_models SET name=?, model_id=?, provider=?, capabilities=?, api_base_url=?, enabled=?,
-       is_default_text=?, is_default_vision=?, sort_order=?, updated_at=? WHERE id=?`,
-      [
-        name?.trim() || existing.name,
-        model_id?.trim() || existing.model_id,
-        provider || existing.provider,
-        capabilities || existing.capabilities,
-        api_base_url !== undefined ? api_base_url : existing.api_base_url,
-        enabled ?? existing.enabled,
-        is_default_text ?? existing.is_default_text,
-        is_default_vision ?? existing.is_default_vision,
-        sort_order ?? existing.sort_order,
-        now, req.params.id,
-      ]
-    );
-
-    // api_key 单独处理（只有明确传入时才更新）
-    if (api_key !== undefined) {
-      await runAsync('UPDATE ai_models SET api_key = ? WHERE id = ?', [api_key || null, req.params.id]);
-    }
-
-    const row = await getAsync('SELECT * FROM ai_models WHERE id = ?', [req.params.id]);
+    const row = await withTransaction(async () => {
+      const existing = await getAsync('SELECT * FROM ai_models WHERE id = ?', [req.params.id]);
+      if (!existing) return null;
+      const { name, model_id, provider, capabilities, enabled, is_default_text, is_default_vision, sort_order } = req.body;
+      const credential = await bindModelCredentials(existing, req.body);
+      if (is_default_text) await runAsync('UPDATE ai_models SET is_default_text = 0');
+      if (is_default_vision) await runAsync('UPDATE ai_models SET is_default_vision = 0');
+      await runAsync(
+        `UPDATE ai_models SET name=?, model_id=?, provider=?, capabilities=?, api_base_url=?, api_key=?, enabled=?,
+         is_default_text=?, is_default_vision=?, sort_order=?, updated_at=? WHERE id=?`,
+        [
+          name?.trim() || existing.name, model_id?.trim() || existing.model_id, provider || existing.provider,
+          capabilities || existing.capabilities, credential.base, credential.key, enabled ?? existing.enabled,
+          is_default_text ?? existing.is_default_text, is_default_vision ?? existing.is_default_vision,
+          sort_order ?? existing.sort_order, new Date().toISOString(), req.params.id,
+        ]
+      );
+      return getAsync('SELECT * FROM ai_models WHERE id = ?', [req.params.id]);
+    });
+    if (!row) return res.status(404).json({ error: 'Not found' });
     if (row.api_key) { delete row.api_key; row.api_key_set = true; } else { row.api_key_set = false; }
     res.json(row);
   } catch (err) {

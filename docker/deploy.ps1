@@ -1,254 +1,123 @@
-# FilmGallery NAS Server - Windows 部署脚本
-# 用法: .\deploy.ps1 [start|stop|restart|status|logs|backup]
-
 param(
-    [Parameter(Position=0)]
-    [ValidateSet('start', 'stop', 'restart', 'status', 'logs', 'backup', 'update', 'help')]
-    [string]$Command = 'help'
+    [ValidateSet('start','stop','restart','status','logs','update','uninstall','backup','help')]
+    [string]$Command = 'help',
+    [string]$BackupDirectory
 )
-
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $ScriptDir
-
-# 颜色输出函数
-function Write-Info {
-    param([string]$Message)
-    Write-Host "[INFO] $Message" -ForegroundColor Blue
-}
-
-function Write-Success {
-    param([string]$Message)
-    Write-Host "[SUCCESS] $Message" -ForegroundColor Green
-}
-
-function Write-Warning {
-    param([string]$Message)
-    Write-Host "[WARNING] $Message" -ForegroundColor Yellow
-}
-
-function Write-Error {
-    param([string]$Message)
-    Write-Host "[ERROR] $Message" -ForegroundColor Red
-}
-
-# 检查依赖
-function Test-Requirements {
-    Write-Info "检查系统依赖..."
-    
-    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-        Write-Error "Docker 未安装，请先安装 Docker Desktop"
-        exit 1
+$ErrorActionPreference = 'Stop'
+function Resolve-PhysicalDirectory([string]$Path, [int]$Depth = 0) {
+    if ($Depth -gt 64) { throw 'Directory link depth exceeded.' }
+    $dir = Get-Item -LiteralPath $Path -Force
+    if (!$dir.PSIsContainer) { throw "Directory required: $Path" }
+    if ($dir.LinkType -and $dir.Target) {
+        $target = @($dir.Target)[0]
+        if (![IO.Path]::IsPathRooted($target)) { $target = Join-Path $dir.Parent.FullName $target }
+        return Resolve-PhysicalDirectory $target ($Depth + 1)
     }
-    
-    if (-not (Get-Command docker-compose -ErrorAction SilentlyContinue)) {
-        Write-Error "Docker Compose 未安装，请先安装 Docker Compose"
-        exit 1
-    }
-    
-    Write-Success "系统依赖检查通过"
+    if (!$dir.Parent) { return $dir.FullName }
+    return Join-Path (Resolve-PhysicalDirectory $dir.Parent.FullName $Depth) $dir.Name
 }
-
-# 初始化配置
-function Initialize-Config {
-    Write-Info "初始化配置文件..."
-    
-    if (-not (Test-Path ".env")) {
-        if (Test-Path ".env.example") {
-            Copy-Item ".env.example" ".env"
-            Write-Success "已从 .env.example 创建 .env 文件"
-            Write-Warning "请编辑 .env 文件以配置数据路径"
-        } else {
-            Write-Error ".env.example 文件不存在"
-            exit 1
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    switch ($Command) {
+        { $_ -in 'start','update' } {
+            $config = docker compose config --format json | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Invalid Compose configuration.' }
+            $mount = $config.services.filmgallery.volumes | Where-Object { $_.type -eq 'bind' -and $_.target -eq '/srv/filmgallery' }
+            $src = Resolve-PhysicalDirectory $mount.source
+            $project = Resolve-PhysicalDirectory $PSScriptRoot
+            $sep = [IO.Path]::DirectorySeparatorChar
+            if (("$src$sep").StartsWith("$project$sep", [StringComparison]::OrdinalIgnoreCase)) { throw 'The library must be outside the deployment directory.' }
+            docker compose up -d
         }
-    } else {
-        Write-Info ".env 文件已存在，跳过创建"
-    }
-}
-
-# 创建数据目录
-function New-Directories {
-    Write-Info "创建数据目录..."
-    
-    # 读取 .env 配置
-    $env = @{}
-    Get-Content ".env" | ForEach-Object {
-        if ($_ -match '^([^#][^=]+)=(.*)$') {
-            $env[$matches[1].Trim()] = $matches[2].Trim()
+        'stop'      { docker compose stop }
+        'restart'   { docker compose restart }
+        'uninstall' { docker compose down }
+        'status'    { docker compose ps -a }
+        'logs'      { docker compose logs -f --tail=100 }
+        'backup' {
+            if (!(Test-Path -LiteralPath $BackupDirectory -PathType Container)) { throw 'Existing backup directory required.' }
+            $id = docker compose ps -aq filmgallery
+            if ($LASTEXITCODE -ne 0 -or !$id) { throw 'Stop the existing container before backing up.' }
+            $info = docker inspect $id | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $info.State.Status -ne 'exited') { throw 'Stop FilmGallery before backing up.' }
+            $mount = @($info.Mounts | Where-Object { $_.Type -eq 'bind' -and $_.Destination -eq '/srv/filmgallery' })
+            if ($mount.Count -ne 1) { throw 'Expected exactly one library bind mount.' }
+            $config = docker compose config --format json | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Invalid Compose configuration.' }
+            $configured = @($config.services.filmgallery.volumes | Where-Object { $_.type -eq 'bind' -and $_.target -eq '/srv/filmgallery' })
+            if ($configured.Count -ne 1) { throw 'Expected exactly one configured library bind mount.' }
+            $src = Resolve-PhysicalDirectory $configured[0].source
+            # Docker Desktop may report its VM-side mount path rather than the
+            # Windows source. If so, bind the stopped container to the exact
+            # current Compose service configuration using its immutable labels.
+            $nativeMatch = $false
+            if (Test-Path -LiteralPath $mount[0].Source -PathType Container) {
+                $inspected = Resolve-PhysicalDirectory $mount[0].Source
+                $nativeMatch = [string]::Equals($src, $inspected, [StringComparison]::OrdinalIgnoreCase)
+                if (!$nativeMatch) { throw 'Container library bind differs from the configured library.' }
+            } else {
+                $hashOutput = @(docker compose config --hash filmgallery)
+                if ($LASTEXITCODE -ne 0 -or $hashOutput.Count -ne 1 -or $hashOutput[0] -notmatch '^filmgallery\s+([a-fA-F0-9]+)$') {
+                    throw 'Unable to verify the Compose service configuration.'
+                }
+                $expectedHash = $Matches[1]
+                $labels = $info.Config.Labels
+                if ($labels.'com.docker.compose.service' -ne 'filmgallery' -or
+                    $labels.'com.docker.compose.project' -ne $config.name -or
+                    $labels.'com.docker.compose.config-hash' -ne $expectedHash) {
+                    throw 'The stopped container does not match the current Compose configuration.'
+                }
+            }
+            $dest = Resolve-PhysicalDirectory $BackupDirectory
+            $sep = [IO.Path]::DirectorySeparatorChar
+            if (("$dest$sep").StartsWith("$src$sep", [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Use a backup directory outside the library.'
+            }
+            $out = Join-Path $dest ("filmgallery-" + [Guid]::NewGuid() + ".tar")
+            $partial = "$out.partial"
+            $checksum = "$out.sha256"
+            $checksumPartial = "$checksum.partial"
+            $archiveMoved = $false
+            $partialCreated = $false
+            $checksumCreated = $false
+            $complete = $false
+            try {
+                $file = [IO.File]::Open($partial, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                $file.Close()
+                $partialCreated = $true
+                $archiveName = [IO.Path]::GetFileName($partial)
+                # Root in the helper can read a library owned by the service UID;
+                # Docker Desktop maps the backup bind back to the current host ACL.
+                docker run --rm --network none --user 0 --volumes-from "${id}:ro" --volume "${dest}:/backup" --entrypoint /bin/sh $info.Image -c 'test -s /srv/filmgallery/film.db && test -d /srv/filmgallery/uploads && exec flock --shared --nonblock /srv/filmgallery/.filmgallery.lock tar -C /srv/filmgallery -cf "/backup/$1" .' sh $archiveName
+                if ($LASTEXITCODE -ne 0) { throw 'Archive creation failed.' }
+                tar -tf $partial | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Archive validation failed.' }
+                $sha256 = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $archiveStream = [IO.File]::OpenRead($partial)
+                    try {
+                        $hash = [BitConverter]::ToString($sha256.ComputeHash($archiveStream)).Replace('-', '').ToLowerInvariant()
+                    } finally { $archiveStream.Dispose() }
+                } finally { $sha256.Dispose() }
+                $file = [IO.File]::Open($checksumPartial, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                $checksumCreated = $true
+                try {
+                    $bytes = [Text.Encoding]::ASCII.GetBytes("$hash  $([IO.Path]::GetFileName($out))`n")
+                    $file.Write($bytes, 0, $bytes.Length)
+                } finally { $file.Close() }
+                # File.Move fails rather than replacing a previous backup.
+                [IO.File]::Move($partial, $out)
+                $archiveMoved = $true
+                [IO.File]::Move($checksumPartial, $checksum)
+                $complete = $true
+                Write-Output $out
+            } finally {
+                if ($partialCreated -and (Test-Path -LiteralPath $partial)) { Remove-Item -LiteralPath $partial -Force }
+                if ($checksumCreated -and (Test-Path -LiteralPath $checksumPartial)) { Remove-Item -LiteralPath $checksumPartial -Force }
+                if ($archiveMoved -and !$complete -and (Test-Path -LiteralPath $out)) { Remove-Item -LiteralPath $out -Force }
+            }
         }
+        'help' { Write-Output 'Usage: deploy.ps1 start|stop|restart|status|logs|update|uninstall|backup BACKUP_DIR'; return }
     }
-    
-    $dataPath = if ($env.DATA_PATH) { $env.DATA_PATH } else { "./data" }
-    $uploadsPath = if ($env.UPLOADS_PATH) { $env.UPLOADS_PATH } else { "./uploads" }
-    
-    New-Item -ItemType Directory -Force -Path $dataPath | Out-Null
-    New-Item -ItemType Directory -Force -Path "$uploadsPath/thumbnails" | Out-Null
-    New-Item -ItemType Directory -Force -Path "$uploadsPath/processed" | Out-Null
-    New-Item -ItemType Directory -Force -Path "$uploadsPath/raw" | Out-Null
-    
-    Write-Success "数据目录创建完成"
-}
-
-# 启动服务
-function Start-Service {
-    Write-Info "启动 FilmGallery NAS Server..."
-    
-    Test-Requirements
-    Initialize-Config
-    New-Directories
-    
-    docker-compose up -d
-    
-    Write-Success "服务启动成功"
-    Write-Info "等待健康检查..."
-    Start-Sleep -Seconds 5
-    
-    Get-Status
-}
-
-# 停止服务
-function Stop-Service {
-    Write-Info "停止 FilmGallery NAS Server..."
-    
-    docker-compose down
-    
-    Write-Success "服务已停止"
-}
-
-# 重启服务
-function Restart-Service {
-    Write-Info "重启 FilmGallery NAS Server..."
-    
-    Stop-Service
-    Start-Sleep -Seconds 2
-    Start-Service
-}
-
-# 查看状态
-function Get-Status {
-    Write-Info "FilmGallery 服务状态："
-    Write-Host ""
-    
-    docker-compose ps
-    
-    Write-Host ""
-    Write-Info "健康状态："
-    
-    $container = docker ps --filter "name=filmgallery-server" --format "{{.Status}}"
-    if ($container -match "healthy") {
-        Write-Success "服务运行正常 (healthy)"
-    } elseif ($container -match "starting") {
-        Write-Warning "服务正在启动 (starting)"
-    } elseif ($container) {
-        Write-Error "服务不健康 (unhealthy)"
-    } else {
-        Write-Error "服务未运行"
-    }
-    
-    Write-Host ""
-    Write-Info "访问地址："
-    
-    # 读取端口配置
-    $env = @{}
-    Get-Content ".env" | ForEach-Object {
-        if ($_ -match '^([^#][^=]+)=(.*)$') {
-            $env[$matches[1].Trim()] = $matches[2].Trim()
-        }
-    }
-    $port = if ($env.PORT) { $env.PORT } else { "4000" }
-    
-    $localIP = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias "以太网*" | Select-Object -First 1).IPAddress
-    if (-not $localIP) {
-        $localIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^169\.' -and $_.IPAddress -ne '127.0.0.1' } | Select-Object -First 1).IPAddress
-    }
-    
-    Write-Host "  本地: http://localhost:$port/api/discover"
-    if ($localIP) {
-        Write-Host "  局域网: http://${localIP}:$port/api/discover"
-    }
-}
-
-# 查看日志
-function Show-Logs {
-    Write-Info "查看服务日志 (Ctrl+C 退出)..."
-    docker-compose logs -f --tail=100
-}
-
-# 备份数据
-function Backup-Data {
-    Write-Info "备份数据..."
-    
-    # 读取配置
-    $env = @{}
-    Get-Content ".env" | ForEach-Object {
-        if ($_ -match '^([^#][^=]+)=(.*)$') {
-            $env[$matches[1].Trim()] = $matches[2].Trim()
-        }
-    }
-    
-    $dataPath = if ($env.DATA_PATH) { $env.DATA_PATH } else { "./data" }
-    $backupDir = "$dataPath/backups"
-    $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
-    
-    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
-    
-    # 备份数据库
-    $dbPath = "$dataPath/film.db"
-    if (Test-Path $dbPath) {
-        Copy-Item $dbPath "$backupDir/film.db.backup_$timestamp"
-        Write-Success "数据库已备份到: $backupDir/film.db.backup_$timestamp"
-    } else {
-        Write-Warning "数据库文件不存在，跳过备份"
-    }
-    
-    # 列出最近的备份
-    Write-Host ""
-    Write-Info "最近的备份文件："
-    Get-ChildItem $backupDir | Sort-Object LastWriteTime -Descending | Select-Object -First 5 | Format-Table Name, Length, LastWriteTime
-}
-
-# 更新服务
-function Update-Service {
-    Write-Info "更新 FilmGallery..."
-    
-    docker-compose pull
-    docker-compose up -d
-    docker image prune -f
-    
-    Write-Success "更新完成"
-}
-
-# 显示帮助
-function Show-Help {
-    Write-Host "FilmGallery NAS Server - 部署管理脚本"
-    Write-Host ""
-    Write-Host "用法: .\deploy.ps1 [命令]"
-    Write-Host ""
-    Write-Host "命令:"
-    Write-Host "  start       启动服务"
-    Write-Host "  stop        停止服务"
-    Write-Host "  restart     重启服务"
-    Write-Host "  status      查看状态"
-    Write-Host "  logs        查看日志"
-    Write-Host "  backup      备份数据"
-    Write-Host "  update      更新服务"
-    Write-Host "  help        显示帮助"
-    Write-Host ""
-    Write-Host "示例:"
-    Write-Host "  .\deploy.ps1 start    # 启动服务"
-    Write-Host "  .\deploy.ps1 logs     # 查看日志"
-    Write-Host ""
-}
-
-# 主函数
-switch ($Command) {
-    'start'   { Start-Service }
-    'stop'    { Stop-Service }
-    'restart' { Restart-Service }
-    'status'  { Get-Status }
-    'logs'    { Show-Logs }
-    'backup'  { Backup-Data }
-    'update'  { Update-Service }
-    'help'    { Show-Help }
-    default   { Show-Help }
-}
+    if ($LASTEXITCODE -ne 0) { throw "Deployment command failed ($LASTEXITCODE)." }
+} finally { Pop-Location }

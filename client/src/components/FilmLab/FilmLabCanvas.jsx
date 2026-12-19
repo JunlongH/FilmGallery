@@ -1,14 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { isRectValid, getPresetRatio } from './utils';
+import useFilmLabViewport from './useFilmLabViewport';
 
 export default function FilmLabCanvas({
   canvasRef,
   origCanvasRef,
-  zoom, setZoom,
-  pan, setPan,
-  isPanning,
-  handleWheel,
-  handlePanStart,
+  viewRef,
   isCropping,
   rotation, setRotation,
   onRotateStart,
@@ -32,6 +29,7 @@ export default function FilmLabCanvas({
   const [localCropRect, setLocalCropRect] = useState(null);
   const [isReady, setIsReady] = useState(false);
   const splitDragCleanupRef = useRef(null);
+  const { viewportRef, sceneRef, percentRef, dragged } = useFilmLabViewport(viewRef);
 
   // Poll for canvas size match to ensure overlay sync
   useEffect(() => {
@@ -283,47 +281,43 @@ export default function FilmLabCanvas({
     }
   };
 
-  const handleSplitDrag = (e) => {
-    if (compareMode !== 'split') return;
-    const wrapper = e.currentTarget.parentElement;
-    const rect = wrapper.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const ratio = Math.min(1, Math.max(0, x / rect.width));
-    setCompareSlider(ratio);
-  };
-
   const handleBarMouseDown = (e) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    const move = (ev) => handleSplitDrag(ev);
+    splitDragCleanupRef.current?.();
+    const move = (event) => {
+      if (!(event.buttons & 1)) return up();
+      const rect = sceneRef.current.getBoundingClientRect();
+      setCompareSlider(Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)));
+    };
     const up = () => {
       window.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', up);
+      window.removeEventListener('blur', up);
       splitDragCleanupRef.current = null;
     };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
-    splitDragCleanupRef.current = () => {
-      window.removeEventListener('mousemove', move);
-      window.removeEventListener('mouseup', up);
-    };
+    window.addEventListener('blur', up);
+    splitDragCleanupRef.current = up;
   };
 
   return (
     <div 
-      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', padding: 20, background: '#000', cursor: isPanning ? 'grabbing' : 'grab', position: 'relative' }}
-      onWheel={handleWheel}
-      onMouseDown={handlePanStart}
+      ref={viewportRef}
+      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', padding: 20, background: '#000', cursor: 'grab', position: 'relative' }}
+      onMouseDown={e => viewRef.current?.startPan(e)}
     >
       {/* Zoom Controls */}
       <div 
         style={{ position: 'absolute', bottom: 20, left: 20, display: 'flex', gap: 8, zIndex: 100 }}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <button className="iv-btn" onClick={() => { setZoom(1); setPan({x:0,y:0}); }}>Fit</button>
-        <button className="iv-btn" onClick={() => setZoom(z => Math.max(0.1, z / 1.2))}>-</button>
-        <span style={{ background: '#333', padding: '6px 10px', borderRadius: 4, fontSize: 12, minWidth: 40, textAlign: 'center' }}>{Math.round(zoom * 100)}%</span>
-        <button className="iv-btn" onClick={() => setZoom(z => Math.min(10, z * 1.2))}>+</button>
+        <button className="iv-btn" onClick={() => viewRef.current?.reset()}>Fit</button>
+        <button className="iv-btn" onClick={() => viewRef.current?.zoomBy(1 / 1.2)}>-</button>
+        <span ref={percentRef} style={{ background: '#333', padding: '6px 10px', borderRadius: 4, fontSize: 12, minWidth: 40, textAlign: 'center' }}>100%</span>
+        <button className="iv-btn" onClick={() => viewRef.current?.zoomBy(1.2)}>+</button>
       </div>
 
       {/* Sensitive Rotation Slider (Only when cropping) */}
@@ -351,24 +345,22 @@ export default function FilmLabCanvas({
         </div>
       )}
 
-      <div style={{ 
+      <div ref={sceneRef} style={{
         position: 'relative', 
         display: 'inline-block', 
         boxShadow: '0 0 30px rgba(0,0,0,0.8)',
-        transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-        transformOrigin: 'center',
-        transition: isPanning ? 'none' : 'transform 0.1s ease-out'
+        transformOrigin: 'center'
       }}>
         {/* Processed Canvas */}
         <canvas 
           ref={canvasRef} 
-          onClick={handleCanvasClick}
+          onClick={e => { if (!dragged.current) handleCanvasClick(e); }}
           style={{ 
             display: 'block', 
             maxWidth: '100%', 
             maxHeight: 'calc(100vh - 40px)', 
             objectFit: 'contain',
-            cursor: isPicking ? 'crosshair' : 'default',
+            cursor: isPicking ? 'crosshair' : 'inherit',
             opacity: compareMode === 'original' ? 0 : 1,
             filter: 'none',
             mixBlendMode: 'normal'
@@ -382,20 +374,15 @@ export default function FilmLabCanvas({
             position: 'absolute',
             top: 0,
             left: 0,
-            width: compareMode === 'split' ? `${compareSlider * 100}%` : '100%',
+            width: '100%',
             height: '100%',
-            overflow: 'hidden'
+            clipPath: compareMode === 'split' ? `inset(0 ${(1 - compareSlider) * 100}% 0 0)` : undefined
           }}>
             <canvas
               ref={origCanvasRef}
               style={{
                 display: 'block',
-                // 修复（P4）：split 模式下原图 canvas 不应被外层裁剪容器压缩。
-                // 令 canvas 宽度为容器宽度的倒数倍，使其在视觉上保持完整尺寸，
-                // 仅由外层 overflow:hidden 裁剪显示左半部分（与右侧处理图对齐）。
-                width: compareMode === 'split' && compareSlider > 0.01
-                  ? `${100 / compareSlider}%`
-                  : '100%',
+                width: '100%',
                 height: '100%',
                 objectFit: 'contain',
               }}

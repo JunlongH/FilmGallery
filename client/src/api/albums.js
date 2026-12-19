@@ -43,7 +43,11 @@ export async function setAlbumCover(id, photoId) {
 }
 
 export async function addAlbumPhotos(id, photoIds) {
-  return postJson(`/api/albums/${id}/photos`, { photo_ids: photoIds });
+  const result = await postJson(`/api/albums/${id}/photos`, { photo_ids: photoIds });
+  if (result?.ok !== true || !Number.isSafeInteger(result.added) || result.added < 0) {
+    throw new Error('The server did not confirm the album update.');
+  }
+  return result;
 }
 
 export async function removeAlbumPhoto(albumId, photoId) {

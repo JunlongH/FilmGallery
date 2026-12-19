@@ -26,6 +26,10 @@ export default function DigitalImportWizard() {
     const n = raw ? Number(raw) : NaN;
     return Number.isFinite(n) && n > 0 ? n : null;
   });
+  const returnAfterCancel = useRef(albumId ? `/albums/${albumId}` : '/library');
+  const [cancelRequested, setCancelRequested] = useState(false);
+  const [pollAttempt, setPollAttempt] = useState(0);
+  const [pollFailed, setPollFailed] = useState(false);
   const [sessionTitle, setSessionTitle] = useState('');
   const [jobId, setJobId] = useState(null);
   const [progress, setProgress] = useState(null);
@@ -93,11 +97,18 @@ export default function DigitalImportWizard() {
         const p = await getDigitalImportProgress(jobId);
         if (cancelled) return;
         setProgress(p);
+        if (p.status === 'cancelled' || p.status === 'interrupted') {
+          queryClient.invalidateQueries({ queryKey: ['library-photos'] });
+          queryClient.invalidateQueries({ queryKey: ['albums'] });
+          // Cancellation is asynchronous. Keep the final state visible so a
+          // partial import is never mistaken for an empty/cancelled import.
+          return;
+        }
         if (p.status === 'completed') {
           queryClient.invalidateQueries({ queryKey: ['albums'] });
           queryClient.invalidateQueries({ queryKey: ['library-photos'] });
           if ((p.failed || 0) === 0) {
-            setTimeout(() => navigate(albumIdRef.current ? `/albums/${albumIdRef.current}` : '/library'), 1500);
+            timer = setTimeout(() => navigate(albumIdRef.current ? `/albums/${albumIdRef.current}` : '/library'), 1500);
             return;
           }
           const errs = Array.isArray(p.errors) ? p.errors : [];
@@ -119,19 +130,26 @@ export default function DigitalImportWizard() {
           return;
         }
       } catch (err) {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) { setError(err.message); setPollFailed(true); }
         return;
       }
       if (!cancelled) timer = setTimeout(poll, 1000);
     };
     timer = setTimeout(poll, 1000);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [jobId]);
+  }, [jobId, pollAttempt, queryClient, navigate]);
 
   async function handleCancel() {
-    if (!jobId) return;
-    try { await cancelDigitalImport(jobId); } catch {}
-    navigate('/library');
+    if (!jobId || cancelRequested) return;
+    setCancelRequested(true);
+    try {
+      await cancelDigitalImport(jobId);
+    } catch (err) {
+      setCancelRequested(false);
+      setError(err.message || 'Cancellation failed. Check import progress and try again.');
+    }
+    setPollFailed(false);
+    setPollAttempt(attempt => attempt + 1);
   }
 
   function handleReset() {
@@ -165,6 +183,11 @@ export default function DigitalImportWizard() {
         <div className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 flex items-center gap-2">
           <AlertCircle className="w-5 h-5 flex-shrink-0" />
           <span className="text-sm">{error}</span>
+          {pollFailed && <Button size="sm" onPress={() => {
+            setPollFailed(false);
+            setError(null);
+            setPollAttempt(attempt => attempt + 1);
+          }}>Retry progress</Button>}
           <button onClick={() => setError(null)} className="ml-auto"><X className="w-4 h-4" /></button>
         </div>
       )}
@@ -271,7 +294,7 @@ export default function DigitalImportWizard() {
                     color="primary"
                     onPress={() => navigate(albumIdRef.current ? `/albums/${albumIdRef.current}` : '/library')}
                   >
-                    Go to library
+                    {albumId ? 'Go to album' : 'Go to library'}
                   </Button>
                 </div>
               )}
@@ -281,11 +304,23 @@ export default function DigitalImportWizard() {
                   color="primary"
                   onPress={() => navigate(albumIdRef.current ? `/albums/${albumIdRef.current}` : '/library')}
                 >
-                  Back to library
+                  {albumId ? 'Back to album' : 'Back to library'}
                 </Button>
               )}
-              {progress.status !== 'completed' && progress.status !== 'failed' && (
-                <Button variant="flat" color="danger" onPress={handleCancel}>Cancel Import</Button>
+              {progress.status === 'cancelled' && (
+                <div className="flex flex-col items-center gap-3">
+                  <p className="text-amber-500">Remaining import cancelled. {progress.result?.imported ?? progress.done ?? 0} photo(s) were imported.</p>
+                  <Button onPress={() => navigate(returnAfterCancel.current)}>{albumId ? 'Go to album' : 'Go to library'}</Button>
+                </div>
+              )}
+              {progress.status === 'interrupted' && (
+                <div className="flex flex-col items-center gap-3">
+                  <p className="text-amber-500">Import interrupted by server restart. {progress.result?.imported ?? progress.done ?? 0} photo(s) were imported.</p>
+                  <Button onPress={() => navigate(returnAfterCancel.current)}>{albumId ? 'Go to album' : 'Go to library'}</Button>
+                </div>
+              )}
+              {!['completed', 'failed', 'cancelled', 'interrupted'].includes(progress.status) && (
+                <Button variant="flat" color="danger" isDisabled={cancelRequested} onPress={handleCancel}>{cancelRequested ? 'Cancelling…' : 'Cancel import'}</Button>
               )}
             </>
           ) : (

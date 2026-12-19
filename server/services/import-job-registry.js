@@ -5,9 +5,8 @@
  * and cancellation. The render-worker-pool has no progress/cancellation
  * support (audit §3), so digital import builds its own lightweight job layer.
  *
- * Jobs are lost on process restart — acceptable because imports are short-lived
- * (minutes). The persistent import_batch_id in digital_sessions allows Phase 2
- * recovery of incomplete batches.
+ * The route persists terminal receipts and session associations in SQLite.
+ * This registry holds the owning process's live progress and cancellation flag.
  *
  * Job lifecycle:
  *   pending → running → completed | failed | cancelled
@@ -60,6 +59,7 @@ function create(opts = {}) {
     currentFile: null,
     errors: [],
     cancelled: false,
+    committing: false,
     result: null,
     startedAt: Date.now(),
     endedAt: null,
@@ -147,8 +147,16 @@ function fail(jobId, message) {
 function cancel(jobId) {
   const job = jobs.get(jobId);
   if (!job) return false;
-  if (job.status === STATUS.COMPLETED || job.status === STATUS.FAILED) return false;
+  if (job.committing || job.status === STATUS.COMPLETED || job.status === STATUS.FAILED || job.status === STATUS.CANCELLED) return false;
   job.cancelled = true;
+  return true;
+}
+
+// Establish the commit boundary synchronously with cancellation requests.
+function beginCommit(jobId) {
+  const job = jobs.get(jobId);
+  if (!job || job.cancelled || job.status !== STATUS.RUNNING) return false;
+  job.committing = true;
   return true;
 }
 
@@ -156,10 +164,11 @@ function cancel(jobId) {
  * Mark a job as cancelled (called by the worker after cleanup).
  * @param {string} jobId
  */
-function markCancelled(jobId) {
+function markCancelled(jobId, result = null) {
   const job = jobs.get(jobId);
   if (!job) return;
   job.status = STATUS.CANCELLED;
+  job.result = result;
   job.endedAt = Date.now();
   job.currentFile = null;
 }
@@ -206,6 +215,7 @@ module.exports = {
   complete,
   fail,
   cancel,
+  beginCommit,
   markCancelled,
   isCancelled,
   status,

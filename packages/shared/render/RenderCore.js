@@ -23,14 +23,15 @@
 
 'use strict';
 
+const { sampleLUT3DFloat } = require('./sample-lut');
 const { DEFAULT_CURVES, DEFAULT_WB_PARAMS, CONTRAST_MID_GRAY } = require('../filmLabConstants');
 const { buildToneLUT } = require('../filmLabToneLUT');
 const { buildCurveLUT, buildCurveLUTFloat } = require('../filmLabCurves');
-const { computeWBGains } = require('../filmLabWhiteBalance');
+const { computeWBGains, solveTempTintFromSample } = require('../filmLabWhiteBalance');
 const { applyInversion, applyLogBaseCorrectionRGB, applyLinearBaseCorrectionRGB } = require('../filmLabInversion');
 const { applyFilmCurve, applyFilmCurveFloat, FILM_CURVE_PROFILES } = require('../filmLabCurve');
-const { applyHSL, DEFAULT_HSL_PARAMS, isDefaultHSL } = require('../filmLabHSL');
-const { applySplitTone, DEFAULT_SPLIT_TONE_PARAMS, isDefaultSplitTone, prepareSplitTone, applySplitToneFast } = require('../filmLabSplitTone');
+const { applyHSL, applyHSLFloat, DEFAULT_HSL_PARAMS, isDefaultHSL } = require('../filmLabHSL');
+const { applySplitTone, DEFAULT_SPLIT_TONE_PARAMS, isDefaultSplitTone, prepareSplitTone, applySplitToneFast, prepareSplitToneFloat, applySplitToneFloat } = require('../filmLabSplitTone');
 const { applySaturationFloat, applySaturation, isDefaultSaturation } = require('../filmLabSaturation');
 const MathOps = require('./math');
 
@@ -156,9 +157,9 @@ class RenderCore {
 
       // 3D LUT
       lut1: input.lut1 ?? null,
-      lut1Intensity: input.lut1Intensity ?? 1.0,
+      lut1Intensity: input.lut1Intensity ?? input.lut1?.intensity ?? 1.0,
       lut2: input.lut2 ?? null,
-      lut2Intensity: input.lut2Intensity ?? 1.0,
+      lut2Intensity: input.lut2Intensity ?? input.lut2?.intensity ?? 1.0,
 
       // 几何 (由调用者处理，这里仅记录)
       rotation: input.rotation ?? 0,
@@ -269,6 +270,8 @@ class RenderCore {
       lut2Intensity: p.lut2Intensity,
       // Q18: Precompute split tone tint colors once per frame
       splitToneCtx: prepareSplitTone(p.splitToning),
+      splitToneFloatCtx: prepareSplitToneFloat(p.splitToning),
+      hslFloatParams: isDefaultHSL(p.hslParams) ? null : p.hslParams,
       // P1-13: 预构建胶片曲线 LUT（enabled=false 时为空壳，查找时短路）
       filmCurveCtx,
       // X2.1: 帧级色调常量
@@ -354,6 +357,202 @@ class RenderCore {
     return { enabled: true, lut8, lutFloatR, lutFloatG, lutFloatB, FLOAT_LUT_MAX };
   }
 
+  measureWhiteBalance(rgba, { automatic = false } = {}) {
+    const sample = [0, 0, 0];
+    let r = 0, g = 0, b = 0, totalWeight = 0;
+    for (let i = 0; i < rgba.length; i += 4) {
+      if (rgba[i + 3] < 128) continue;
+      const sr = rgba[i], sg = rgba[i + 1], sb = rgba[i + 2];
+      if ((sr === 0 && sg === 0 && sb === 0) || (sr === 255 && sg === 255 && sb === 255)) continue;
+      this.processPixelFloat(sr / 255, sg / 255, sb / 255, sample, true);
+      const [pr, pg, pb] = sample;
+      const low = Math.min(pr, pg, pb), high = Math.max(pr, pg, pb);
+      if (high <= 0.5 / 255 || low >= 254.5 / 255) continue;
+      let weight = 1;
+      if (automatic) {
+        const luminance = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+        if (luminance < 10 / 255 || luminance > 245 / 255) continue;
+        weight = (low / high) ** 2;
+      }
+      r += weight * pr;
+      g += weight * pg;
+      b += weight * pb;
+      totalWeight += weight;
+    }
+    if (!totalWeight) return null;
+    return solveTempTintFromSample([r * 255 / totalWeight, g * 255 / totalWeight, b * 255 / totalWeight], this.params);
+  }
+
+  measureAutoLevelCurves(rgba) {
+    const original = this.params.curves;
+    const sampler = new RenderCore({ ...this.params, saturation: 0 });
+    sampler.luts = {
+      ...this.prepareLUTs(),
+      lutRf: null, lutGf: null, lutBf: null,
+      hslFloatParams: null, splitToneFloatCtx: null,
+    };
+    const histograms = Array.from({ length: 3 }, () => new Uint32Array(256));
+    const rgb = [0, 0, 0];
+    let count = 0;
+    for (let i = 0; i < rgba.length; i += 4) {
+      if (rgba[i + 3] === 0) continue;
+      sampler.processPixelFloat(rgba[i] / 255, rgba[i + 1] / 255, rgba[i + 2] / 255, rgb);
+      for (let c = 0; c < 3; c++) histograms[c][Math.round(rgb[c] * 255)]++;
+      count++;
+    }
+    if (!count) return original;
+
+    let curves = original;
+    const tail = Math.ceil(count * 0.001);
+    for (const [c, name] of ['red', 'green', 'blue'].entries()) {
+      const bins = histograms[c];
+      let low = 0, high = 255;
+      let lowCount = bins[low], highCount = bins[high];
+      while (lowCount < tail) lowCount += bins[++low];
+      while (highCount < tail) highCount += bins[--high];
+      if (low >= high) continue;
+      const current = original[name] ?? DEFAULT_CURVES[name];
+      if (current.length === 2 && current[0].x === low && current[0].y === 0 &&
+          current[1].x === high && current[1].y === 255) continue;
+      if (curves === original) curves = { ...original };
+      curves[name] = [{ x: low, y: 0 }, { x: high, y: 255 }];
+    }
+    return curves;
+  }
+
+  _filmBaseTransmittance(value, curveLut) {
+    const t = value / 255;
+    const curved = curveLut ? this._sampleCurveLUTFloatHQ(t, curveLut) : t;
+    return this.params.linearDomainInversion ? MathOps.srgbToLinear(curved) : curved;
+  }
+
+  measureFilmBase(rgba, { automatic = false } = {}) {
+    let omitNearWhite = false;
+    const lumaAt = i => {
+      const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+      const minimum = Math.min(r, g, b);
+      if (rgba[i + 3] < 128 || minimum <= 8) return -1;
+      if (omitNearWhite && minimum >= 250) return -1;
+      return Math.round(r * 0.299 + g * 0.587 + b * 0.114);
+    };
+    let low = 0, high = 255;
+    if (automatic) {
+      const bins = new Uint32Array(256);
+      const nearWhite = new Uint32Array(256);
+      let valid = 0, colored = 0;
+      for (let i = 0; i < rgba.length; i += 4) {
+        const luma = lumaAt(i);
+        if (luma < 0) continue;
+        bins[luma]++;
+        valid++;
+        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+        const minimum = Math.min(r, g, b);
+        if (minimum >= 250) nearWhite[luma]++;
+        if (Math.max(r, g, b) - minimum >= 12) colored++;
+      }
+      omitNearWhite = colored > valid * 0.05;
+      if (omitNearWhite) {
+        for (let value = 250; value < bins.length; value++) {
+          bins[value] -= nearWhite[value];
+          valid -= nearWhite[value];
+        }
+      }
+      if (!valid) return null;
+      const tail = Math.floor(valid * 0.005);
+      let above = 0;
+      while (above + bins[high] <= tail) above += bins[high--];
+      low = Math.ceil(high * 0.95);
+    }
+
+    const curve = (this.luts || this.prepareLUTs()).filmCurveCtx;
+    const luts = [curve.lutFloatR, curve.lutFloatG, curve.lutFloatB];
+    const channels = Array.from({ length: 3 }, () => new Uint32Array(256));
+    const frame = automatic ? Array.from({ length: 3 }, () => new Uint32Array(256)) : null;
+    let count = 0, frameCount = 0;
+    for (let i = 0; i < rgba.length; i += 4) {
+      const luma = lumaAt(i);
+      if (automatic && rgba[i + 3] >= 128 &&
+          !(omitNearWhite && Math.min(rgba[i], rgba[i + 1], rgba[i + 2]) >= 250)) {
+        for (let c = 0; c < 3; c++) frame[c][rgba[i + c]]++;
+        frameCount++;
+      }
+      if (luma < low || luma > high) continue;
+      for (let c = 0; c < 3; c++) channels[c][rgba[i + c]]++;
+      count++;
+    }
+    if (!count) return null;
+    const quantile = (bins, rank) => {
+      let value = 0, cumulative = bins[0];
+      while (cumulative < rank) cumulative += bins[++value];
+      return value;
+    };
+    const reference = [];
+    for (let c = 0; c < 3; c++) {
+      const bins = channels[c];
+      if (automatic) {
+        const candidate = quantile(bins, count * 0.95);
+        if (quantile(frame[c], frameCount * 0.95) > candidate + 1) return null;
+        const value = Math.max(candidate, quantile(frame[c], frameCount * 0.995));
+        reference.push(this._filmBaseTransmittance(value, luts[c]));
+      } else {
+        let sum = 0;
+        for (let value = 0; value < bins.length; value++) {
+          if (bins[value]) sum += this._filmBaseTransmittance(value, luts[c]) * bins[value];
+        }
+        reference.push(sum / count);
+      }
+    }
+    const [r, g, b] = reference;
+    if (![r, g, b].every(t => t > 0 && Number.isFinite(1 / t))) return null;
+    const density = t => -Math.log10(Math.max(0.001, t));
+    return {
+      baseRed: 1 / r, baseGreen: 1 / g, baseBlue: 1 / b,
+      baseDensityR: density(r), baseDensityG: density(g), baseDensityB: density(b),
+    };
+  }
+
+  // Measure the input to the density-levels stage. RGB channels are independent
+  // up to this point, so each occupied 8-bit bin needs just one conversion.
+  measureLogDensityLevels(rgba) {
+    const counts = Array.from({ length: 3 }, () => new Uint32Array(256));
+    let samples = 0;
+    for (let i = 0; i < rgba.length; i += 4) {
+      if (rgba[i + 3] === 0) continue;
+      counts[0][rgba[i]]++;
+      counts[1][rgba[i + 1]]++;
+      counts[2][rgba[i + 2]]++;
+      samples++;
+    }
+    if (!samples) return null;
+
+    const curve = (this.luts || this.prepareLUTs()).filmCurveCtx;
+    const p = this.params;
+    const tail = Math.ceil(samples * 0.005);
+    const channelRange = (counts, curveLut, baseDensity) => {
+      const bins = new Uint32Array(300);
+      for (let value = 0; value < counts.length; value++) {
+        if (!counts[value]) continue;
+        const transmittance = this._filmBaseTransmittance(value, curveLut);
+        const density = -Math.log10(Math.max(transmittance, 0.001)) - baseDensity;
+        const bin = Math.max(0, Math.min(bins.length - 1, Math.round(density * 100)));
+        bins[bin] += counts[value];
+      }
+
+      let low = 0, high = bins.length - 1;
+      let lowCount = bins[low], highCount = bins[high];
+      while (lowCount < tail) lowCount += bins[++low];
+      while (highCount < tail) highCount += bins[--high];
+      // Preserve the established flat-channel fallback and 0.02 safety margin.
+      if (high === low) high = low + 10;
+      return { min: Math.max(0, low - 2) / 100, max: Math.min(300, high + 2) / 100 };
+    };
+    return {
+      red: channelRange(counts[0], curve.lutFloatR, p.baseDensityR),
+      green: channelRange(counts[1], curve.lutFloatG, p.baseDensityG),
+      blue: channelRange(counts[2], curve.lutFloatB, p.baseDensityB),
+    };
+  }
+
   // ==========================================================================
   // Float Processing (HDR / High Precision)
   // ==========================================================================
@@ -364,7 +563,7 @@ class RenderCore {
    * float precision (0.0 – 1.0+) to preserve dynamic range and avoid
    * 8-bit quantization artifacts.
    *
-   * Input: linear-light RGB (0.0 – 1.0+, may exceed 1.0 for HDR/16-bit).
+   * Input: normalized, sRGB-encoded RGB. The optional linear inversion step decodes its own input.
    * Output: sRGB gamma-encoded RGB (0.0 – 1.0).
    *
    * Pipeline order (mirrors processPixel and GPU shader):
@@ -380,25 +579,24 @@ class RenderCore {
    *  ⑦ HSL Adjustment
    *  ⑧ Split Toning
    *
-   * @param {number} r - Red   (Linear 0.0 – 1.0+)
-   * @param {number} g - Green (Linear 0.0 – 1.0+)
-   * @param {number} b - Blue  (Linear 0.0 – 1.0+)
+   * @param {number} r - Red   (sRGB encoded, normalized)
+   * @param {number} g - Green (sRGB encoded, normalized)
+   * @param {number} b - Blue  (sRGB encoded, normalized)
    * @returns {Array<number>} [r, g, b] sRGB 0.0 – 1.0
    */
-  processPixelFloat(r, g, b, out) {
+  processPixelFloat(r, g, b, out, stopBeforeWhiteBalance = false) {
     const p = this.params;
     const luts = this.luts || this.prepareLUTs();
     const t = luts._tone;
 
     // ① Film Curve (H&D density model) — Q13: per-channel gamma + toe/shoulder
     // P1-13: 使用预构建 LUT（eliminates per-pixel FILM_CURVE_PROFILES lookup + log10/pow）
-    // 1024-entry Float32Array，输入 clamp 到 [0,1] 后量化到 10-bit 索引
+    // Interpolate between density samples to retain sub-10-bit changes.
     const fcCtx = luts.filmCurveCtx;
     if (fcCtx.enabled) {
-      const max = fcCtx.FLOAT_LUT_MAX;
-      r = r <= 0 ? fcCtx.lutFloatR[0] : r >= 1 ? fcCtx.lutFloatR[max] : fcCtx.lutFloatR[(r * max) | 0];
-      g = g <= 0 ? fcCtx.lutFloatG[0] : g >= 1 ? fcCtx.lutFloatG[max] : fcCtx.lutFloatG[(g * max) | 0];
-      b = b <= 0 ? fcCtx.lutFloatB[0] : b >= 1 ? fcCtx.lutFloatB[max] : fcCtx.lutFloatB[(b * max) | 0];
+      r = this._sampleCurveLUTFloatHQ(Math.max(0, Math.min(1, r)), fcCtx.lutFloatR);
+      g = this._sampleCurveLUTFloatHQ(Math.max(0, Math.min(1, g)), fcCtx.lutFloatG);
+      b = this._sampleCurveLUTFloatHQ(Math.max(0, Math.min(1, b)), fcCtx.lutFloatB);
     }
 
     // Phase I：线性域反转 — 片基校正与反转在线性光下进行（物理正确，对齐 darktable/RawTherapee）。
@@ -466,10 +664,18 @@ class RenderCore {
 
     // ③b 3D LUT (after inversion — supports "Inversion LUT" workflows)
     if (luts.lut1) {
-      [r, g, b] = this._sampleLUT3DFloat(r, g, b, luts.lut1, luts.lut1Intensity);
+      [r, g, b] = sampleLUT3DFloat(r, g, b, luts.lut1, luts.lut1Intensity);
     }
     if (luts.lut2) {
-      [r, g, b] = this._sampleLUT3DFloat(r, g, b, luts.lut2, luts.lut2Intensity);
+      [r, g, b] = sampleLUT3DFloat(r, g, b, luts.lut2, luts.lut2Intensity);
+    }
+
+    if (stopBeforeWhiteBalance) {
+      if (!out) return [r, g, b];
+      out[0] = r;
+      out[1] = g;
+      out[2] = b;
+      return out;
     }
 
     // ④ White Balance — single call with cached gains
@@ -561,12 +767,9 @@ class RenderCore {
     if (luts.lutGf) g = this._sampleCurveLUTFloatHQ(g, luts.lutGf);
     if (luts.lutBf) b = this._sampleCurveLUTFloatHQ(b, luts.lutBf);
 
-    // ⑦ HSL Adjustment (perceptual domain — scale to 0-255 for existing code)
-    if (p.hslParams && !isDefaultHSL(p.hslParams)) {
-      const [hr, hg, hb] = applyHSL(r * 255, g * 255, b * 255, p.hslParams);
-      r = hr / 255;
-      g = hg / 255;
-      b = hb / 255;
+    // ⑦ HSL in normalized, encoded sRGB.
+    if (luts.hslFloatParams) {
+      [r, g, b] = applyHSLFloat(r, g, b, luts.hslFloatParams);
     }
 
     // ⑦b Saturation (Luma-Preserving, Rec.709)
@@ -583,11 +786,8 @@ class RenderCore {
     }
 
     // ⑧ Split Toning (perceptual domain — Q18: use precomputed tint colors)
-    if (luts.splitToneCtx) {
-      const [sr, sg, sb] = applySplitToneFast(r * 255, g * 255, b * 255, luts.splitToneCtx);
-      r = sr / 255;
-      g = sg / 255;
-      b = sb / 255;
+    if (luts.splitToneFloatCtx) {
+      [r, g, b] = applySplitToneFloat(r, g, b, luts.splitToneFloatCtx);
     }
 
     // Final clamp to [0, 1]
@@ -887,80 +1087,6 @@ class RenderCore {
       processChannel(b, levels.blue, rangeB),
     ];
   }
-
-  /**
-   * 3D LUT sampling — float version (0.0–1.0)
-   * Trilinear interpolation on the LUT, operating in normalized range.
-   *
-   * @param {number} r - Red (0.0–1.0)
-   * @param {number} g - Green (0.0–1.0)
-   * @param {number} b - Blue (0.0–1.0)
-   * @param {Object} lut - LUT object { data, size }
-   * @param {number} intensity - LUT blend intensity (0–1)
-   * @returns {[number, number, number]} LUT-mapped color
-   */
-  _sampleLUT3DFloat(r, g, b, lut, intensity = 1) {
-    if (!lut || !lut.data || !lut.size) return [r, g, b];
-
-    const { size, data } = lut;
-    const maxIndex = size - 1;
-
-    const rNorm = Math.max(0, Math.min(1, r));
-    const gNorm = Math.max(0, Math.min(1, g));
-    const bNorm = Math.max(0, Math.min(1, b));
-
-    const rPos = rNorm * maxIndex;
-    const gPos = gNorm * maxIndex;
-    const bPos = bNorm * maxIndex;
-
-    const r0 = Math.floor(rPos);
-    const r1 = Math.min(maxIndex, r0 + 1);
-    const g0 = Math.floor(gPos);
-    const g1 = Math.min(maxIndex, g0 + 1);
-    const b0 = Math.floor(bPos);
-    const b1 = Math.min(maxIndex, b0 + 1);
-
-    const fr = rPos - r0;
-    const fg = gPos - g0;
-    const fb = bPos - b0;
-
-    const getIdx = (ri, gi, bi) => (ri + gi * size + bi * size * size) * 3;
-
-    const interp = (offset) => {
-      const v000 = data[getIdx(r0, g0, b0) + offset];
-      const v100 = data[getIdx(r1, g0, b0) + offset];
-      const v010 = data[getIdx(r0, g1, b0) + offset];
-      const v110 = data[getIdx(r1, g1, b0) + offset];
-      const v001 = data[getIdx(r0, g0, b1) + offset];
-      const v101 = data[getIdx(r1, g0, b1) + offset];
-      const v011 = data[getIdx(r0, g1, b1) + offset];
-      const v111 = data[getIdx(r1, g1, b1) + offset];
-
-      const c00 = v000 * (1 - fr) + v100 * fr;
-      const c10 = v010 * (1 - fr) + v110 * fr;
-      const c01 = v001 * (1 - fr) + v101 * fr;
-      const c11 = v011 * (1 - fr) + v111 * fr;
-
-      const c0 = c00 * (1 - fg) + c10 * fg;
-      const c1 = c01 * (1 - fg) + c11 * fg;
-
-      return c0 * (1 - fb) + c1 * fb;
-    };
-
-    // LUT data is already normalized 0–1 (cube file format)
-    const rOut = interp(0);
-    const gOut = interp(1);
-    const bOut = interp(2);
-
-    if (intensity >= 1) return [rOut, gOut, bOut];
-
-    return [
-      r + (rOut - r) * intensity,
-      g + (gOut - g) * intensity,
-      b + (bOut - b) * intensity,
-    ];
-  }
-
 
   /**
    * Sample a Float32 curve LUT with linear interpolation.

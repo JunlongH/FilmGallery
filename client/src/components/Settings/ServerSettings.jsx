@@ -79,7 +79,7 @@ export default function ServerSettings() {
     try {
       const testUrl = url.replace(/\/+$/, '');
       const res = await fetch(`${testUrl}/api/discover`, { 
-        timeout: 5000,
+        signal: AbortSignal.timeout(5000),
         mode: 'cors'
       });
       if (res.ok) {
@@ -132,6 +132,7 @@ export default function ServerSettings() {
         }
         
         const cleanUrl = remoteUrl.replace(/\/+$/, '');
+        window.dispatchEvent(new Event('fg-server-changing'));
         const result = await window.__electron?.setServerMode?.(serverMode, {
           remoteUrl: cleanUrl,
           useLocalCompute: serverMode === 'hybrid'
@@ -141,7 +142,7 @@ export default function ServerSettings() {
         await window.__electron?.setApiBase?.(cleanUrl);
         
         if (result?.ok) {
-          alert('服务器设置已保存。需要重启应用以生效。');
+          alert('服务器设置已保存，需要重启应用以生效。已提交到原服务器的任务会继续在原服务器运行；本机任务会停止。');
         } else {
           alert('保存失败');
         }
@@ -160,10 +161,12 @@ export default function ServerSettings() {
     setServerInfo(null);
     
     if (isElectron) {
+      window.dispatchEvent(new Event('fg-server-changing'));
       // Use setServerMode API - it will clear apiBase automatically
       if (window.__electron?.setServerMode) {
         await window.__electron.setServerMode('local', { useLocalCompute: true });
       }
+      alert('已切换服务器设置，需要重启应用以生效。已提交到原服务器的任务会继续在原服务器运行；本机任务会停止。');
       // Note: Don't call setApiBase here - local mode uses dynamic port
       
       // Test local connection using current port

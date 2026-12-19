@@ -53,6 +53,8 @@ export default function RollToolbar({
   onMultiSelectChange,
   selectedCount = 0,
   totalCount = 0,
+  visibleCount = 0,
+  hiddenSelectedCount = 0,
   onUpload,
   onBatchRender,
   onBatchDownload,
@@ -61,6 +63,7 @@ export default function RollToolbar({
   onRawImport,
   onEditSelected,
   onSelectAll,
+  onSelectRoll,
   onDeselectAll,
   onInvertSelection
 }) {
@@ -105,7 +108,7 @@ export default function RollToolbar({
           onPress={() => onMultiSelectChange(!multiSelect)}
           startContent={multiSelect ? <CheckSquare size={14} /> : <Square size={14} />}
         >
-          {multiSelect ? `Selected ${selectedCount}` : 'Select'}
+          {multiSelect ? `Selected ${selectedCount}${hiddenSelectedCount ? ` (${hiddenSelectedCount} outside this view)` : ''}` : 'Select'}
         </Button>
         
         {multiSelect && selectedCount > 0 && (
@@ -123,13 +126,14 @@ export default function RollToolbar({
         {multiSelect && (
           <Dropdown classNames={dropdownClassNames}>
              <DropdownTrigger>
-               <Button size="sm" variant="flat" isIconOnly>
+               <Button size="sm" variant="flat" aria-label="Selection actions" isIconOnly>
                  <MoreHorizontal size={14} />
                </Button>
              </DropdownTrigger>
              <DropdownMenu aria-label="Selection Actions" itemClasses={dropdownItemClasses}>
-               <DropdownItem key="all" onPress={onSelectAll}>Select All</DropdownItem>
-               <DropdownItem key="invert" onPress={onInvertSelection}>Invert</DropdownItem>
+               <DropdownItem key="all" onPress={onSelectAll}>Select current view ({visibleCount})</DropdownItem>
+               <DropdownItem key="roll" onPress={onSelectRoll}>Select entire roll ({totalCount})</DropdownItem>
+               <DropdownItem key="invert" onPress={onInvertSelection}>Invert current view</DropdownItem>
                <DropdownItem key="none" onPress={onDeselectAll} className="text-danger" color="danger">Deselect All</DropdownItem>
              </DropdownMenu>
           </Dropdown>
@@ -137,7 +141,7 @@ export default function RollToolbar({
 
         {/* Photo Count */}
         <Chip size="sm" variant="flat">
-          {totalCount} Photos
+          {visibleCount} / {totalCount} photos
         </Chip>
       </div>
 

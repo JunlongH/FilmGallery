@@ -4,7 +4,7 @@
  * get_render_params (read)
  * suggest_render_params, batch_apply_preset (write)
  */
-const { allAsync, getAsync, runAsync } = require('../../utils/db-helpers');
+const { allAsync, getAsync, runAsync, withTransaction } = require('../../utils/db-helpers');
 const { sanitizeToolResult } = require('./helpers');
 
 const RENDER_TOOLS = {
@@ -102,7 +102,8 @@ const RENDER_TOOLS = {
       try { current = JSON.parse(roll.preset_json) || {}; } catch { current = {}; }
 
       const oldParams = {};
-      const newParams = { ...current };
+      const { createDefaultParams } = require('@filmgallery/shared/filmLabExport');
+      const newParams = { ...createDefaultParams(), ...current };
       for (const key of ALLOWED) {
         if (adjustments[key] !== undefined) {
           oldParams[key] = current[key] ?? 0;
@@ -163,9 +164,9 @@ const RENDER_TOOLS = {
         ids
       );
 
-      for (const id of ids) {
-        await runAsync('UPDATE rolls SET preset_json = ? WHERE id = ?', [paramsJson, id]);
-      }
+      await withTransaction(async () => {
+        for (const id of ids) await runAsync('UPDATE rolls SET preset_json = ? WHERE id = ?', [paramsJson, id]);
+      });
 
       return sanitizeToolResult(JSON.stringify({
         ok: true,

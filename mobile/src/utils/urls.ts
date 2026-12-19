@@ -1,4 +1,5 @@
 export interface PhotoPathSource {
+  id?: number | string;
   positive_thumb_rel_path?: string;
   thumb_rel_path?: string;
   negative_thumb_rel_path?: string;
@@ -14,7 +15,7 @@ export interface RollCoverSource {
   cover_photo?: string;
 }
 
-export type PhotoUrlType = 'thumb' | 'negative' | 'full';
+export type PhotoUrlType = 'thumb' | 'negative' | 'negativeFull' | 'full';
 
 export const getPhotoUrl = (
   baseUrl: string | null | undefined,
@@ -31,6 +32,14 @@ export const getPhotoUrl = (
   if (type === 'negative') {
     if (photo.negative_thumb_rel_path) return `${baseUrl}/uploads/${photo.negative_thumb_rel_path}`;
     if (photo.negative_rel_path) return `${baseUrl}/uploads/${photo.negative_rel_path}`;
+  }
+
+  if (type === 'negativeFull') {
+    if (!photo.negative_rel_path) return null;
+    if (/\.(?:jpe?g|png|webp|gif)$/i.test(photo.negative_rel_path)) {
+      return `${baseUrl}/uploads/${photo.negative_rel_path}`;
+    }
+    return photo.id == null ? null : `${baseUrl}/api/filmlab/negative-preview/${encodeURIComponent(photo.id)}`;
   }
 
   if (type === 'full') {

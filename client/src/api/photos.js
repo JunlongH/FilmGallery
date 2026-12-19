@@ -11,23 +11,28 @@ import { getApiBase, jsonFetch, putJson, deleteRequest, uploadWithProgress, buil
 /**
  * Get photos for a roll
  */
-export async function getPhotos(rollId) {
-  return jsonFetch(`/api/rolls/${rollId}/photos`);
+export async function getPhotos(rollId, { signal } = {}) {
+  return jsonFetch(`/api/rolls/${rollId}/photos`, { signal });
 }
 
 /**
  * Search photos with filters
  */
-export async function searchPhotos(filters = {}) {
-  const qs = buildQueryString(filters);
-  return jsonFetch(`/api/photos${qs}`);
+export async function searchPhotos(filters = {}, { signal } = {}) {
+  if (!Array.isArray(filters.camera)) return jsonFetch(`/api/photos${buildQueryString(filters)}`, { signal });
+  const { camera, ...rest } = filters;
+  const query = new URLSearchParams(buildQueryString(rest));
+  for (const name of camera) query.append('camera[]', name);
+  return jsonFetch(`/api/photos?${query}`, { signal });
 }
 
 /**
  * Update photo metadata
  */
 export async function updatePhoto(id, data) {
-  return putJson(`/api/photos/${id}`, data);
+  const result = await putJson(`/api/photos/${id}`, data);
+  if (data.rating !== undefined && result?.updated === 0) throw new Error('Photo is no longer available');
+  return result;
 }
 
 /**
@@ -109,12 +114,16 @@ export async function uploadPhotosToRoll({ rollId, files = [], onProgress, isNeg
 export async function updatePositiveFromNegative(photoId, blob) {
   const apiBase = getApiBase();
   const fd = new FormData();
-  fd.append('positive', blob, 'positive.jpg');
+  fd.append('image', blob, 'positive.jpg');
   const res = await authFetch(`${apiBase}/api/photos/${photoId}/update-positive`, {
-    method: 'POST',
+    method: 'PUT',
     body: fd
   });
-  return res.json();
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok || result.ok !== true) {
+    throw new Error(result.message || result.error || `保存正片失败 (HTTP ${res.status})`);
+  }
+  return result;
 }
 
 /**
@@ -138,7 +147,8 @@ export async function exportPositive(photoId, params, { format = 'jpeg', sourceT
 }
 
 /**
- * Render positive image (in-memory processing)
+ * Legacy publish endpoint. Writes the rendered JPEG to the library and returns its path.
+ * Use smartRenderPositive to obtain image bytes for previewing or saving to disk.
  * @param {number} photoId - Photo ID
  * @param {object} params - FilmLab parameters
  * @param {object} options - Options (format, sourceType)

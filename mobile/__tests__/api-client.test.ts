@@ -1,4 +1,5 @@
-import { configureApi, api } from '../src/api/client';
+import { configureApi, api, saveAuthToken, clearAuthToken } from '../src/api/client';
+import { fetchQuery, getQueryData, getQueryError, setQueryData } from '../src/api/queryCache';
 
 describe('api/client', () => {
   test('api is defined after module load', () => {
@@ -11,6 +12,15 @@ describe('api/client', () => {
     expect(() => configureApi('http://localhost:4000')).not.toThrow();
     expect(() => configureApi('http://localhost:4000', 'http://backup:4000')).not.toThrow();
     expect(() => configureApi('')).not.toThrow();
+  });
+
+  test('sign-in retries previously unauthorized reads and drops data from the previous session', async () => {
+    await expect(fetchQuery('overview/recent', async () => { throw new Error('401'); })).rejects.toThrow('401');
+    setQueryData('timeline', ['previous']);
+    await saveAuthToken('test-session');
+    expect(getQueryError('overview/recent')).toBeUndefined();
+    expect(getQueryData('timeline')).toBeUndefined();
+    await clearAuthToken();
   });
 
   test('api.equipment has expected resource methods', () => {

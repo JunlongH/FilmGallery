@@ -1,749 +1,232 @@
-/**
- * MapScreen
- * 
- * Interactive map view showing all photo locations.
- * Part of the 3-tab main navigation.
- * 
- * Features:
- * - Photo clusters on map
- * - Location-based photo browsing
- * - OpenStreetMap tiles
- * - Map style toggle
- * - Location list bottom sheet
- */
-
-import React, { useState, useEffect, useCallback, useMemo, useRef, useContext } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  ActivityIndicator,
-  TouchableOpacity,
-  Dimensions,
-  Animated,
-  FlatList,
-} from 'react-native';
-import { useTheme, SegmentedButtons } from 'react-native-paper';
+import React, { useContext, useMemo, useState } from 'react';
+import { View, Text, StyleSheet, FlatList, TouchableOpacity } from 'react-native';
+import { ActivityIndicator, Button } from 'react-native-paper';
 import { useNavigation } from '@react-navigation/native';
-import { api } from '../../api/client';
-import { Icon, Badge } from '../../components/ui';
-import CachedImage from '../../components/CachedImage';
-import { ApiContext } from '../../context/ApiContext';
-import { getPhotoUrl } from '../../utils/urls';
-import { parseLocalDate, toISODateString } from '../../utils/date';
-import LeafletMap from '../../components/map/LeafletMap';
 import { wgs84ToGcj02 } from '@filmgallery/shared/coordTransform';
+import { api, getAuthRevision, subscribeAuthChanges } from '../../api/client';
+import { setQueryData } from '../../api/queryCache';
+import { Icon } from '../../components/ui';
+import CachedImage from '../../components/CachedImage';
+import LeafletMap from '../../components/map/LeafletMap';
+import { ApiContext, type MapProvider } from '../../context/ApiContext';
+import { getPhotoUrl, type PhotoPathSource } from '../../utils/urls';
+import { buildUploadUrl } from '../../utils/urlHelper';
 import { useApiQuery } from '../../hooks/useApiQuery';
-import { useAppMode } from '../../context/AppModeContext';
+import { useAppMode, type AppMode } from '../../context/AppModeContext';
 import { useT } from '../../i18n';
+import { useGalleryPalette } from '../../theme/gallery';
 
-const { width, height } = Dimensions.get('window');
+type MapMode = AppMode | 'all';
+const modes: MapMode[] = ['film', 'digital', 'all'];
 
-type MapMode = 'film' | 'digital' | 'all';
-
-// Initial region (centered on a default location)
-const INITIAL_REGION = {
-  latitude: 31.2304,  // Shanghai as default
-  longitude: 121.4737,
-  latitudeDelta: 5,
-  longitudeDelta: 5,
-};
-
-export default function MapScreen() {
-  const theme = useTheme();
-  const t = useT();
-  const navigation = useNavigation();
-  const { baseUrl, mapProvider } = useContext(ApiContext);
-  const { mode: globalMode } = useAppMode();
-  const mapRef = useRef<any>(null);
-
-  const [mapRegion, setMapRegion] = useState(INITIAL_REGION);
-  const [selectedPhoto, setSelectedPhoto] = useState<any>(null);
-  const [showList, setShowList] = useState(false);
-  // Initialise from the current global mode; the segmented control below is
-  // the user-facing override. (Previous didMountRef effect was a no-op.)
-  const [mapMode, setMapMode] = useState<MapMode>(globalMode);
-
-  const photosKey = baseUrl ? `geoPhotos@${baseUrl}#${mapMode}` : null;
-  const { data: rawPhotos, loading, refresh } = useApiQuery<any[]>(
-    photosKey,
-    async () => {
-      const data = mapMode === 'all'
-        ? await api.http.get('/api/photos/geo')
-        : await api.http.get('/api/photos/geo', { mode: mapMode });
-      if (Array.isArray(data)) return data;
-      if (data?.photos && Array.isArray(data.photos)) return data.photos;
-      return [];
-    },
-  );
-
-  // Normalize coords + apply provider-specific datum transform
-  const photos = useMemo(() => {
-    return (rawPhotos ?? [])
-      .map((p: any) => {
-        const lat = parseFloat(p.latitude);
-        const lng = parseFloat(p.longitude);
-        // When using Amap, convert WGS-84 (DB) → GCJ-02 (display)
-        const displayCoords = mapProvider === 'amap'
-          ? wgs84ToGcj02(lat, lng)
-          : { lat, lng };
-        return {
-          ...p,
-          latitude: displayCoords.lat,
-          longitude: displayCoords.lng,
-          location_name: p.detail_location || p.city || p.country || null,
-        };
-      })
-      .filter((p: any) => !isNaN(p.latitude) && !isNaN(p.longitude));
-  }, [rawPhotos, mapProvider]);
-
-  // Auto-fit map to show all photos once they're loaded
-  useEffect(() => {
-    if (photos.length === 0) return;
-    const lats = photos.map((p: any) => p.latitude).filter((v: any) => v != null && v !== 0);
-    const lngs = photos.map((p: any) => p.longitude).filter((v: any) => v != null && v !== 0);
-    if (lats.length === 0 || lngs.length === 0) return;
-    const minLat = Math.min(...lats);
-    const maxLat = Math.max(...lats);
-    const minLng = Math.min(...lngs);
-    const maxLng = Math.max(...lngs);
-    setMapRegion({
-      latitude: (minLat + maxLat) / 2,
-      longitude: (minLng + maxLng) / 2,
-      latitudeDelta: Math.max(0.01, (maxLat - minLat) * 1.2),
-      longitudeDelta: Math.max(0.01, (maxLng - minLng) * 1.2),
-    });
-  }, [photos]);
-
-  // Animation values
-  const listAnim = useRef(new Animated.Value(0)).current;
-  const cardAnim = useRef(new Animated.Value(0)).current;
-
-  // Handle marker press
-  const handleMarkerPress = useCallback((photo: any) => {
-    setSelectedPhoto(photo);
-    // Animate card in
-    Animated.spring(cardAnim, {
-      toValue: 1,
-      useNativeDriver: true,
-      friction: 8,
-    }).start();
-  }, [cardAnim]);
-
-  // Close selected card
-  const closeSelectedCard = useCallback(() => {
-    Animated.timing(cardAnim, {
-      toValue: 0,
-      duration: 200,
-      useNativeDriver: true,
-    }).start(() => setSelectedPhoto(null));
-  }, [cardAnim]);
-
-  // Toggle location list
-  const toggleList = useCallback(() => {
-    const toValue = showList ? 0 : 1;
-    setShowList(!showList);
-    Animated.spring(listAnim, {
-      toValue,
-      useNativeDriver: true,
-      friction: 8,
-    }).start();
-  }, [showList, listAnim]);
-
-  // Navigate to photo view
-  const handlePhotoPress = useCallback(() => {
-    if (selectedPhoto) {
-      const initialIndex = photos.findIndex((p: any) => p.id === selectedPhoto.id);
-      navigation.navigate('PhotoView', {
-        photo: selectedPhoto,
-        photosKey: photosKey ?? undefined,
-        initialIndex: Math.max(0, initialIndex),
-        viewMode: 'positive',
-      });
-    }
-  }, [selectedPhoto, navigation, photos, photosKey]);
-
-  // Navigate to cluster location
-  // Handle cluster press - zoom in to expand cluster, or show photo if single
-  const handleClusterPress = useCallback((cluster: any) => {
-    if (cluster.count === 1) {
-      // Single photo - show details
-      handleMarkerPress(cluster.representative);
-    } else {
-       // Set region to center on cluster
-      setMapRegion({
-        latitude: cluster.latitude,
-        longitude: cluster.longitude,
-        latitudeDelta: 0.05,
-        longitudeDelta: 0.05,
-      });
-    }
-  }, [handleMarkerPress]);
-
-  // Dynamic clustering based on zoom level
-  const clusters = useMemo(() => {
-    // Calculate cluster radius based on current zoom (latitudeDelta)
-    // At high zoom (small delta), use smaller radius to show individual photos
-    // At low zoom (large delta), use larger radius to group more photos
-    const delta = mapRegion?.latitudeDelta || 0.05;
-    
-    // More aggressive clustering at lower zoom levels
-    let clusterRadius;
-    if (delta > 5) {
-      clusterRadius = 1.0; // World view - cluster by country/region
-    } else if (delta > 1) {
-      clusterRadius = 0.3; // Continental view
-    } else if (delta > 0.3) {
-      clusterRadius = 0.08; // Country view
-    } else if (delta > 0.1) {
-      clusterRadius = 0.02; // City view
-    } else if (delta > 0.02) {
-      clusterRadius = 0.005; // Neighborhood view
-    } else {
-      clusterRadius = 0.001; // Street view - minimal clustering
-    }
-    
-    // Grid-based O(n) clustering: bucket photos into cells of clusterRadius,
-    // then merge each cell into one cluster. (Replaces the previous O(n²)
-    // pairwise scan, which was noticeable with hundreds of points.)
-    const buckets = new Map<string, any[]>();
-    photos.forEach((photo) => {
-      if (!photo.latitude || !photo.longitude) return;
-      const key = `${Math.floor(photo.latitude / clusterRadius)}:${Math.floor(photo.longitude / clusterRadius)}`;
-      const bucket = buckets.get(key);
-      if (bucket) bucket.push(photo);
-      else buckets.set(key, [photo]);
-    });
-
-    const result: any[] = [];
-    buckets.forEach((cluster) => {
-      result.push({
-        id: cluster[0].id,
-        latitude: cluster.reduce((sum, p) => sum + p.latitude, 0) / cluster.length,
-        longitude: cluster.reduce((sum, p) => sum + p.longitude, 0) / cluster.length,
-        count: cluster.length,
-        photos: cluster.slice(0, 4), // Keep up to 4 photos for mosaic display
-        representative: cluster[0],
-      });
-    });
-
-    return result;
-  }, [photos, mapRegion?.latitudeDelta]);
-
-  const styles = useMemo(() => createStyles(theme), [theme]);
-
-  const modeBarEl = (
-    <View style={styles.modeBar}>
-      <SegmentedButtons
-        value={mapMode}
-        onValueChange={(v) => {
-          if (v === 'film' || v === 'digital' || v === 'all') setMapMode(v);
-        }}
-        buttons={[
-          { value: 'film', label: t('digital.modeFilm'), icon: 'movie' },
-          { value: 'digital', label: t('digital.modeDigital'), icon: 'camera-burst' },
-          { value: 'all', label: t('digital.modeAll') },
-        ]}
-        density="small"
-      />
-    </View>
-  );
-
-  if (loading) {
-    return (
-      <View style={styles.loadingContainer}>
-        {modeBarEl}
-        <View style={styles.loadingBody}>
-          <ActivityIndicator size="large" color={theme.colors.primary} />
-          <Text style={styles.loadingText}>{t('map.loading')}</Text>
-        </View>
-      </View>
-    );
-  }
-
-  if (photos.length === 0) {
-    return (
-      <View style={styles.emptyContainer}>
-        {modeBarEl}
-        <View style={styles.emptyBody}>
-          <Icon name="map-pin-off" size={64} color={theme.colors.onSurfaceVariant} />
-          <Text style={styles.emptyText}>
-            {t('map.empty')}
-          </Text>
-        </View>
-      </View>
-    );
-  }
-
-  return (
-    <View style={styles.container}>
-      <LeafletMap 
-        photos={photos}
-        region={mapRegion}
-        onMarkerPress={handleMarkerPress}
-      />
-
-      {modeBarEl}
-
-      {/* Stats overlay */}
-      <View style={styles.statsContainer}>
-        <View style={styles.statItem}>
-          <Text style={styles.statValue}>{photos.length}</Text>
-          <Text style={styles.statLabel}>{t('map.photos')}</Text>
-        </View>
-        <View style={styles.statItem}>
-          <Text style={styles.statValue}>{clusters.length}</Text>
-          <Text style={styles.statLabel}>{t('map.locations')}</Text>
-        </View>
-      </View>
-
-      {/* Control buttons */}
-      <View style={styles.controlsContainer}>
-        {/* Location list toggle */}
-        <TouchableOpacity 
-          style={[styles.controlButton, showList && styles.controlButtonActive]}
-          onPress={toggleList}
-        >
-          <Icon 
-            name="list" 
-            size={20} 
-            color={showList ? 'white' : theme.colors.primary} 
-          />
-        </TouchableOpacity>
-        
-        {/* Fit all markers */}
-        <TouchableOpacity 
-          style={styles.controlButton}
-          onPress={refresh}
-        >
-          <Icon name="maximize" size={20} color={theme.colors.primary} />
-        </TouchableOpacity>
-      </View>
-
-      {/* Selected photo card */}
-      {selectedPhoto && (
-        <Animated.View 
-          style={[styles.selectedCard, {
-            opacity: cardAnim,
-            transform: [{
-              translateY: cardAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [50, 0],
-              }),
-            }],
-          }]}
-        >
-          <TouchableOpacity 
-            onPress={handlePhotoPress}
-            activeOpacity={0.9}
-            style={{ flexDirection: 'row', flex: 1 }}
-          >
-            {getPhotoUrl(baseUrl, selectedPhoto, 'thumb') && (
-              <CachedImage
-                uri={getPhotoUrl(baseUrl, selectedPhoto, 'thumb')!}
-                style={styles.selectedImage}
-                contentFit="cover"
-              />
-            )}
-            <View style={styles.selectedInfo}>
-              {/* Line 1: Location */}
-              <Text style={styles.selectedTitle} numberOfLines={1}>
-                {selectedPhoto.detail_location || selectedPhoto.city || selectedPhoto.country || selectedPhoto.filename || 'Photo'}
-              </Text>
-              {/* Line 2: Roll name */}
-              {selectedPhoto.roll_name ? (
-                <Text style={styles.selectedRollName} numberOfLines={1}>
-                  {selectedPhoto.roll_name}
-                </Text>
-              ) : null}
-              {/* Line 3: Meta info with · separator */}
-              <Text style={styles.selectedMeta} numberOfLines={1}>
-                {[
-                  selectedPhoto.date_taken || selectedPhoto.taken_at
-                    ? (() => {
-                        const raw = selectedPhoto.date_taken || selectedPhoto.taken_at;
-                        try { 
-                          const d = parseLocalDate(raw);
-                          if (d) {
-                            return toISODateString(d);
-                          }
-                        } catch(e) {}
-                        return String(raw).slice(0, 10);
-                      })()
-                    : null,
-                  selectedPhoto.camera || null,
-                  selectedPhoto.lens || null,
-                ].filter(Boolean).join('  ·  ')}
-              </Text>
-            </View>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.closeButton}
-            onPress={closeSelectedCard}
-          >
-            <Icon name="x" size={14} color={theme.colors.onSurfaceVariant} />
-          </TouchableOpacity>
-        </Animated.View>
-      )}
-
-      {/* Location list panel */}
-      {showList && (
-        <Animated.View 
-          style={[styles.listPanel, {
-            transform: [{
-              translateY: listAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [height * 0.4, 0],
-              }),
-            }],
-          }]}
-        >
-          <View style={styles.listHandle} />
-          <View style={styles.listHeader}>
-            <Text style={styles.listTitle}>{t('map.locationsCount', { count: clusters.length })}</Text>
-            <TouchableOpacity onPress={toggleList}>
-              <Icon name="x" size={20} color={theme.colors.onSurfaceVariant} />
-            </TouchableOpacity>
-          </View>
-          <FlatList
-            data={clusters}
-            keyExtractor={(item) => item.id.toString()}
-            renderItem={({ item }) => (
-              <TouchableOpacity 
-                style={styles.listItem}
-                onPress={() => {
-                  handleClusterPress(item);
-                  toggleList();
-                }}
-              >
-                <CachedImage
-                  uri={getPhotoUrl(baseUrl, item.representative, 'thumb') || ''}
-                  style={styles.listItemImage}
-                  contentFit="cover"
-                />
-                <View style={styles.listItemInfo}>
-                  <Text style={styles.listItemTitle} numberOfLines={1}>
-                    {item.representative.location_name || item.representative.detail_location || item.representative.city || item.representative.country || `${item.representative.latitude.toFixed(4)}, ${item.representative.longitude.toFixed(4)}`}
-                  </Text>
-                  <Text style={styles.listItemSubtitle}>
-                    {t('common.photosCount', { count: item.count })}
-                  </Text>
-                </View>
-                <Badge variant="primary">{item.count}</Badge>
-              </TouchableOpacity>
-            )}
-          />
-        </Animated.View>
-      )}
-    </View>
-  );
+interface MapPhoto extends PhotoPathSource {
+  id: number;
+  latitude: number;
+  longitude: number;
+  detail_location?: string;
+  city?: string;
+  country?: string;
+  roll_name?: string;
+  source_type?: AppMode;
 }
 
-const createStyles = (theme: any) =>
-  StyleSheet.create({
-container: {
-      flex: 1,
-      backgroundColor: theme.colors.background,
-    },
-    map: {
-      flex: 1,
-    },
-    loadingContainer: {
-      flex: 1,
-      backgroundColor: theme.colors.background,
-    },
-    loadingBody: {
-      flex: 1,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    loadingText: {
-      marginTop: 12,
-      color: theme.colors.onSurfaceVariant,
-      fontSize: 14,
-    },
-    clusterMarker: {
-      width: 56,
-      height: 56,
-      borderRadius: 28,
-      backgroundColor: theme.colors.primary,
-      justifyContent: 'center',
-      alignItems: 'center',
-      borderWidth: 3,
-      borderColor: 'white',
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: 3 },
-      shadowOpacity: 0.4,
-      shadowRadius: 6,
-      elevation: 8,
-    },
-    clusterText: {
-      color: 'white',
-      fontWeight: 'bold' as const,
-      fontSize: 16,
-    },
-    markerContainer: {
-      position: 'relative',
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    // Single photo marker - large prominent size
-    singleMarker: {
-      width: 80,
-      height: 80,
-      borderRadius: 16,
-      overflow: 'hidden',
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: 0.4,
-      shadowRadius: 8,
-      elevation: 10,
-      backgroundColor: theme.colors.surface,
-      borderWidth: 3,
-      borderColor: 'white',
-    },
-    // Mosaic cluster marker for multiple photos - larger with better spacing
-    mosaicMarker: {
-      width: 88,
-      height: 88,
-      borderRadius: 16,
-      overflow: 'hidden',
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: 0.4,
-      shadowRadius: 8,
-      elevation: 10,
-      backgroundColor: theme.colors.surfaceVariant,
-      borderWidth: 3,
-      borderColor: 'white',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-    },
-    mosaicImage: {
-      width: '50%',
-      height: '50%',
-    },
-    // Large count badge positioned at bottom right - gradient-like amber color
-    clusterBadge: {
-      position: 'absolute',
-      bottom: -8,
-      right: -8,
-      minWidth: 36,
-      height: 36,
-      borderRadius: 18,
-      backgroundColor: '#F59E0B', // Amber/orange for visibility
-      justifyContent: 'center',
-      alignItems: 'center',
-      borderWidth: 3,
-      borderColor: 'white',
-      paddingHorizontal: 8,
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: 3 },
-      shadowOpacity: 0.35,
-      shadowRadius: 4,
-      elevation: 8,
-    },
-    clusterBadgeText: {
-      color: '#000',
-      fontWeight: 'bold' as const,
-      fontSize: 14,
-    },
-    markerImage: {
-      width: '100%',
-      height: '100%',
-      resizeMode: 'cover',
-    },
-    selectedCard: {
-      position: 'absolute',
-      bottom: 100,
-      left: 16,
-      right: 16,
-      backgroundColor: theme.colors.surface,
-      borderRadius: 16,
-      padding: 12,
-      flexDirection: 'row',
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: 0.15,
-      shadowRadius: 8,
-      elevation: 8,
-    },
-    selectedImage: {
-      width: 72,
-      height: 72,
-      borderRadius: 10,
-    },
-    selectedInfo: {
-      flex: 1,
-      marginLeft: 12,
-      justifyContent: 'center',
-    },
-    selectedTitle: {
-      fontSize: 15,
-      fontWeight: '600' as const,
-      color: theme.colors.onSurface,
-      lineHeight: 20,
-    },
-    selectedRollName: {
-      fontSize: 13,
-      fontWeight: '500' as const,
-      color: theme.colors.primary,
-      marginTop: 2,
-      lineHeight: 18,
-    },
-    selectedMeta: {
-      fontSize: 12,
-      color: theme.colors.onSurfaceVariant,
-      marginTop: 3,
-      lineHeight: 16,
-    },
-    closeButton: {
-      position: 'absolute',
-      top: 8,
-      right: 8,
-      width: 24,
-      height: 24,
-      borderRadius: 12,
-      backgroundColor: theme.colors.surfaceVariant,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    emptyContainer: {
-      flex: 1,
-      backgroundColor: theme.colors.background,
-    },
-    emptyBody: {
-      flex: 1,
-      justifyContent: 'center',
-      alignItems: 'center',
-      padding: 24,
-    },
-    emptyText: {
-      fontSize: 16,
-      color: theme.colors.onSurfaceVariant,
-      textAlign: 'center',
-      marginTop: 16,
-    },
-    statsContainer: {
-      position: 'absolute',
-      top: 72,
-      left: 16,
-      right: 16,
-      backgroundColor: theme.colors.surface + 'E6',
-      borderRadius: 12,
-      padding: 12,
-      flexDirection: 'row',
-      justifyContent: 'space-around',
-    },
-    statItem: {
-      alignItems: 'center',
-    },
-    statValue: {
-      fontSize: 18,
-      fontWeight: 'bold' as const,
-      color: theme.colors.primary,
-    },
-    statLabel: {
-      fontSize: 12,
-      color: theme.colors.onSurfaceVariant,
-      marginTop: 2,
-    },
-    // Mode segmented control
-    modeBar: {
-      position: 'absolute',
-      top: 16,
-      left: 16,
-      right: 16,
-    },
-    // Control buttons
-    controlsContainer: {
-      position: 'absolute',
-      right: 16,
-      top: 150,
-      gap: 8,
-    },
-    controlButton: {
-      width: 44,
-      height: 44,
-      borderRadius: 22,
-      backgroundColor: theme.colors.surface,
-      justifyContent: 'center',
-      alignItems: 'center',
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: 2 },
-      shadowOpacity: 0.15,
-      shadowRadius: 4,
-      elevation: 4,
-      marginBottom: 8,
-    },
-    controlButtonActive: {
-      backgroundColor: theme.colors.primary,
-    },
-    // Location list panel
-    listPanel: {
-      position: 'absolute',
-      bottom: 0,
-      left: 0,
-      right: 0,
-      height: height * 0.4,
-      backgroundColor: theme.colors.surface,
-      borderTopLeftRadius: 24,
-      borderTopRightRadius: 24,
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: -4 },
-      shadowOpacity: 0.1,
-      shadowRadius: 8,
-      elevation: 10,
-    },
-    listHandle: {
-      width: 40,
-      height: 4,
-      backgroundColor: theme.colors.outline,
-      borderRadius: 2,
-      alignSelf: 'center',
-      marginTop: 12,
-      marginBottom: 8,
-    },
-    listHeader: {
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      alignItems: 'center',
-      paddingHorizontal: 20,
-      paddingBottom: 12,
-      borderBottomWidth: 1,
-      borderBottomColor: theme.colors.outline + '30',
-    },
-    listTitle: {
-      fontSize: 16,
-      fontWeight: '600' as const,
-      color: theme.colors.onSurface,
-    },
-    listItem: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      padding: 12,
-      paddingHorizontal: 20,
-      borderBottomWidth: 1,
-      borderBottomColor: theme.colors.outline + '15',
-    },
-    listItemImage: {
-      width: 56,
-      height: 56,
-      borderRadius: 8,
-      backgroundColor: theme.colors.surfaceVariant,
-    },
-    listItemInfo: {
-      flex: 1,
-      marginLeft: 12,
-    },
-    listItemTitle: {
-      fontSize: 14,
-      fontWeight: '500' as const,
-      color: theme.colors.onSurface,
-    },
-    listItemSubtitle: {
-      fontSize: 12,
-      color: theme.colors.onSurfaceVariant,
-      marginTop: 2,
-    },
+function locationTitle(photo: MapPhoto) {
+  return photo.detail_location || photo.city || photo.country || `${Number(photo.latitude).toFixed(4)}, ${Number(photo.longitude).toFixed(4)}`;
+}
+
+function placeKey(photo: MapPhoto) {
+  return JSON.stringify([photo.country, photo.city, photo.detail_location, locationTitle(photo)]);
+}
+
+function mapThumbnails(baseUrl: string, photo: MapPhoto) {
+  const stored = (path?: string) => path ? buildUploadUrl(path.replace(/\\/g, '/'), baseUrl) : null;
+  const legacy = getPhotoUrl(baseUrl, { filename: photo.filename, roll_id: photo.roll_id }, 'thumb');
+  return [...new Set([stored(photo.positive_thumb_rel_path), stored(photo.thumb_rel_path), stored(photo.negative_thumb_rel_path),
+    legacy, stored(photo.positive_rel_path), stored(photo.full_rel_path)].filter((url): url is string => !!url))];
+}
+
+function PlaceThumbnail({ urls, compact = false }: { urls: string[]; compact?: boolean }) {
+  const palette = useGalleryPalette();
+  const [index, setIndex] = useState(0);
+  const uri = urls[index];
+  return <View style={[styles.photoFrame, compact ? styles.smallThumb : styles.thumb, { backgroundColor: palette.mutedSurface }]}>
+    {uri
+      ? <CachedImage key={uri} uri={uri} style={styles.photoImage} contentFit="contain"
+          onError={() => setIndex(current => current === index ? current + 1 : current)} />
+      : <Icon name="image" size={compact ? 18 : 24} color={palette.secondary} />}
+  </View>;
+}
+
+function mapBounds(photos: MapPhoto[]) {
+  if (!photos.length) return undefined;
+  let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+  for (const { latitude, longitude } of photos) {
+    west = Math.min(west, longitude);
+    east = Math.max(east, longitude);
+    south = Math.min(south, latitude);
+    north = Math.max(north, latitude);
+  }
+  return { latitude: (south + north) / 2, longitude: (west + east) / 2, bounds: [[south, west], [north, east]] };
+}
+
+export default function MapScreen() {
+  const { mode, hydrated } = useAppMode();
+  const { baseUrl, mapProvider } = useContext(ApiContext);
+  const palette = useGalleryPalette();
+  const revision = React.useSyncExternalStore(subscribeAuthChanges, getAuthRevision);
+  if (!hydrated) return <View style={[styles.center, { backgroundColor: palette.background }]}><ActivityIndicator color={palette.accent} /></View>;
+  return <MapSource key={JSON.stringify([baseUrl, mode, mapProvider, revision])} initialMode={mode} initialProvider={mapProvider} />;
+}
+
+function MapSource({ initialMode, initialProvider }: { initialMode: AppMode; initialProvider: MapProvider }) {
+  const palette = useGalleryPalette();
+  const t = useT();
+  const [mode, setMode] = useState<MapMode>(initialMode);
+  const [provider, setProvider] = useState(initialProvider);
+  return <View style={[styles.fill, { backgroundColor: palette.background }]}>
+    <View style={styles.modeBar}>
+      {modes.map(value => <TouchableOpacity key={value} accessibilityRole="button" accessibilityState={{ selected: value === mode }}
+        onPress={() => setMode(value)} style={[styles.modeButton, { backgroundColor: value === mode ? palette.accent : palette.mutedSurface }]}>
+        <Text style={[styles.modeLabel, { color: value === mode ? palette.onAccent : palette.secondary }]}>
+          {t(value === 'film' ? 'digital.modeFilm' : value === 'digital' ? 'digital.modeDigital' : 'digital.modeAll')}
+        </Text>
+      </TouchableOpacity>)}
+    </View>
+    <MapResults key={mode + provider} mode={mode} mapProvider={provider}
+      onSwitchTiles={() => setProvider(provider === 'osm' ? 'amap' : 'osm')} />
+  </View>;
+}
+
+function MapResults({ mode, mapProvider, onSwitchTiles }: { mode: MapMode; mapProvider: MapProvider; onSwitchTiles: () => void }) {
+  const palette = useGalleryPalette();
+  const { baseUrl } = useContext(ApiContext);
+  const navigation = useNavigation<any>();
+  const t = useT();
+  const [selection, setSelection] = useState<number | null>(null);
+  const [listOpen, setListOpen] = useState(false);
+  const [regionOverride, setRegionOverride] = useState<ReturnType<typeof mapBounds>>();
+  const key = baseUrl ? `geoPhotos@${baseUrl}#${mode}` : null;
+  const query = useApiQuery<MapPhoto[]>(key, async () => {
+    const result = await api.http.get('/api/photos/geo', { mode });
+    const rows: MapPhoto[] = Array.isArray(result) ? result : result?.photos ?? [];
+    return rows.filter(row => row.latitude != null && row.longitude != null && Number.isFinite(Number(row.latitude)) && Number.isFinite(Number(row.longitude)))
+      .map(row => ({
+        ...row, latitude: Number(row.latitude), longitude: Number(row.longitude),
+        source_type: row.source_type || (mode === 'all' ? (row.roll_id == null ? 'digital' : 'film') : mode),
+      }));
   });
+  const photos = useMemo(() => query.data ?? [], [query.data]);
+  const display = useMemo(() => photos.map(photo => {
+    const coords = mapProvider === 'amap' ? wgs84ToGcj02(photo.latitude, photo.longitude) : null;
+    return { id: photo.id, latitude: coords?.lat ?? photo.latitude, longitude: coords?.lng ?? photo.longitude,
+      thumbnailUrls: mapThumbnails(baseUrl, photo) };
+  }), [baseUrl, photos, mapProvider]);
+  const allBounds = useMemo(() => mapBounds(display), [display]);
+  const places = useMemo(() => {
+    const groups = new Map<string, MapPhoto[]>();
+    for (const photo of photos) {
+      const group = placeKey(photo);
+      const members = groups.get(group);
+      if (members) members.push(photo);
+      else groups.set(group, [photo]);
+    }
+    return groups;
+  }, [photos]);
+  const selected = photos.find(photo => photo.id === selection);
+  const members = selected && places.get(placeKey(selected));
+  const previewUrls = selected ? mapThumbnails(baseUrl, selected) : [];
+  function openViewer() {
+    if (!selected || !members?.length || !key) return;
+    const photosKey = key + '#place';
+    setQueryData(photosKey, members);
+    navigation.navigate('PhotoView', { photo: selected, photosKey, initialIndex: members.findIndex(photo => photo.id === selected.id), viewMode: 'positive', hydrateDetails: true });
+  }
+  const failed = !baseUrl || !!query.error;
+  if (!photos.length) return <View style={styles.center}>
+    {query.loading && baseUrl ? <ActivityIndicator color={palette.accent} /> : <>
+      <Icon name={failed ? 'wifi-off' : 'map-pin-off'} size={35} color={palette.secondary} />
+      <Text style={[styles.stateText, { color: palette.secondary }]}>{t(failed ? 'map.loadFailed' : 'map.empty')}</Text>
+      <Button onPress={baseUrl ? query.refresh : () => navigation.navigate('Settings')}>{t(baseUrl ? 'common.refresh' : 'gallery.serverSettings')}</Button>
+    </>}
+  </View>;
+  return <View style={styles.fill}>
+    <LeafletMap tileProvider={mapProvider} onSwitchTiles={onSwitchTiles} photos={display} region={regionOverride ?? allBounds}
+      onMarkerPress={photo => { setSelection(photo.id); setListOpen(false); }} />
+    <View style={styles.controls}>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('map.locations')} accessibilityState={{ expanded: listOpen }}
+        onPress={() => setListOpen(!listOpen)} style={[styles.control, { backgroundColor: listOpen ? palette.accent : palette.surface, borderColor: palette.border }]}>
+        <Icon name="list" size={19} color={listOpen ? palette.onAccent : palette.text} />
+      </TouchableOpacity>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('map.fit')} style={[styles.control, { backgroundColor: palette.surface, borderColor: palette.border }]}
+        onPress={() => { setSelection(null); setRegionOverride(mapBounds(display)); }}>
+        <Icon name="maximize" size={18} color={palette.text} />
+      </TouchableOpacity>
+    </View>
+    {selected && !listOpen && <View style={[styles.preview, { backgroundColor: palette.surface, borderColor: palette.border }]}>
+      <TouchableOpacity accessibilityRole="button" style={styles.previewLink} onPress={openViewer}>
+        <PlaceThumbnail key={JSON.stringify(previewUrls)} urls={previewUrls} />
+        <View style={styles.body}>
+          <Text numberOfLines={2} style={[styles.title, { color: palette.text }]}>{locationTitle(selected)}</Text>
+          <Text style={[styles.note, { color: palette.secondary }]}>{t('common.photosCount', { count: members?.length || 1 })}</Text>
+          {!!selected.roll_name && <Text numberOfLines={1} style={[styles.note, { color: palette.secondary }]}>{selected.roll_name}</Text>}
+        </View>
+        <Icon name="chevron-right" size={16} color={palette.secondary} />
+      </TouchableOpacity>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('common.close')} onPress={() => setSelection(null)} style={styles.close}>
+        <Icon name="x" size={16} color={palette.secondary} />
+      </TouchableOpacity>
+    </View>}
+    {listOpen && <View style={[styles.list, { backgroundColor: palette.surface, borderColor: palette.border }]}>
+      <View style={styles.listHeading}>
+        <View style={styles.body}>
+          <Text style={[styles.title, { color: palette.text }]}>{t('map.locationsCount', { count: places.size })}</Text>
+          <Text style={[styles.note, { color: palette.secondary }]}>{t('common.photosCount', { count: photos.length })}</Text>
+        </View>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('common.close')} style={styles.close} onPress={() => setListOpen(false)}>
+          <Icon name="x" size={18} color={palette.secondary} />
+        </TouchableOpacity>
+      </View>
+      <FlatList data={Array.from(places.values())} keyExtractor={group => String(group[0].id)} renderItem={({ item: group }) => {
+        const photo = group[0];
+        const urls = mapThumbnails(baseUrl, photo);
+        return <TouchableOpacity accessibilityRole="button" style={[styles.placeRow, { borderColor: palette.border }]} onPress={() => {
+          const ids = new Set(group.map(row => row.id));
+          setRegionOverride(mapBounds(display.filter(row => ids.has(row.id))));
+          setSelection(photo.id);
+          setListOpen(false);
+        }}>
+          <PlaceThumbnail key={JSON.stringify(urls)} urls={urls} compact />
+          <View style={styles.body}>
+            <Text numberOfLines={1} style={[styles.title, { color: palette.text }]}>{locationTitle(photo)}</Text>
+            <Text style={[styles.note, { color: palette.secondary }]}>{t('common.photosCount', { count: group.length })}</Text>
+          </View>
+          <Icon name="chevron-right" size={16} color={palette.secondary} />
+        </TouchableOpacity>;
+      }} />
+    </View>}
+  </View>;
+}
+
+const styles = StyleSheet.create({
+  fill: { flex: 1 },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20, gap: 10 },
+  modeBar: { flexDirection: 'row', gap: 3, paddingHorizontal: 16, paddingTop: 4, paddingBottom: 8 },
+  modeButton: { flex: 1, minHeight: 44, borderRadius: 7, alignItems: 'center', justifyContent: 'center' },
+  modeLabel: { fontSize: 13, fontWeight: '500' },
+  stateText: { fontSize: 14, textAlign: 'center', lineHeight: 21 },
+  controls: { position: 'absolute', right: 12, top: 12, gap: 8 },
+  control: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth },
+  preview: { position: 'absolute', left: 12, right: 12, bottom: 12, borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, padding: 8, flexDirection: 'row', alignItems: 'center' },
+  previewLink: { flex: 1, flexDirection: 'row', gap: 10, alignItems: 'center', minHeight: 62 },
+  photoFrame: { borderRadius: 5, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  photoImage: { width: '100%', height: '100%' },
+  thumb: { width: 96, height: 76 },
+  body: { flex: 1, gap: 2 },
+  title: { fontSize: 15, fontWeight: '600' },
+  note: { fontSize: 12, lineHeight: 17 },
+  close: { minWidth: 44, minHeight: 44, justifyContent: 'center', alignItems: 'center' },
+  list: { position: 'absolute', bottom: 0, left: 0, right: 0, maxHeight: '52%', borderWidth: StyleSheet.hairlineWidth, borderTopLeftRadius: 12, borderTopRightRadius: 12, paddingHorizontal: 16 },
+  listHeading: { flexDirection: 'row', alignItems: 'center', paddingVertical: 8 },
+  placeRow: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 56, paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth },
+  smallThumb: { width: 60, height: 48 },
+});

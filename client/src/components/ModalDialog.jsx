@@ -8,7 +8,7 @@ const ModalDialog = ({ isOpen, type = 'alert', title, message, onConfirm, onCanc
   if (!isOpen) return null;
 
   return ReactDOM.createPortal(
-    <div style={{
+    <div data-agent-ui-block="" style={{
       position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
       backgroundColor: isDark ? 'rgba(0, 0, 0, 0.7)' : 'rgba(0, 0, 0, 0.5)',
       display: 'flex', alignItems: 'center', justifyContent: 'center',

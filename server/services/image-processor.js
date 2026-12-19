@@ -39,12 +39,13 @@ const THUMB_TIMEOUT = 30000;
  * @returns {Promise} - Resolves with Sharp result or rejects on timeout
  */
 function sharpWithTimeout(sharpOp, timeoutMs = SHARP_TIMEOUT) {
+  let timer;
   return Promise.race([
     sharpOp,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Sharp operation timed out')), timeoutMs)
-    )
-  ]);
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Sharp operation timed out')), timeoutMs);
+    })
+  ]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -56,11 +57,12 @@ function sharpWithTimeout(sharpOp, timeoutMs = SHARP_TIMEOUT) {
  * @param {Object} [options={}] - Processing options
  * @param {number} [options.quality=95] - JPEG quality (1-100)
  * @param {boolean} [options.autoRotate=true] - Auto-rotate based on EXIF
+ * @param {boolean} [options.srgb=false] - Convert and tag a working-space RAW intermediate for display
  * @param {number} [options.timeout=SHARP_TIMEOUT] - Timeout in ms
  * @returns {Promise<void>}
  */
 async function processToJpeg(input, outputPath, options = {}) {
-  const { quality = 95, autoRotate = true, timeout = SHARP_TIMEOUT } = options;
+  const { quality = 95, autoRotate = true, srgb = false, timeout = SHARP_TIMEOUT } = options;
 
   let pipeline = sharp(input, { failOn: 'none', limitInputPixels: false });
   
@@ -68,6 +70,7 @@ async function processToJpeg(input, outputPath, options = {}) {
     pipeline = pipeline.rotate();
   }
 
+  if (srgb) pipeline = pipeline.withIccProfile('srgb');
   pipeline = pipeline.jpeg({ quality });
 
   await sharpWithTimeout(pipeline.toFile(outputPath), timeout);
@@ -118,7 +121,7 @@ async function decodeRawFile(filePath, options = {}) {
   const rawDecoder = require('./raw-decoder');
 
   try {
-    const decodeOpts = { outputFormat };
+    const decodeOpts = { ...options, outputFormat };
     if (halfSize) {
       decodeOpts.halfSize = true;
       console.log('[ImageProcessor] Using halfSize decode for large RAW file');
@@ -135,6 +138,7 @@ async function decodeRawFile(filePath, options = {}) {
     return { buffer, metadata };
   } catch (err) {
     console.error('[ImageProcessor] RAW decode failed:', err.message);
+    if (err.status === 422) throw err;
     throw new Error(`Failed to decode RAW file: ${err.message}`);
   }
 }

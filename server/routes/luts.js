@@ -17,7 +17,7 @@ const multer = require('multer');
 // ============================================================================
 
 // LUT 文件存储目录
-const LUT_DIR = path.join(__dirname, '..', 'data', 'luts');
+const { lutDir: LUT_DIR } = require('../config/paths');
 
 // 确保目录存在
 if (!fsSync.existsSync(LUT_DIR)) {

@@ -18,6 +18,9 @@ const {
 // 客户端 ComputeService 中发起服务器请求的路径（契约的消费方）
 // 与 client/src/services/ComputeService.js 中 fetch URL 保持一致
 const CLIENT_COMPUTE_PATHS = [
+  '/api/filmlab/render',
+  '/api/photos/123/export-positive',
+  '/api/digital-develop/save',
   '/api/filmlab/preview',              // smartFilmlabPreview
   '/api/photos/123/render-positive',   // smartRenderPositive
   '/api/filmlab/export',               // smartExportPositive

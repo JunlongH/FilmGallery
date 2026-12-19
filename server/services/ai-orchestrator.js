@@ -22,7 +22,7 @@ const pendingConfirmations = new Map();
  * 写入 ai_pending_writes 表以支持重启恢复。
  * @returns {Promise<'confirmed'|'rejected'>}
  */
-function waitForConfirmation(confirmationId, conversationId, toolCallId, toolName, toolArgs, timeoutMs = 300000) {
+function waitForConfirmation(confirmationId, conversationId, toolCallId, toolName, toolArgs, timeoutMs = 300000, signal) {
   return new Promise((resolve) => {
     // 持久化到 DB（fire-and-forget，不阻塞等待）
     runAsync(
@@ -41,6 +41,10 @@ function waitForConfirmation(confirmationId, conversationId, toolCallId, toolNam
     }, timeoutMs);
 
     pendingConfirmations.set(confirmationId, { resolve, timer, conversationId });
+    if (signal) {
+      const abort = () => resolveConfirmation(confirmationId, 'rejected');
+      if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true });
+    }
   });
 }
 
@@ -170,7 +174,7 @@ async function auditLog(conversationId, actionType, toolName, toolArgs, resultSu
  * @param {Object|null} opts.template        提示词模板
  * @param {Object|null} opts.modelOverride   模型配置覆盖
  */
-async function* handleMessage({ conversationId, userMessage, context, imageContents, template, modelOverride }) {
+async function* handleMessage({ conversationId, userMessage, context, imageContents, template, modelOverride, signal }) {
   const config = await getAIConfig();
 
   // 0. 预算检查
@@ -245,36 +249,64 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
     console.warn('[ai-orchestrator] Could not read photography_mode from app_config, defaulting to all:', _.message || _);
   }
 
-  // 模型选择：优先使用指定的模型覆盖，其次使用全局配置
-  let modelForQuery;
-  if (modelOverride) {
-    modelForQuery = modelOverride.model_id;
-    // 如果模型有独立的 API 配置，通知 gateway 使用
-    if (modelOverride.api_base_url || modelOverride.api_key) {
-      aiGateway.setTemporaryOverride({
-        api_base_url: modelOverride.api_base_url,
-        api_key: modelOverride.api_key,
-      });
-    }
-  } else {
-    modelForQuery = hasImages ? config.vision_model : config.text_model;
-  }
+  const modelForQuery = modelOverride ? modelOverride.model_id : (hasImages ? config.vision_model : config.text_model);
+  const override = modelOverride ? { api_base_url: modelOverride.api_base_url, api_key: modelOverride.api_key } : null;
 
   while (continueLooping && toolCallCount < maxToolCalls) {
-    const response = await aiGateway.chatCompletion({
-      messages,
-      tools: getToolSchemas(photographyMode),
-      model: modelForQuery,
-    });
+    if (signal?.aborted) return;
+    const currentBudget = await checkBudget();
+    if (!currentBudget.ok) { yield { type: 'error', message: currentBudget.reason }; return; }
+    const tools = getToolSchemas(photographyMode);
+    let response;
+    let streamStarted = false;
+    let meaningfulChunk = false;
+    const streamedCalls = new Map();
+    let streamedContent = '';
+    let streamedUsage;
+    try {
+      for await (const chunk of aiGateway.chatCompletionStream({ messages, tools, model: modelForQuery, override, signal })) {
+        if (signal?.aborted) return;
+        if (chunk.usage) streamedUsage = chunk.usage;
+        const delta = chunk.choices?.[0]?.delta;
+        if (!delta) continue;
+        if (delta.content) {
+          meaningfulChunk = true;
+          streamedContent += delta.content;
+          if (!streamStarted) { yield { type: 'stream_start' }; streamStarted = true; }
+          yield { type: 'text_delta', delta: delta.content };
+        }
+        for (const part of delta.tool_calls || []) {
+          meaningfulChunk = true;
+          const index = part.index;
+          if (!Number.isInteger(index)) throw new Error('Provider returned a tool call without an index');
+          const call = streamedCalls.get(index) || { id: '', type: 'function', function: { name: '', arguments: '' } };
+          if (part.id) call.id += part.id;
+          if (part.type) call.type = part.type;
+          if (part.function?.name) call.function.name += part.function.name;
+          if (part.function?.arguments) call.function.arguments += part.function.arguments;
+          streamedCalls.set(index, call);
+        }
+      }
+      if (!meaningfulChunk) throw new Error('Provider returned an empty stream');
+      const calls = [...streamedCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, call]) => call);
+      if (calls.some(call => !call.id || !call.function.name)) throw new Error('Provider returned an incomplete tool call');
+      response = { choices: [{ message: { role: 'assistant', content: streamedContent || null, ...(calls.length ? { tool_calls: calls } : {}) } }], usage: streamedUsage };
+    } catch (err) {
+      if (signal?.aborted) return;
+      // Providers that do not support streaming tools/usage still use the
+      // established non-streaming contract. Never retry a partial stream.
+      if (meaningfulChunk) throw err;
+      response = await aiGateway.chatCompletion({ messages, tools, model: modelForQuery, override, signal });
+    }
 
-    // 累计 token 消耗（即使在工具调用循环中）
     if (response.usage?.prompt_tokens || response.usage?.completion_tokens) {
       await runAsync(
-        `UPDATE ai_config SET monthly_tokens_used = monthly_tokens_used + ? WHERE id = 1`,
+        `UPDATE ai_config SET monthly_tokens_used = COALESCE(monthly_tokens_used, 0) + ? WHERE id = 1`,
         [(response.usage?.prompt_tokens || 0) + (response.usage?.completion_tokens || 0)]
       ).catch(() => {});
     }
 
+    if (signal?.aborted) return;
     const assistantMsg = response.choices[0].message;
 
     if (assistantMsg.tool_calls?.length) {
@@ -282,6 +314,10 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
       messages.push(assistantMsg);
 
       for (const toolCall of assistantMsg.tool_calls) {
+        if (toolCallCount >= maxToolCalls) {
+          messages.push({ role: 'tool', tool_call_id: toolCall.id, content: JSON.stringify({ error: 'Tool call limit reached' }) });
+          continue;
+        }
         toolCallCount++;
         const toolName = toolCall.function.name;
         let toolArgs = {};
@@ -289,7 +325,8 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
 
         // 检查安全等级
         const securityLevel = getToolSecurityLevel(toolName);
-        const needsConfirmation = securityLevel >= 1 && config.confirm_before_write;
+        const needsConfirmation = getToolType(toolName) === 'write';
+        if (signal?.aborted) return;
 
         // 通知前端工具调用开始
         yield {
@@ -306,6 +343,9 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
           // 生成确认 ID 并暂停等待用户响应
           const confirmationId = `confirm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+          const decisionPromise = waitForConfirmation(
+            confirmationId, conversation.id, toolCall.id, toolName, toolArgs, 300000, signal
+          );
           yield {
             type: 'write_confirmation',
             confirmation_id: confirmationId,
@@ -315,14 +355,8 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
             security_level: securityLevel,
           };
 
-          const decision = await waitForConfirmation(
-            confirmationId,
-            conversation.id,
-            toolCall.id,
-            toolName,
-            toolArgs,
-            300000
-          );
+          const decision = await decisionPromise;
+          if (signal?.aborted) return;
 
           if (decision === 'rejected') {
             resultStr = JSON.stringify({ rejected: true, message: '用户拒绝了此操作' });
@@ -379,24 +413,16 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
       const inputTokens  = response.usage?.prompt_tokens     || 0;
       const outputTokens = response.usage?.completion_tokens || 0;
 
-      // 累计 token 消耗
-      if (inputTokens || outputTokens) {
-        await runAsync(
-          `UPDATE ai_config SET monthly_tokens_used = monthly_tokens_used + ? WHERE id = 1`,
-          [inputTokens + outputTokens]
-        ).catch(() => {});
-      }
-
       await saveMessage(conversation.id, 'assistant', finalContent, {
         model: modelForQuery,
         input_tokens:  inputTokens,
         output_tokens: outputTokens,
       });
 
-      // 流式输出（字符级 yield，给前端打字机效果）
-      yield { type: 'stream_start' };
-      for (const char of finalContent) {
-        yield { type: 'text_delta', delta: char };
+      // The non-streaming compatibility path emits one complete delta.
+      if (!streamStarted) {
+        yield { type: 'stream_start' };
+        if (finalContent) yield { type: 'text_delta', delta: finalContent };
       }
       continueLooping = false;
     }
@@ -404,6 +430,9 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
 
   // 如果循环因超过上限结束而没有拿到最终文本，做一次无工具流式补全
   if (continueLooping) {
+    if (signal?.aborted) return;
+    const remainingBudget = await checkBudget();
+    if (!remainingBudget.ok) { yield { type: 'error', message: remainingBudget.reason }; return; }
     // 告知模型不要再尝试工具调用，直接用已有信息回答
     messages.push({
       role: 'system',
@@ -412,7 +441,9 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
 
     yield { type: 'stream_start' };
     let fullContent = '';
-    for await (const chunk of aiGateway.chatCompletionStream({ messages, model: modelForQuery })) {
+    for await (const chunk of aiGateway.chatCompletionStream({ messages, model: modelForQuery, override, signal })) {
+      if (signal?.aborted) return;
+      if (chunk.usage) await runAsync('UPDATE ai_config SET monthly_tokens_used = COALESCE(monthly_tokens_used, 0) + ? WHERE id = 1', [(chunk.usage.prompt_tokens || 0) + (chunk.usage.completion_tokens || 0)]);
       const delta = chunk.choices[0]?.delta?.content || '';
       if (delta) {
         fullContent += delta;
@@ -427,9 +458,6 @@ async function* handleMessage({ conversationId, userMessage, context, imageConte
   if (!conv?.title) {
     await autoTitle(conversation.id, userMessage);
   }
-
-  // 清除临时模型覆盖
-  aiGateway.clearTemporaryOverride();
 
   yield { type: 'done', conversation_id: conversation.id };
 }

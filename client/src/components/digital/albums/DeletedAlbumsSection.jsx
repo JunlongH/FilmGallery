@@ -4,10 +4,14 @@ import { Button } from '@heroui/react';
 import { ChevronDown, ChevronRight, RotateCcw, Trash2 } from 'lucide-react';
 import { getAlbums, deleteAlbum, restoreAlbum } from '../../../api';
 import { getCacheStrategy } from '../../../lib';
+import albumRestore from '../../../lib/albumRestore.cjs';
 
 export default function DeletedAlbumsSection() {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [selected, setSelected] = useState([]);
+  const [restoreFailures, setRestoreFailures] = useState([]);
+  const [restoring, setRestoring] = useState(false);
 
   const { data: allAlbums = [] } = useQuery({
     queryKey: ['albums', 'with-deleted'],
@@ -17,17 +21,25 @@ export default function DeletedAlbumsSection() {
 
   const deleted = allAlbums.filter(a => a.deleted_at);
 
+  async function restoreSelected(ids) {
+    setRestoring(true);
+    setRestoreFailures([]);
+    try {
+      const { restored, failed } = await albumRestore.restoreAlbumsIndividually(ids, restoreAlbum);
+      setSelected(failed);
+      setRestoreFailures(failed);
+      restored.forEach(id => invalidate(id));
+    } finally {
+      setRestoring(false);
+    }
+  }
+
   function invalidate(albumId) {
     queryClient.invalidateQueries({ queryKey: ['albums'] });
     if (albumId != null) {
       queryClient.invalidateQueries({ queryKey: ['album', albumId] });
     }
   }
-
-  const restoreMutation = useMutation({
-    mutationFn: (albumId) => restoreAlbum(albumId),
-    onSuccess: (_data, albumId) => invalidate(albumId),
-  });
 
   const hardDeleteMutation = useMutation({
     mutationFn: (albumId) => deleteAlbum(albumId, true),
@@ -42,7 +54,7 @@ export default function DeletedAlbumsSection() {
 
   if (deleted.length === 0) return null;
 
-  const busy = restoreMutation.isPending || hardDeleteMutation.isPending;
+  const busy = restoring || hardDeleteMutation.isPending;
 
   return (
     <div className="mt-10">
@@ -55,13 +67,20 @@ export default function DeletedAlbumsSection() {
       </button>
 
       {open && (
-        <ul className="mt-3 space-y-2 max-w-2xl">
+        <div>
+        <div className="mt-3 mb-2 flex items-center gap-3 max-w-2xl text-sm">
+          <label className="flex items-center gap-2"><input type="checkbox" checked={deleted.length > 0 && selected.length === deleted.length} onChange={e => setSelected(e.target.checked ? deleted.map(a => a.id) : [])} /> Select all</label>
+          <Button size="sm" variant="flat" isDisabled={!selected.length || busy} onPress={() => restoreSelected(selected)}><RotateCcw className="w-3.5 h-3.5" /> Restore selected ({selected.length})</Button>
+        </div>
+        {restoreFailures.length > 0 && <p className="text-xs text-danger mb-2">{restoreFailures.length} album(s) failed to restore. Select them and retry.</p>}
+        <ul className="space-y-2 max-w-2xl">
           {deleted.map(album => (
             <li
               key={album.id}
               className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 px-3 py-2"
             >
               <div className="min-w-0">
+                <input aria-label={`Select ${album.title}`} type="checkbox" checked={selected.includes(album.id)} onChange={e => setSelected(prev => e.target.checked ? [...new Set([...prev, album.id])] : prev.filter(id => id !== album.id))} className="mr-2" />
                 <p className="text-sm font-medium truncate">{album.title}</p>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
                   {album.photo_count || 0} photos
@@ -73,7 +92,7 @@ export default function DeletedAlbumsSection() {
                   size="sm"
                   variant="flat"
                   isDisabled={busy}
-                  onPress={() => restoreMutation.mutate(album.id)}
+                  onPress={() => restoreSelected([album.id])}
                 >
                   <RotateCcw className="w-3.5 h-3.5" /> Restore
                 </Button>
@@ -90,6 +109,7 @@ export default function DeletedAlbumsSection() {
             </li>
           ))}
         </ul>
+        </div>
       )}
     </div>
   );

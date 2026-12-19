@@ -67,14 +67,15 @@ float applyFilmCurve(float value, float gamma, float dMin, float dMax,
   float dRange = max(dMax - dMin, 1e-6);
   float densityNorm = clamp((density - dMin) / dRange, 0.0, 1.0);
 
+  float safeGamma = gamma >= 0.1 ? gamma : 0.6;
   float gammaApplied;
   if (toe <= 0.0 && shoulder <= 0.0) {
-    gammaApplied = pow(densityNorm, gamma);
+    gammaApplied = pow(densityNorm, safeGamma);
   } else {
-    gammaApplied = threeSegGamma(densityNorm, gamma, toe, shoulder);
+    gammaApplied = threeSegGamma(densityNorm, safeGamma, toe, shoulder);
   }
 
-  float adjustedDensity = dMin + gammaApplied * (dMax - dMin);
+  float adjustedDensity = dMin + gammaApplied * dRange;
   float outputT = pow(10.0, -adjustedDensity);
   return clamp(outputT, 0.0, 1.0);
 }

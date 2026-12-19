@@ -16,7 +16,7 @@ index 5fcaa9f..8651c09 100644
      })}>
 -      <Animated.Image {...panHandlers} source={imageSrc} style={imageStylesWithOpacity} onLoad={onLoaded}/>
 +      <Animated.View {...panHandlers} style={imageStylesWithOpacity}>
-+        {imageSrc.thumbUri ? (<ExpoImage source={{ uri: imageSrc.thumbUri }} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy="disk" transition={0} />) : null}
++        {imageSrc.thumbUri ? (<ExpoImage source={{ uri: imageSrc.thumbUri, headers: imageSrc.headers }} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy="disk" transition={0} />) : null}
 +        <ExpoImage source={imageSrc} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy="disk" transition={200} onLoad={onLoaded} />
 +      </Animated.View>
        {(!isLoaded || !imageDimensions) && <ImageLoading />}
@@ -40,9 +40,115 @@ index 0708505..10b9c32 100644
          <TouchableWithoutFeedback onPress={doubleTapToZoomEnabled ? handleDoubleTap : undefined} onLongPress={onLongPressHandler} delayLongPress={delayLongPress}>
 -          <Animated.Image source={imageSrc} style={imageStylesWithOpacity} onLoad={() => setLoaded(true)}/>
 +          <Animated.View style={imageStylesWithOpacity}>
-+            {imageSrc.thumbUri ? (<ExpoImage source={{ uri: imageSrc.thumbUri }} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy="disk" transition={0} />) : null}
++            {imageSrc.thumbUri ? (<ExpoImage source={{ uri: imageSrc.thumbUri, headers: imageSrc.headers }} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy="disk" transition={0} />) : null}
 +            <ExpoImage source={imageSrc} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy="disk" transition={200} onLoad={() => setLoaded(true)} />
 +          </Animated.View>
          </TouchableWithoutFeedback>
        </ScrollView>
      </View>);
+diff --git a/node_modules/react-native-image-viewing/dist/ImageViewing.js b/node_modules/react-native-image-viewing/dist/ImageViewing.js
+--- a/node_modules/react-native-image-viewing/dist/ImageViewing.js
++++ b/node_modules/react-native-image-viewing/dist/ImageViewing.js
+@@ -5,7 +5,7 @@
+  * LICENSE file in the root directory of this source tree.
+  *
+  */
+-import React, { useCallback, useRef, useEffect } from "react";
++import React, { useCallback, useRef, useLayoutEffect, useState } from "react";
+ import { Animated, Dimensions, StyleSheet, View, VirtualizedList, Modal, } from "react-native";
+ import ImageItem from "./components/ImageItem/ImageItem";
+ import ImageDefaultHeader from "./components/ImageDefaultHeader";
+@@ -14,3 +14,2 @@
+ import useAnimatedComponents from "./hooks/useAnimatedComponents";
+-import useImageIndexChange from "./hooks/useImageIndexChange";
+ import useRequestClose from "./hooks/useRequestClose";
+@@ -18,12 +17,23 @@
+ const DEFAULT_DELAY_LONG_PRESS = 800;
+ const SCREEN = Dimensions.get("screen");
+ const SCREEN_WIDTH = SCREEN.width;
+-function ImageViewing({ images, keyExtractor, imageIndex, visible, onRequestClose, onLongPress = () => { }, onImageIndexChange, animationType = DEFAULT_ANIMATION_TYPE, backgroundColor = DEFAULT_BG_COLOR, presentationStyle, swipeToCloseEnabled, doubleTapToZoomEnabled, delayLongPress = DEFAULT_DELAY_LONG_PRESS, HeaderComponent, FooterComponent, }) {
++function ImageViewing({ images, keyExtractor, imageIndex, visible, onRequestClose, onLongPress = () => { }, onImageIndexChange, animationType = DEFAULT_ANIMATION_TYPE, backgroundColor = DEFAULT_BG_COLOR, presentationStyle, swipeToCloseEnabled, doubleTapToZoomEnabled, delayLongPress = DEFAULT_DELAY_LONG_PRESS, HeaderComponent, FooterComponent, PageComponent, viewport = SCREEN, wrapPager = (list) => list, embedded = false, onSingleTap, }) {
+     const imageList = useRef(null);
+     const [opacity, onRequestCloseEnhanced] = useRequestClose(onRequestClose);
+-    const [currentImageIndex, onScroll] = useImageIndexChange(imageIndex, SCREEN);
++    const [currentImageIndex, setCurrentImageIndex] = useState(imageIndex);
++    const [betweenPages, setBetweenPages] = useState(false);
++    const waitingForInitialPage = useRef(imageIndex > 0);
++    const handleScroll = (event, settled = false) => {
++        const position = event.nativeEvent.contentOffset.x / viewport.width;
++        const next = Math.max(0, Math.min(images.length - 1, Math.round(position)));
++        const aligned = Math.abs(position - next) <= 0.005;
++        if (waitingForInitialPage.current && (!aligned || next !== imageIndex)) return;
++        waitingForInitialPage.current = false;
++        setBetweenPages(!settled && !aligned);
++        if (settled || aligned) setCurrentImageIndex(next);
++    };
+     const [headerTransform, footerTransform, toggleBarsVisible] = useAnimatedComponents();
+-    useEffect(() => {
++    useLayoutEffect(() => {
+         if (onImageIndexChange) {
+             onImageIndexChange(currentImageIndex);
+         }
+@@ -37,32 +47,38 @@
+     if (!visible) {
+         return null;
+     }
+-    return (<Modal transparent={presentationStyle === "overFullScreen"} visible={visible} presentationStyle={presentationStyle} animationType={animationType} onRequestClose={onRequestCloseEnhanced} supportedOrientations={["portrait"]} hardwareAccelerated>
++    const Root = embedded ? View : Modal;
++    const rootProps = embedded ? { style: styles.container } : {
++        transparent: presentationStyle === "overFullScreen", visible, presentationStyle, animationType,
++        onRequestClose: onRequestCloseEnhanced, supportedOrientations: ["portrait"], hardwareAccelerated: true,
++    };
++    const width = viewport.width;
++    return (<Root {...rootProps}>
+       <StatusBarManager presentationStyle={presentationStyle}/>
+       <View style={[styles.container, { opacity, backgroundColor }]}>
+-        <Animated.View style={[styles.header, { transform: headerTransform }]}>
++        <Animated.View pointerEvents={betweenPages ? "none" : "box-none"} style={[styles.header, { transform: headerTransform }]}>
+           {typeof HeaderComponent !== "undefined" ? (React.createElement(HeaderComponent, {
+         imageIndex: currentImageIndex,
+     })) : (<ImageDefaultHeader onRequestClose={onRequestCloseEnhanced}/>)}
+         </Animated.View>
+-        <VirtualizedList ref={imageList} data={images} horizontal pagingEnabled windowSize={2} initialNumToRender={1} maxToRenderPerBatch={1} showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator={false} initialScrollIndex={imageIndex} getItem={(_, index) => images[index]} getItemCount={() => images.length} getItemLayout={(_, index) => ({
+-        length: SCREEN_WIDTH,
+-        offset: SCREEN_WIDTH * index,
++        {wrapPager(<VirtualizedList ref={imageList} data={images} horizontal pagingEnabled windowSize={3} initialNumToRender={2} maxToRenderPerBatch={2} showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator={false} initialScrollIndex={imageIndex} getItem={(_, index) => images[index]} getItemCount={() => images.length} getItemLayout={(_, index) => ({
++        length: width,
++        offset: width * index,
+         index,
+-    })} renderItem={({ item: imageSrc }) => (<ImageItem onZoom={onZoom} imageSrc={imageSrc} onRequestClose={onRequestCloseEnhanced} onLongPress={onLongPress} delayLongPress={delayLongPress} swipeToCloseEnabled={swipeToCloseEnabled} doubleTapToZoomEnabled={doubleTapToZoomEnabled}/>)} onMomentumScrollEnd={onScroll}
++    })} renderItem={({ item: imageSrc, index }) => PageComponent ? (<PageComponent imageSrc={imageSrc} active={index === currentImageIndex} viewport={viewport} onSingleTap={onSingleTap} onRequestClose={onRequestClose}/>) : (<ImageItem onZoom={onZoom} imageSrc={imageSrc} onRequestClose={onRequestCloseEnhanced} onLongPress={onLongPress} delayLongPress={delayLongPress} swipeToCloseEnabled={swipeToCloseEnabled} doubleTapToZoomEnabled={doubleTapToZoomEnabled}/>)} onScrollBeginDrag={() => { waitingForInitialPage.current = false; }} onScroll={handleScroll} scrollEventThrottle={16} onMomentumScrollEnd={event => handleScroll(event, true)}
+     //@ts-ignore
+     keyExtractor={(imageSrc, index) => keyExtractor
+         ? keyExtractor(imageSrc, index)
+         : typeof imageSrc === "number"
+             ? `${imageSrc}`
+-            : imageSrc.uri}/>
+-        {typeof FooterComponent !== "undefined" && (<Animated.View style={[styles.footer, { transform: footerTransform }]}>
++            : imageSrc.uri}/>)}
++        {typeof FooterComponent !== "undefined" && (<Animated.View pointerEvents={betweenPages ? "none" : "box-none"} style={[styles.footer, { transform: footerTransform }]}>
+             {React.createElement(FooterComponent, {
+         imageIndex: currentImageIndex,
+     })}
+           </Animated.View>)}
+       </View>
+-    </Modal>);
++    </Root>);
+ }
+ const styles = StyleSheet.create({
+     container: {
+diff --git a/node_modules/react-native-image-viewing/dist/ImageViewing.d.ts b/node_modules/react-native-image-viewing/dist/ImageViewing.d.ts
+--- a/node_modules/react-native-image-viewing/dist/ImageViewing.d.ts
++++ b/node_modules/react-native-image-viewing/dist/ImageViewing.d.ts
+@@ -12,6 +12,11 @@
+     images: ImageSource[];
+     keyExtractor?: (imageSrc: ImageSource, index: number) => string;
+     imageIndex: number;
++    viewport?: { width: number; height: number };
++    embedded?: boolean;
++    wrapPager?: (list: React.ReactElement) => React.ReactElement;
++    onSingleTap?: () => void;
++    PageComponent?: ComponentType<any>;
+     visible: boolean;
+     onRequestClose: () => void;
+     onLongPress?: (image: ImageSource) => void;

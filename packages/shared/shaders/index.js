@@ -72,6 +72,23 @@ function buildFragmentShader(options = {}) {
   // 避免客户端需实现 texImage3D 上传路径；服务端 gpu-renderer 保持默认启用
   const useNativeLUT3D = options.useNativeLUT3D !== undefined ? options.useNativeLUT3D : isGL2;
 
+  const compositeCurveGLSL = useCompositeCurve ? `
+uniform highp sampler2D u_toneCurveTex;
+uniform float u_toneCurveSize;
+uniform bool u_manualCurveInterpolation;
+
+vec4 sampleCompositeCurve(float value) {
+  float position = value * (u_toneCurveSize - 1.0);
+  if (u_manualCurveInterpolation) {
+    float lower = floor(position);
+    vec4 a = texture2D(u_toneCurveTex, vec2((lower + 0.5) / u_toneCurveSize, 0.5));
+    vec4 b = texture2D(u_toneCurveTex, vec2((lower + 1.5) / u_toneCurveSize, 0.5));
+    return mix(a, b, fract(position));
+  }
+  return texture2D(u_toneCurveTex, vec2((position + 0.5) / u_toneCurveSize, 0.5));
+}
+` : '';
+
   if (isGL2) {
     return `#version 300 es
 precision highp float;
@@ -88,10 +105,7 @@ uniform sampler3D u_lut3dTex;
 uniform float u_hasLut3d;
 uniform float u_lut3dSize;
 ` : ''}
-${useCompositeCurve ? `
-// Composite curve texture (gpu-renderer path: R,G,B channels = per-channel curves)
-uniform sampler2D u_toneCurveTex;
-` : ''}
+${compositeCurveGLSL}
 
 ${uniforms.UNIFORMS_GLSL}
 ${colorMath.COLOR_MATH_GLSL}
@@ -109,6 +123,7 @@ ${buildMainFunction({ isGL2: true, useCompositeCurve, useNativeLUT3D })}
     return `
 precision ${precision} float;
 varying vec2 v_uv;
+${compositeCurveGLSL}
 
 ${uniforms.UNIFORMS_GLSL}
 ${colorMath.COLOR_MATH_GLSL}
@@ -120,7 +135,7 @@ ${lut3d.LUT3D_GLSL}
 ${hslAdjust.HSL_ADJUST_GLSL}
 ${saturation.getSaturationGLSL()}
 ${splitTone.SPLIT_TONE_GLSL}
-${buildMainFunction({ isGL2: false })}
+${buildMainFunction({ isGL2: false, useCompositeCurve })}
 `;
   }
 }
@@ -143,9 +158,9 @@ function buildMainFunction(options = {}) {
   // Curve sampling: composite RGBA texture vs separate 1D textures
   const curveSampling = useCompositeCurve ? `
     // Composite curve texture: R,G,B channels contain per-channel curve data
-    c.r = ${TEX}(u_toneCurveTex, vec2(c.r, 0.5)).r;
-    c.g = ${TEX}(u_toneCurveTex, vec2(c.g, 0.5)).g;
-    c.b = ${TEX}(u_toneCurveTex, vec2(c.b, 0.5)).b;
+    c.r = sampleCompositeCurve(c.r).r;
+    c.g = sampleCompositeCurve(c.g).g;
+    c.b = sampleCompositeCurve(c.b).b;
   ` : `
     // Separate 1D curve textures: master RGB + per-channel
     c = applyCurvesLUT(c);
@@ -153,7 +168,14 @@ function buildMainFunction(options = {}) {
 
   return `
 void main() {
-  vec3 c = ${TEX}(u_image, v_uv).rgb;
+  // Rotation can put the output pixel outside the scan. Avoid extending
+  // the edge texel into that space, including when negative inversion is on.
+  if (any(lessThan(v_uv, vec2(0.0))) || any(greaterThan(v_uv, vec2(1.0)))) {
+    ${FRAG_OUT} = vec4(0.0);
+    return;
+  }
+  vec4 sourcePixel = ${TEX}(u_image, v_uv);
+  vec3 c = sourcePixel.rgb * sourcePixel.a;
 
   // ① Film Curve (before inversion) — Q13: per-channel gamma + toe/shoulder S-curve
   if (u_inverted > 0.5 && u_filmCurveEnabled > 0.5) {
@@ -233,7 +255,7 @@ ${useNativeLUT3D ? `
 ` : `
   // ③b 3D LUT (packed 2D texture — works in both WebGL1 and WebGL2)
   if (u_useLut3d > 0.5) {
-    vec3 lutColor = sampleLUT3D(c);
+    vec3 lutColor = sampleLUT3D(clamp(c, 0.0, 1.0));
     c = mix(c, lutColor, u_lutIntensity);
   }
 `}
@@ -334,5 +356,5 @@ module.exports = {
   uniforms,
   
   // 着色器版本标识（用于缓存失效）
-  SHADER_VERSION: '2026-02-08-v3',
+  SHADER_VERSION: '2026-11-29-rotated-bounds',
 };

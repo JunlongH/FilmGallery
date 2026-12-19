@@ -24,7 +24,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       # 安装 Linux 系统依赖 (关键步骤)
@@ -36,9 +36,9 @@ jobs:
       # 安装项目依赖
       - name: Install Dependencies
         run: |
-          npm install --legacy-peer-deps
-          cd client && npm install --legacy-peer-deps && cd ..
-          cd server && npm install --legacy-peer-deps && cd ..
+          npm ci --legacy-peer-deps --ignore-scripts
+          (cd client && npm ci --legacy-peer-deps)
+          (cd server && npm ci --legacy-peer-deps)
 
       # 构建前端
       - name: Build React Client
@@ -47,6 +47,10 @@ jobs:
       # 重新编译原生模块 (最关键步骤)
       - name: Rebuild Native Modules
         run: npm run rebuild:electron
+
+      # Refresh bundled shared shaders before packaging the sandboxed GPU worker.
+      - name: Build GPU renderer bundle
+        run: npm run build:gpu
 
       # 打包 Linux 应用
       # --publish never: defer to the explicit Create Release step below.

@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<canvas id="glc"></canvas>
+<!-- Binding a WebGL1 context first selects the production renderer's fallback. -->
+<script>
+  const workerGL = document.getElementById('glc').getContext('webgl', { preserveDrawingBuffer: true, alpha: false });
+  // Exercise float curves on drivers with float textures but no linear filtering.
+  const extension = workerGL.getExtension.bind(workerGL);
+  workerGL.getExtension = name => name === 'OES_texture_float_linear' ? null : extension(name);
+</script>
+<script src="../../electron-gpu/gpu-renderer.bundle.js"></script>

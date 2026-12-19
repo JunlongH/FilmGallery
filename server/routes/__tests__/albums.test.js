@@ -18,11 +18,12 @@ jest.mock('../../utils/db-helpers', () => ({
   allAsync: jest.fn().mockResolvedValue([]),
   getAsync: jest.fn().mockResolvedValue(null),
   runAsync: jest.fn().mockResolvedValue({}),
+  withTransaction: jest.fn((fn) => fn()),
 }));
 
 const albumsRouter = require('../albums');
 const PreparedStmt = require('../../utils/prepared-statements');
-const { allAsync } = require('../../utils/db-helpers');
+const { allAsync, getAsync, runAsync, withTransaction } = require('../../utils/db-helpers');
 
 const lastAllSql = () => allAsync.mock.calls[allAsync.mock.calls.length - 1][0];
 const lastAllParams = () => allAsync.mock.calls[allAsync.mock.calls.length - 1][1];
@@ -77,5 +78,78 @@ describe('GET /api/albums?photo_id= — photo membership filter', () => {
     expect(res.status).toBe(200);
     expect(PreparedStmt.allAsync).toHaveBeenCalledWith('albums.list', [0, null, null]);
     expect(allAsync).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/albums/:id/photos — validated batch membership', () => {
+  const makeApp = () => buildApp((a) => a.use('/api/albums', albumsRouter));
+
+  test('adds unique live photos and preserves the existing response fields', async () => {
+    getAsync.mockResolvedValueOnce({ id: 4 });
+    allAsync.mockResolvedValueOnce([{ id: 10 }, { id: 11 }]);
+    runAsync.mockResolvedValueOnce({ changes: 1 });
+
+    const res = await request(makeApp()).post('/api/albums/4/photos').send({ photo_ids: [10, 10, 11] });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      ok: true, added: 1, requested: 3, already_present: 1,
+      unavailable: 0, unavailable_ids: [], valid_photos: 2,
+    });
+    expect(withTransaction).toHaveBeenCalledTimes(1);
+    expect(runAsync).toHaveBeenCalledTimes(1);
+    expect(runAsync.mock.calls[0][0]).toContain('ON CONFLICT(album_id, photo_id) DO NOTHING');
+    expect(runAsync.mock.calls[0][1]).toEqual([4, 10, 4, 11]);
+  });
+
+  test('rejects missing or soft-deleted albums before checking photos', async () => {
+    getAsync.mockResolvedValueOnce(null);
+
+    const res = await request(makeApp()).post('/api/albums/4/photos').send({ photo_ids: [10] });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('Album not found');
+    expect(allAsync).not.toHaveBeenCalled();
+    expect(runAsync).not.toHaveBeenCalled();
+  });
+
+  test('adds live photos and reports missing or soft-deleted IDs as unavailable', async () => {
+    getAsync.mockResolvedValueOnce({ id: 4 });
+    allAsync.mockResolvedValueOnce([{ id: 10 }]);
+    runAsync.mockResolvedValueOnce({ changes: 1 });
+
+    const res = await request(makeApp()).post('/api/albums/4/photos').send({ photo_ids: [10, 11] });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      ok: true, requested: 2, added: 1, already_present: 0,
+      unavailable: 1, unavailable_ids: [11], valid_photos: 1,
+    });
+    expect(runAsync).toHaveBeenCalledTimes(1);
+  });
+
+  test('rejects non-positive and non-integer photo IDs', async () => {
+    const res = await request(makeApp()).post('/api/albums/4/photos').send({ photo_ids: [10, 0, 11] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/positive integer/);
+    expect(withTransaction).not.toHaveBeenCalled();
+    expect(getAsync).not.toHaveBeenCalled();
+  });
+
+  test.each([null, true, {}, []])('rejects non-scalar photo IDs (%p)', async (badId) => {
+    const res = await request(makeApp()).post('/api/albums/4/photos').send({ photo_ids: [badId] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/positive integer/);
+    expect(withTransaction).not.toHaveBeenCalled();
+  });
+
+  test('rejects an empty photo list', async () => {
+    const res = await request(makeApp()).post('/api/albums/4/photos').send({ photo_ids: [] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/photo_ids array required/);
+    expect(withTransaction).not.toHaveBeenCalled();
   });
 });

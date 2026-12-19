@@ -222,6 +222,7 @@ export default function BrowseSection() {
 
       {/* Filter Drawer */}
       <FilterDrawer
+        browseMode={mode}
         isOpen={isFilterOpen}
         onClose={() => setIsFilterOpen(false)}
         filters={filters}

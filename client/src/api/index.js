@@ -182,6 +182,7 @@ export {
   updateManualMatch,
   executeImport,
   getImportProgress,
+  retryImport,
   cancelImport
 } from './downloads';
 

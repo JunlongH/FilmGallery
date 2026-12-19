@@ -11,15 +11,17 @@
  */
 
 const express = require('express');
+const fs = require('fs/promises');
 const router = express.Router();
-const { uploadTmp } = require('../config/multer');
+const { uploadDigitalTmp } = require('../config/multer');
 const digitalImportService = require('../services/digital-import-service');
 const importJobs = require('../services/import-job-registry');
+const jobStore = require('../services/digital-import-job-store');
 const PreparedStmt = require('../utils/prepared-statements');
 
 // POST /preview — multipart upload (files[]), returns preview analysis
 router.post('/preview', (req, res, next) => {
-  const cpUpload = uploadTmp.array('files', 500);
+  const cpUpload = uploadDigitalTmp.array('files', 500);
   cpUpload(req, res, async (err) => {
     if (err) return next(err);
     try {
@@ -29,6 +31,7 @@ router.post('/preview', (req, res, next) => {
       const result = await digitalImportService.preview(req.files);
       res.json(result);
     } catch (e) {
+      await Promise.allSettled(req.files.map(file => fs.unlink(file.path)));
       next(e);
     }
   });
@@ -41,14 +44,20 @@ router.post('/execute', async (req, res, next) => {
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'items array required' });
     }
+    if (!items.every(digitalImportService.isAcceptedPreview)) {
+      return res.status(409).json({ code: 'PREVIEW_EXPIRED', error: 'Select the photos again to start a new preview.' });
+    }
     const jobId = importJobs.create({ total: items.length });
+    await jobStore.create(jobId, items.length);
     // Fire-and-forget — client polls progress
     digitalImportService
       .execute({ items, session_title, album_id }, jobId, importJobs)
-      .catch((e) => {
+      .then(() => jobStore.finish(importJobs.status(jobId)))
+      .catch(async (e) => {
         try {
           const msg = e && e.message ? e.message : String(e);
           importJobs.fail(jobId, msg);
+          await jobStore.finish(importJobs.status(jobId));
         } catch (_) {
           console.error(`[digital-import] Failed to record failure for job ${jobId}:`, e);
         }
@@ -63,7 +72,11 @@ router.post('/execute', async (req, res, next) => {
 router.get('/:jobId/progress', async (req, res, next) => {
   try {
     const job = importJobs.get(req.params.jobId);
-    if (!job) return res.status(404).json({ error: 'Job not found' });
+    if (!job) {
+      const persisted = await jobStore.status(req.params.jobId);
+      if (!persisted) return res.status(404).json({ error: 'Job not found' });
+      return res.json(persisted);
+    }
     res.json(importJobs.status(req.params.jobId));
   } catch (err) {
     next(err);
@@ -73,11 +86,15 @@ router.get('/:jobId/progress', async (req, res, next) => {
 // POST /:jobId/cancel
 router.post('/:jobId/cancel', async (req, res, next) => {
   try {
-    const cancelled = importJobs.cancel(req.params.jobId);
-    if (!cancelled) {
-      return res.status(404).json({ error: 'Job not found or already completed' });
+    const local = importJobs.get(req.params.jobId);
+    if (local) {
+      if (!importJobs.cancel(req.params.jobId)) return res.status(409).json({ error: 'Job is already finishing or finished' });
+      return res.json({ ok: true, jobId: req.params.jobId });
     }
-    res.json({ ok: true, jobId: req.params.jobId });
+    const job = await jobStore.status(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    if (job.status !== 'running' || !(await jobStore.requestCancel(req.params.jobId))) return res.status(409).json({ error: 'Job is already finishing or finished' });
+    return res.status(202).json({ ok: true, jobId: req.params.jobId });
   } catch (err) {
     next(err);
   }

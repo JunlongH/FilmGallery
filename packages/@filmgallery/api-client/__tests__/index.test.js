@@ -77,6 +77,17 @@ describe('createApiClient — success / HTTP error', () => {
 });
 
 describe('createApiClient — retry (same URL, network errors only)', () => {
+  test.each(['post', 'put', 'delete'])('%s is sent only once if the response is lost', async (method) => {
+    const fetch = jest.fn().mockRejectedValue(netErr());
+    const api = createApiClient({
+      baseUrl: 'http://primary', backupUrl: 'http://backup', failover: true,
+      retry: { maxRetries: 2, delayMs: 1 }, fetch,
+    });
+    await expect(api.http[method]('/api/photos')).rejects.toThrow('Failed to fetch');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(api.baseUrl).toBe('http://primary');
+  });
+
   test('retries up to maxRetries then rethrows', async () => {
     const fetch = jest.fn().mockRejectedValue(netErr());
     const api = createApiClient({ baseUrl: 'http://x', fetch, retry: { maxRetries: 2, delayMs: 1 } });
@@ -130,6 +141,16 @@ describe('createApiClient — timeout', () => {
 });
 
 describe('createApiClient — failover (sticky primary/secondary toggle)', () => {
+  test('failed reads on both origins preserve the active URL', async () => {
+    const fetch = jest.fn().mockRejectedValue(netErr());
+    const api = createApiClient({
+      baseUrl: 'http://primary', backupUrl: 'http://backup', failover: true, fetch,
+    });
+    await expect(api.http.get('/api/photos')).rejects.toThrow('Failed to fetch');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(api.baseUrl).toBe('http://primary');
+  });
+
   test('on network error, toggles to backup and retries once (sticky)', async () => {
     const fetch = jest
       .fn()

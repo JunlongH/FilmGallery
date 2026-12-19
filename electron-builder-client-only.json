@@ -5,6 +5,9 @@
     "client/build/**/*",
     "electron-main.js",
     "electron-preload.js",
+    "electron-auth-scope.js",
+    "electron-download-export.js",
+    "packages/shared/downloadFilename.js",
     "electron-gpu/**/*",
     "assets/**/*",
     "package.json",
@@ -32,8 +35,7 @@
         "arch": ["x64"]
       }
     ],
-    "icon": "assets/icon.png",
-    "signAndEditExecutable": false
+    "icon": "assets/icon.ico"
   },
   "mac": {
     "target": [
@@ -51,7 +53,7 @@
   },
   "linux": {
     "target": ["AppImage"],
-    "icon": "assets/icon.png"
+    "icon": "assets/icons"
   },
   "nsis": {
     "oneClick": false,

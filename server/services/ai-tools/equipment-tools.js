@@ -16,6 +16,21 @@ const EQUIP_TABLES = {
   film_back: 'equip_film_backs',
 };
 
+async function filterEquipmentFields(table, input, allowed) {
+  const columns = new Set((await allAsync(`PRAGMA table_info(${table})`)).map(row => row.name));
+  const filtered = {};
+  for (const key of allowed) {
+    if (input[key] === undefined) continue;
+    const target = key === 'type' && table === 'equip_lenses' ? 'focus_type'
+      : key === 'type' && table === 'equip_film_backs' ? 'magazine_type'
+      : key === 'mount' && table === 'equip_film_backs' ? 'mount_type'
+      : key;
+    if (!columns.has(target)) throw new Error(`Field ${key} is not supported for ${table}`);
+    filtered[target] = input[key];
+  }
+  return filtered;
+}
+
 const EQUIPMENT_TOOLS = {
 
   search_equipment: {
@@ -106,10 +121,7 @@ const EQUIPMENT_TOOLS = {
       const LENS_EXTRA = ['focal_length_min', 'focal_length_max', 'max_aperture', 'min_aperture', 'filter_size', 'weight_g'];
 
       const allowed = equipment_type === 'lens' ? [...COMMON_ALLOWED, ...LENS_EXTRA] : COMMON_ALLOWED;
-      const filtered = {};
-      for (const k of allowed) {
-        if (data[k] !== undefined) filtered[k] = data[k];
-      }
+      const filtered = await filterEquipmentFields(table, data, allowed);
 
       const keys = Object.keys(filtered);
       const placeholders = keys.map(() => '?').join(', ');
@@ -162,10 +174,7 @@ const EQUIPMENT_TOOLS = {
       const ALLOWED = ['name', 'brand', 'model', 'type', 'mount', 'serial_number',
         'purchase_date', 'purchase_price', 'condition', 'notes', 'status',
         'focal_length_min', 'focal_length_max', 'max_aperture', 'min_aperture'];
-      const filtered = {};
-      for (const k of ALLOWED) {
-        if (changes[k] !== undefined) filtered[k] = changes[k];
-      }
+      const filtered = await filterEquipmentFields(table, changes, ALLOWED);
       if (Object.keys(filtered).length === 0) {
         return sanitizeToolResult(JSON.stringify({ error: 'no valid fields to update' }));
       }

@@ -9,6 +9,7 @@
  */
 
 const { RenderCore } = require('../packages/shared/render/RenderCore');
+const { hasParamsDifference, serializeParams, deserializeParams } = require('../packages/shared/filmLabExport');
 const { srgbToLinear, linearToSrgb } = require('../packages/shared/render/math/color-space');
 
 describe('Phase I.1 color-space 转换健壮性', () => {
@@ -41,6 +42,13 @@ describe('Phase I.1 color-space 转换健壮性', () => {
 });
 
 describe('Phase I.2 linearDomainInversion 默认与 opt-in', () => {
+  test('旧配方与显式关闭等价，启用线性光的配方另存后仍可区分', () => {
+    const legacy = { inverted: true };
+    expect(hasParamsDifference(legacy, { ...legacy, linearDomainInversion: false })).toBe(false);
+    const saved = deserializeParams(serializeParams({ ...legacy, linearDomainInversion: true }));
+    expect(saved.linearDomainInversion).toBe(true);
+    expect(hasParamsDifference(legacy, saved)).toBe(true);
+  });
   test('默认 false（向后兼容，输出与未加参数一致）', () => {
     const a = new RenderCore({ inverted: true, baseMode: 'log', baseDensityR: 0.1 });
     const b = new RenderCore({ inverted: true, baseMode: 'log', baseDensityR: 0.1, linearDomainInversion: false });

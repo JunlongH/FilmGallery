@@ -8,13 +8,16 @@
 const express = require('express');
 const router = express.Router();
 const path = require('path');
+const { isPathAllowed } = require('../utils/path-security');
 const db = require('../db');
 const { renderToLibrary, renderToDirectory, getPresetParams, mergeParams } = require('../services/render-service');
 const exportHistory = require('../services/export-history-service');
+const jobStore = require('../services/batch-job-store');
+const { isComputeEnabled } = require('../../packages/shared/serverCapabilities');
 const { parseLUT } = require('../utils/lut-parser');
 
 // LUT 文件存储目录
-const LUT_DIR = path.join(__dirname, '..', 'data', 'luts');
+const { lutDir: LUT_DIR } = require('../config/paths');
 
 // ============================================================================
 // 任务管理
@@ -43,17 +46,17 @@ async function getPhotosByScope(rollId, scope, photoIds = []) {
           return resolve([]);
         }
         const placeholders = photoIds.map(() => '?').join(',');
-        sql = `SELECT id, filename FROM photos WHERE id IN (${placeholders})`;
-        params = photoIds;
+        sql = `SELECT id, filename FROM photos WHERE roll_id = ? AND deleted_at IS NULL AND id IN (${placeholders})`;
+        params = [rollId, ...photoIds];
         break;
         
       case 'all':
-        sql = 'SELECT id, filename FROM photos WHERE roll_id = ?';
+        sql = 'SELECT id, filename FROM photos WHERE roll_id = ? AND deleted_at IS NULL';
         params = [rollId];
         break;
         
       case 'no-positive':
-        sql = 'SELECT id, filename FROM photos WHERE roll_id = ? AND (positive_rel_path IS NULL OR positive_rel_path = "")';
+        sql = 'SELECT id, filename FROM photos WHERE roll_id = ? AND deleted_at IS NULL AND (positive_rel_path IS NULL OR positive_rel_path = "")';
         params = [rollId];
         break;
         
@@ -115,59 +118,97 @@ async function resolveParams(paramsSource) {
 /**
  * 执行批量渲染任务
  */
-async function executeBatchJob(job, mode, outputDir = null, outputOptions = {}) {
+async function executeBatchJob(job) {
   const { id, photos, params } = job;
-  const total = photos.length;
-  
-  for (let i = 0; i < total; i++) {
-    // 检查是否已取消
-    const currentJob = activeJobs.get(id);
-    if (!currentJob || currentJob.status === 'cancelled') {
-      return;
-    }
-    
-    // 检查是否暂停
-    while (currentJob.status === 'paused') {
+  for (let i = job.results.length; i < photos.length; i++) {
+    while (job.status === 'paused') {
       await new Promise(resolve => setTimeout(resolve, 500));
-      const checkJob = activeJobs.get(id);
-      if (!checkJob || checkJob.status === 'cancelled') return;
     }
-    
+    if (activeJobs.get(id) !== job || job.status !== 'processing') return;
     const photo = photos[i];
-    
-    // 更新当前处理状态
-    currentJob.current = { photoId: photo.id, filename: photo.filename };
-    currentJob.processing = i + 1;
-    
+    job.current = { photoId: photo.id, filename: photo.filename };
+    job.processing = i + 1;
+    await jobStore.checkpoint('render', job);
     try {
-      if (mode === 'library') {
-        // 渲染并写入库
-        const result = await renderToLibrary(photo.id, params);
-        currentJob.results.push({ photoId: photo.id, success: true, ...result });
-      } else {
-        // 渲染并下载到目录
-        const result = await renderToDirectory(photo.id, params, outputDir, null, outputOptions);
-        currentJob.results.push({ photoId: photo.id, success: true, ...result });
-      }
-      currentJob.completed++;
+      const result = job.type === 'library'
+        ? await renderToLibrary(photo.id, params)
+        : await renderToDirectory(photo.id, params, job.outputDir, null, job.outputOptions);
+      job.results.push({ photoId: photo.id, success: true, ...result });
+      job.completed++;
     } catch (e) {
       console.error(`[BatchRender] Failed to render photo ${photo.id}:`, e.message);
-      currentJob.failed++;
-      currentJob.results.push({ photoId: photo.id, success: false, error: e.message });
-      currentJob.failedItems.push({ photoId: photo.id, error: e.message });
+      job.failed++;
+      job.results.push({ photoId: photo.id, success: false, error: e.message });
+      job.failedItems.push({ photoId: photo.id, error: e.message });
     }
+    job.current = null;
+    if (activeJobs.get(id) !== job) return;
+    const append = { results: [job.results.at(-1)] };
+    if (!job.results.at(-1).success) append.failedItems = [job.failedItems.at(-1)];
+    await jobStore.checkpoint('render', job, { append });
   }
-  
-  // 完成
-  const finalJob = activeJobs.get(id);
-  if (finalJob && finalJob.status !== 'cancelled') {
-    finalJob.status = 'completed';
-    finalJob.current = null;
-    
-    // 更新历史记录
-    exportHistory.completeJob(id, finalJob.completed, finalJob.failed);
+  while (job.status === 'paused' && activeJobs.get(id) === job) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  if (activeJobs.get(id) === job && job.status === 'processing') {
+    job.status = job.failed ? 'partial' : 'completed';
+    await jobStore.save('render', job);
+    activeJobs.delete(id);
+    await exportHistory.completeJob(id, job.completed, job.failed).catch(e => console.error('[BatchRender] History update failed:', e));
   }
 }
+
+const runningJobs = new Set();
+function startJob(job) {
+  if (runningJobs.has(job.id)) return;
+  runningJobs.add(job.id);
+  executeBatchJob(job).catch(async e => {
+    console.error('[BatchRender] Job execution error:', e);
+    if (activeJobs.get(job.id) !== job) return;
+    job.status = 'failed';
+    job.failedItems.push({ error: `任务执行或保存失败：${e.message}` });
+    try {
+      await jobStore.save('render', job);
+      activeJobs.delete(job.id);
+      await exportHistory.failJob(job.id, e.message);
+    } catch (err) { console.error('[BatchRender] Failed to persist failure:', err); }
+  }).finally(() => runningJobs.delete(job.id));
+}
+
+let recovery;
+function recoverJobs() {
+  if (recovery) return recovery;
+  recovery = (async () => {
+  const jobs = await jobStore.load('render', { statuses: ['processing', 'paused'] });
+  for (const job of jobs) {
+    if (runningJobs.has(job.id)) continue;
+    activeJobs.set(job.id, job);
+    if (!['processing', 'paused'].includes(job.status) || !isComputeEnabled()) continue;
+    if (job.type === 'download' && !isPathAllowed(job.outputDir)) {
+      job.status = 'failed';
+      job.failedItems.push({ error: '输出目录不再允许访问' });
+      await jobStore.save('render', job);
+      activeJobs.delete(job.id);
+      continue;
+    }
+    if (job.current) {
+      const error = '渲染中断，输出状态未知；请检查后重试';
+      job.results.push({ photoId: job.current.photoId, success: false, error });
+      job.failedItems.push({ photoId: job.current.photoId, error });
+      job.failed++;
+      job.current = null;
+      await jobStore.save('render', job);
+    }
+    startJob(job);
+  }
+  })().catch(err => { recovery = null; throw err; });
+  return recovery;
+}
+router.use((req, res, next) => { recoverJobs().then(() => next(), next); });
+router.param('jobId', (req, res, next, id) => {
+  if (activeJobs.has(id)) return next();
+  jobStore.get('render', id).then(job => { req.storedJob = job; next(); }, next);
+});
 
 // ============================================================================
 // API 端点
@@ -213,10 +254,11 @@ router.post('/library', async (req, res, next) => {
       createdAt: new Date().toISOString()
     };
     
+    await jobStore.save('render', job);
     activeJobs.set(jobId, job);
     
     // 记录到历史
-    exportHistory.recordJob({
+    await exportHistory.recordJob({
       jobId,
       jobType: 'render',
       rollId,
@@ -225,14 +267,8 @@ router.post('/library', async (req, res, next) => {
       params: { type: 'library', paramsSource }
     });
     
-    // 异步执行任务
-    executeBatchJob(job, 'library').catch(e => {
-      console.error('[BatchRender] Job execution error:', e);
-      const j = activeJobs.get(jobId);
-      if (j) j.status = 'failed';
-      exportHistory.failJob(jobId, e.message);
-    });
-    
+    startJob(job);
+
     res.json({
       jobId,
       totalPhotos: photos.length,
@@ -250,7 +286,7 @@ router.post('/library', async (req, res, next) => {
  */
 router.post('/download', async (req, res, next) => {
   try {
-    const { rollId, scope, photoIds, paramsSource, outputDir, format, quality, maxWidth, namingPattern } = req.body;
+    const { rollId, scope, photoIds, paramsSource, outputDir, format, quality, maxWidth, namingPattern, exclusive } = req.body;
     
     if (!rollId) {
       return res.status(400).json({ error: 'rollId is required' });
@@ -259,6 +295,10 @@ router.post('/download', async (req, res, next) => {
       return res.status(400).json({ error: 'outputDir is required' });
     }
     
+    if (!isPathAllowed(outputDir)) {
+      return res.status(403).json({ error: 'outputDir is not in an allowed location' });
+    }
+
     // 获取照片列表
     const photos = await getPhotosByScope(rollId, scope, photoIds);
     if (photos.length === 0) {
@@ -277,7 +317,7 @@ router.post('/download', async (req, res, next) => {
       photos,
       params,
       outputDir,
-      outputOptions: { format: format || 'jpeg', quality: quality || 95, maxWidth },
+      outputOptions: { format: format || 'jpeg', quality: quality || 95, maxWidth, exclusive: !!exclusive },
       status: 'processing',
       total: photos.length,
       completed: 0,
@@ -289,10 +329,11 @@ router.post('/download', async (req, res, next) => {
       createdAt: new Date().toISOString()
     };
     
+    await jobStore.save('render', job);
     activeJobs.set(jobId, job);
     
     // 记录到历史
-    exportHistory.recordJob({
+    await exportHistory.recordJob({
       jobId,
       jobType: 'render',
       rollId,
@@ -301,14 +342,8 @@ router.post('/download', async (req, res, next) => {
       params: { type: 'download', paramsSource, format, quality }
     });
     
-    // 异步执行任务
-    executeBatchJob(job, 'download', outputDir, job.outputOptions).catch(e => {
-      console.error('[BatchRender] Job execution error:', e);
-      const j = activeJobs.get(jobId);
-      if (j) j.status = 'failed';
-      exportHistory.failJob(jobId, e.message);
-    });
-    
+    startJob(job);
+
     res.json({
       jobId,
       totalPhotos: photos.length,
@@ -327,7 +362,7 @@ router.post('/download', async (req, res, next) => {
  */
 router.get('/:jobId/progress', (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeJobs.get(jobId);
+  const job = activeJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
@@ -349,15 +384,16 @@ router.get('/:jobId/progress', (req, res, next) => {
  * POST /api/batch-render/:jobId/cancel
  * 取消任务
  */
-router.post('/:jobId/cancel', (req, res, next) => {
+router.post('/:jobId/cancel', async (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeJobs.get(jobId);
+  const job = activeJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
   }
   
   job.status = 'cancelled';
+  try { await jobStore.save('render', job); } catch (e) { return next(e); }
   res.json({ ok: true, status: 'cancelled' });
 });
 
@@ -365,9 +401,9 @@ router.post('/:jobId/cancel', (req, res, next) => {
  * POST /api/batch-render/:jobId/pause
  * 暂停任务
  */
-router.post('/:jobId/pause', (req, res, next) => {
+router.post('/:jobId/pause', async (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeJobs.get(jobId);
+  const job = activeJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
@@ -377,6 +413,7 @@ router.post('/:jobId/pause', (req, res, next) => {
     job.status = 'paused';
   }
   
+  try { await jobStore.save('render', job); } catch (e) { return next(e); }
   res.json({ ok: true, status: job.status });
 });
 
@@ -384,9 +421,9 @@ router.post('/:jobId/pause', (req, res, next) => {
  * POST /api/batch-render/:jobId/resume
  * 恢复任务
  */
-router.post('/:jobId/resume', (req, res, next) => {
+router.post('/:jobId/resume', async (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeJobs.get(jobId);
+  const job = activeJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
@@ -396,6 +433,7 @@ router.post('/:jobId/resume', (req, res, next) => {
     job.status = 'processing';
   }
   
+  try { await jobStore.save('render', job); } catch (e) { return next(e); }
   res.json({ ok: true, status: job.status });
 });
 
@@ -403,8 +441,10 @@ router.post('/:jobId/resume', (req, res, next) => {
  * GET /api/batch-render/jobs
  * 获取所有活跃任务
  */
-router.get('/jobs', (req, res, next) => {
-  const jobs = Array.from(activeJobs.values()).map(job => ({
+router.get('/jobs', async (req, res, next) => {
+  let stored;
+  try { stored = await jobStore.load('render', { limit: 100 }); } catch (e) { return next(e); }
+  const jobs = stored.map(job => ({
     jobId: job.id,
     type: job.type,
     status: job.status,
@@ -421,9 +461,9 @@ router.get('/jobs', (req, res, next) => {
  * DELETE /api/batch-render/:jobId
  * 删除任务记录
  */
-router.delete('/:jobId', (req, res, next) => {
+router.delete('/:jobId', async (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeJobs.get(jobId);
+  const job = activeJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
@@ -435,7 +475,9 @@ router.delete('/:jobId', (req, res, next) => {
   }
   
   activeJobs.delete(jobId);
+  try { await jobStore.remove('render', jobId); } catch (e) { return next(e); }
   res.json({ ok: true });
 });
 
+router.recoverJobs = recoverJobs;
 module.exports = router;

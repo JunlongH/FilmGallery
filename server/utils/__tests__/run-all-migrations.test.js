@@ -87,6 +87,10 @@ describe('runAllMigrations — fresh DB integration', () => {
       '20260807_digital_date_wallclock',
       '20260807_photo_datetime_split',
       '20260807_photos_fileinfo_columns',
+      '20261124_film_develop_currency',
+      '20261124_photo_capture_metadata',
+      '20261129_photos_notes',
+      '20261205_album_operations',
     ];
     expect(result.total).toBe(expectedNames.length);
     expect(result.executed).toBe(expectedNames.length);
@@ -98,6 +102,11 @@ describe('runAllMigrations — fresh DB integration', () => {
       const rows = await queryAll(db, "SELECT name, success FROM _migrations ORDER BY name");
       expect(rows.map(r => r.name)).toEqual(expectedNames);
       expect(rows.every(r => r.success === 1)).toBe(true);
+      const columns = await queryAll(db, 'PRAGMA table_info(photos)');
+      expect(columns.map(row => row.name)).toEqual(expect.arrayContaining([
+        'source_artist', 'copyright', 'flash_state', 'capture_offset', 'capture_subseconds',
+        'camera_unknown', 'lens_unknown', 'photographer_unknown',
+      ]));
     } finally {
       await new Promise(r => db.close(r));
     }
@@ -175,6 +184,44 @@ describe('runAllMigrations — fresh DB integration', () => {
     }
   });
 
+  test('repairs missing notes with historical migrations marked complete and preserves existing photos', async () => {
+    const { runAllMigrations } = loadRunWithDb(dbPath);
+    const { runAsync, allAsync } = require('../db-helpers');
+    await runAllMigrations();
+    const clearRepairRecord = () => runAsync('DELETE FROM _migrations WHERE name = ?', ['20261129_photos_notes']);
+    await clearRepairRecord();
+    await runAsync('ALTER TABLE photos DROP COLUMN notes');
+    await runAsync("INSERT INTO photos (source_type, filename, caption) VALUES ('digital', 'old.jpg', 'Existing caption')");
+
+    const writePhoto = () => runAsync("INSERT INTO photos (source_type, filename, notes) VALUES ('digital', 'new.jpg', 'EXIF comment')");
+    await expect(writePhoto()).rejects.toThrow(/no column named notes/i);
+    const dir = path.dirname(dbPath);
+    const existingFiles = new Set(fs.readdirSync(dir));
+    expect(await runAllMigrations()).toMatchObject({ executed: 1, failed: 0 });
+    const newBackups = fs.readdirSync(dir).filter(name => name.startsWith('film.db.backup-') && !existingFiles.has(name));
+    expect(newBackups).toHaveLength(1);
+    const snapshot = openReadOnly(path.join(dir, newBackups[0]));
+    try {
+      const columns = await queryAll(snapshot, 'PRAGMA table_info(photos)');
+      expect(columns.map(row => row.name)).not.toContain('notes');
+      expect(await queryAll(snapshot, 'SELECT filename, caption FROM photos')).toEqual([
+        { filename: 'old.jpg', caption: 'Existing caption' },
+      ]);
+    } finally {
+      await new Promise(resolve => snapshot.close(resolve));
+    }
+    await writePhoto();
+
+    // A NAS repaired before upgrading already has the column and may have populated it.
+    await clearRepairRecord();
+    expect(await runAllMigrations()).toMatchObject({ executed: 1, failed: 0 });
+    expect(await runAllMigrations()).toMatchObject({ executed: 0, failed: 0 });
+    expect(await allAsync('SELECT filename, caption, notes FROM photos ORDER BY id')).toEqual([
+      { filename: 'old.jpg', caption: 'Existing caption', notes: null },
+      { filename: 'new.jpg', caption: null, notes: 'EXIF comment' },
+    ]);
+  });
+
   test('second run is idempotent (all skipped, no new _migrations rows)', async () => {
     const first = loadRunWithDb(dbPath);
     const firstResult = await first.runAllMigrations();
@@ -201,11 +248,20 @@ describe('runAllMigrations — fresh DB integration', () => {
     // For an empty DB (no _migrations table yet) the runner should create
     // a backup since all migrations are pending.
     const { runAllMigrations } = loadRunWithDb(dbPath);
+    const { runAsync } = require('../db-helpers');
+    await runAsync('CREATE TABLE recovery_marker (id INTEGER)');
+    await runAsync('INSERT INTO recovery_marker VALUES (42)');
     await runAllMigrations();
 
     const dir = path.dirname(dbPath);
-    const backups = fs.readdirSync(dir).filter(f => /^film\.db\.backup-/.test(f));
-    expect(backups.length).toBeGreaterThanOrEqual(1);
+    const backupName = fs.readdirSync(dir).find(f => /^film\.db\.backup-/.test(f));
+    expect(backupName).toBeDefined();
+    const snapshot = openReadOnly(path.join(dir, backupName));
+    try {
+      expect(await queryAll(snapshot, 'SELECT id FROM recovery_marker')).toEqual([{ id: 42 }]);
+    } finally {
+      await new Promise(resolve => snapshot.close(resolve));
+    }
   });
 
   test('backup is NOT created on second run (all migrations already applied)', async () => {
@@ -220,5 +276,52 @@ describe('runAllMigrations — fresh DB integration', () => {
     const backupsAfterSecond = fs.readdirSync(dir).filter(f => /^film\.db\.backup-/.test(f)).length;
 
     expect(backupsAfterSecond).toBe(backupsAfterFirst);
+  });
+
+  test('NAS preserves its original snapshot through four failed startups and archives it after recovery', async () => {
+    const previousMode = process.env.SERVER_MODE;
+    process.env.SERVER_MODE = 'nas';
+    const retained = dbPath + '.pre-migration';
+    const dir = path.dirname(dbPath);
+    const history = () => fs.readdirSync(dir).filter(f => /^film\.db\.backup-/.test(f));
+    let original;
+    try {
+      for (let day = 1; day <= 3; day++) {
+        fs.writeFileSync(dbPath + `.backup-2020-01-0${day}T00-00-00-000Z`, 'older backup');
+      }
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const { runAllMigrations } = loadRunWithDb(dbPath);
+        const { runAsync } = require('../db-helpers');
+        if (attempt === 1) {
+          await runAsync('CREATE TABLE recovery_marker (v INTEGER)');
+          await runAsync('INSERT INTO recovery_marker VALUES (0)');
+        }
+        const lastStep = jest.spyOn(require('../photos-datetime-split-migration'), 'runPhotoDatetimeSplit')
+          .mockImplementation(async () => {
+            await runAsync('UPDATE recovery_marker SET v = v + 1');
+            throw new Error('Synthetic migration failure');
+          });
+        try { expect((await runAllMigrations()).failed).toBe(1); }
+        finally { lastStep.mockRestore(); }
+        const bytes = fs.readFileSync(retained);
+        if (attempt === 1) original = bytes;
+        else expect(bytes.equals(original)).toBe(true);
+        expect(history()).toHaveLength(3);
+        expect(history().every(name => name.includes('2020-01'))).toBe(true);
+      }
+      const { runAllMigrations } = loadRunWithDb(dbPath);
+      expect((await runAllMigrations()).failed).toBe(0);
+      expect(fs.existsSync(retained)).toBe(false);
+      expect(history()).toHaveLength(3);
+      const archived = history().find(name => !name.includes('2020-01'));
+      const archivedPath = path.join(dir, archived);
+      expect(fs.readFileSync(archivedPath).equals(original)).toBe(true);
+      const snapshot = openReadOnly(archivedPath);
+      try { expect(await queryAll(snapshot, 'SELECT v FROM recovery_marker')).toEqual([{ v: 0 }]); }
+      finally { await new Promise(resolve => snapshot.close(resolve)); }
+    } finally {
+      if (previousMode === undefined) delete process.env.SERVER_MODE;
+      else process.env.SERVER_MODE = previousMode;
+    }
   });
 });

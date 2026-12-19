@@ -4,13 +4,24 @@ const fs = require('fs');
 const { spawn } = require('child_process');
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
+const { createDesktopDownloadExport, createDesktopRenderExport } = require('./electron-download-export');
+const { createRenderOnlyResult } = require('./electron-gpu/render-only');
 
 const isDev = process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
+const packageInfo = require('./package.json');
+const clientOnly = packageInfo.filmgalleryClientOnly === true;
+const enablePiFilmLab = !app.isPackaged && process.env.FG_PI_FILMLAB_LAB === '1';
 
 // Windows taskbar / Linux dock pinning identity
 // Must be set before any BrowserWindow is created
-try { app.setAppUserModelId('com.yourorg.filmgallery'); } catch (_) {}
-try { app.setName('FilmGallery'); } catch (_) {}
+try { app.setAppUserModelId(clientOnly ? 'com.yourorg.filmgallery.client' : 'com.yourorg.filmgallery'); } catch (_) {}
+try { app.setName(clientOnly ? 'FilmGallery-Client' : 'FilmGallery'); } catch (_) {}
+if (clientOnly) {
+  const profile = app.commandLine.getSwitchValue('user-data-dir') || path.join(app.getPath('appData'), 'FilmGallery-Client');
+  fs.mkdirSync(profile, { recursive: true });
+  app.setPath('userData', profile);
+}
 try { app.setDesktopName('filmgallery'); } catch (_) {}
 
 // Q2: Enable WebGL / GPU acceleration under Windows Remote Desktop (RDP).
@@ -33,6 +44,7 @@ let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let serverProcess = null;
+let managedSetupToken = null;
 let appConfig = {};
 let gpuWindow = null;
 let gpuJobs = new Map();
@@ -41,6 +53,37 @@ let windowState = null;
 // cannot carry Authorization headers, so the main process injects them for
 // same-origin API requests (see onBeforeSendHeaders in createWindow).
 let rendererAuthToken = null;
+let rendererAuthBase = null;
+let selectedExportDirectories = new Set();
+let selectedExportSessionKey = null;
+function getExportSessionKey() {
+  return JSON.stringify([rendererAuthBase, rendererAuthToken]);
+}
+function syncExportDirectorySession() {
+  const key = getExportSessionKey();
+  if (selectedExportSessionKey !== key) {
+    selectedExportDirectories.clear();
+    selectedExportSessionKey = key;
+  }
+}
+const desktopDownloadExport = createDesktopDownloadExport({
+  getSession: () => ({ apiBase: rendererAuthBase, token: rendererAuthToken }),
+  getSelectedDirectories: () => { syncExportDirectorySession(); return [...selectedExportDirectories]; },
+  isTrustedSender: event => !!mainWindow && !mainWindow.isDestroyed() && event?.sender === mainWindow.webContents,
+});
+const desktopRenderExport = createDesktopRenderExport({
+  getSession: () => ({ apiBase: rendererAuthBase, token: rendererAuthToken }),
+  getSelectedDirectories: () => { syncExportDirectorySession(); return [...selectedExportDirectories]; },
+  isTrustedSender: event => !!mainWindow && !mainWindow.isDestroyed() && event?.sender === mainWindow.webContents,
+});
+const { normalizeApiBase, mayAttachSession } = require('./electron-auth-scope');
+
+if (enablePiFilmLab) {
+  require('./electron-pi-filmlab.cjs').registerPiFilmLab(ipcMain, {
+    allowedSender: event => !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents
+      && new URL(event.senderFrame.url).origin === 'http://localhost:3000',
+  });
+}
 
 // Dynamic port allocated by the server (default 4000 for dev mode)
 let actualServerPort = 4000;
@@ -86,28 +129,13 @@ function saveWindowState(win) {
   } catch (_) {}
 }
 
-// Helper to load sharp reliably in both Dev and Prod environments
-const getSharp = () => {
-  const candidates = [
-    'sharp', // Standard resolution
-    path.join(__dirname, 'server', 'node_modules', 'sharp'), // Dev: sibling server folder
-    path.join(process.resourcesPath, 'server', 'node_modules', 'sharp'), // Prod: resources/server
-    path.join(app.getAppPath(), 'server', 'node_modules', 'sharp') // Fallback
-  ];
-  
-  for (const p of candidates) {
-    try {
-      const s = require(p);
-      if (s) {
-        s.cache(false); // Disable cache to prevent file locking
-        return s;
-      }
-    } catch (e) {
-      // continue
-    }
-  }
-  return null;
-};
+// Full desktop installs carry the same native decoder as the server. The NAS
+// thin client decodes TIFF locally in its browser worker when this is absent.
+function getTiffDecoder() {
+  const serverRoot = path.join(app.isPackaged ? process.resourcesPath : __dirname, 'server');
+  const decoder = path.join(serverRoot, 'services', 'render-16bit.js');
+  return fs.existsSync(decoder) ? require(decoder).decodeSrgbRgba8 : null;
+}
 
 const LOG = (...args) => {
   try {
@@ -137,7 +165,8 @@ function probeBackend(url, timeout = 1200) {
   });
 }
 
-async function startServer(forceRestart = false) {
+async function startServer() {
+  if (clientOnly) return;
   if (serverProcess) {
     LOG('startServer: server already running, skipping spawn');
     return;
@@ -148,39 +177,10 @@ async function startServer(forceRestart = false) {
     const apiProbeUrl = 'http://127.0.0.1:4000/api/auth/status';
     const backendUp = await probeBackend(apiProbeUrl, 500);
 
-    // If not forcing restart and backend is already up, skip spawn
-    if (!forceRestart && backendUp) {
-      LOG('startServer: Backend already responding on port 4000, skipping spawn');
+    if (backendUp) {
+      LOG('startServer: using existing development backend');
       actualServerPort = 4000;
       return;
-    }
-
-    // If forceRestart, kill whatever is on :4000 (dev mode only)
-    if (forceRestart && backendUp) {
-      LOG('startServer: Need to take over port 4000, attempting to kill existing process...');
-      try {
-        if (process.platform === 'win32') {
-          const { execSync } = require('child_process');
-          const findCmd = 'netstat -ano | findstr :4000';
-          try {
-            const output = execSync(findCmd).toString();
-            const lines = output.split('\\n').filter(l => l.includes('LISTENING'));
-            if (lines.length > 0) {
-              const parts = lines[0].trim().split(/\\s+/);
-              const pid = parts[parts.length - 1];
-              if (pid && parseInt(pid) > 0) {
-                LOG(`startServer: Found PID ${pid} on :4000. Killing...`);
-                execSync(`taskkill /F /PID ${pid}`);
-                await new Promise(r => setTimeout(r, 1500)); // wait for port release
-              }
-            }
-          } catch (e) {
-            LOG('startServer: Failed to find/kill via netstat:', e.message);
-          }
-        }
-      } catch (e) {
-        LOG('startServer: Error during port cleanup:', e.message);
-      }
     }
   }
   // In production mode, we use dynamic port, no need to kill any process
@@ -204,7 +204,8 @@ async function startServer(forceRestart = false) {
     const cmd = process.execPath;
     const args = [serverEntry];
     LOG('attempt spawn', cmd, args.join(' '));
-    const env = { ...process.env, USER_DATA: app.getPath('userData'), ELECTRON_RUN_AS_NODE: '1' };
+    managedSetupToken = crypto.randomBytes(32).toString('base64url');
+    const env = { ...process.env, USER_DATA: app.getPath('userData'), ELECTRON_RUN_AS_NODE: '1', FG_SETUP_TOKEN: managedSetupToken };
     if (appConfig && typeof appConfig.dataRoot === 'string' && appConfig.dataRoot.trim()) {
       env.DATA_ROOT = appConfig.dataRoot.trim();
       LOG('startServer: DATA_ROOT set to', env.DATA_ROOT);
@@ -236,7 +237,7 @@ async function startServer(forceRestart = false) {
       cwd: serverDir,
       shell: false,
       env,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc']
     });
     
     // Parse stdout to capture the dynamic port
@@ -287,109 +288,54 @@ async function startServer(forceRestart = false) {
 
 
 function stopServer() {
-  return new Promise(async (resolve) => {
-    LOG('[stopServer] Starting shutdown...');
-    
-    // If we have a managed serverProcess, try graceful shutdown first
-    if (serverProcess && !serverProcess.killed) {
-      LOG('[stopServer] Stopping managed serverProcess...');
-      
-      // Try graceful shutdown via HTTP endpoint (use dynamic port)
-      const req = http.request({
-        hostname: '127.0.0.1',
-        port: loopbackHttpPort(),
-        path: '/api/shutdown',
-        method: 'POST',
-        timeout: 5000
-      }, (res) => {
-        LOG('[stopServer] Shutdown endpoint responded:', res.statusCode);
-        res.resume();
-        
-        const gracefulTimeout = setTimeout(() => {
-          LOG('[stopServer] Graceful timeout (8s), force killing...');
-          if (serverProcess && !serverProcess.killed) {
-            try { serverProcess.kill('SIGTERM'); } catch (e) {}
-            setTimeout(() => {
-              if (serverProcess && !serverProcess.killed) {
-                LOG('[stopServer] SIGTERM ineffective, sending SIGKILL...');
-                try { serverProcess.kill('SIGKILL'); } catch (e) {}
-              }
-              if (serverProcess) serverProcess = null;
-              resolve();
-            }, 2000);
-          } else {
-            resolve();
-          }
-        }, 8000);
-        
-        if (serverProcess) {
-          serverProcess.once('exit', () => {
-            clearTimeout(gracefulTimeout);
-            LOG('[stopServer] Server process exited gracefully');
-            serverProcess = null;
-            resolve();
-          });
-        }
-      });
-      
-      req.on('error', (e) => {
-        LOG('[stopServer] Shutdown endpoint error:', e.message, '- sending SIGTERM');
-        if (serverProcess && !serverProcess.killed) {
-          try { serverProcess.kill('SIGTERM'); } catch (e) {}
-          setTimeout(() => {
-            if (serverProcess && !serverProcess.killed) {
-              try { serverProcess.kill('SIGKILL'); } catch (e) {}
-            }
-            serverProcess = null;
-            resolve();
-          }, 3000);
-        } else {
-          resolve();
-        }
-      });
-      
-      req.end();
-    } else {
-      // No managed process, but there might be an external server on :4000
-      // (e.g., started via npm run dev:server manually)
-      LOG('[stopServer] No managed serverProcess, checking for external process on :4000...');
-      
-      if (process.platform === 'win32') {
-        try {
-          const { execSync } = require('child_process');
-          const findCmd = 'netstat -ano | findstr :4000';
-          const output = execSync(findCmd).toString();
-          const lines = output.split('\n').filter(l => l.includes('LISTENING'));
-          if (lines.length > 0) {
-            const parts = lines[0].trim().split(/\s+/);
-            const pid = parts[parts.length - 1];
-            if (pid && parseInt(pid) > 0) {
-              LOG(`[stopServer] Found external PID ${pid} on :4000. Killing...`);
-              execSync(`taskkill /F /PID ${pid}`);
-            }
-          }
-        } catch (e) {
-          LOG('[stopServer] No process found on :4000 or failed to kill:', e.message);
-        }
-      }
+  const child = serverProcess;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise(resolve => {
+    let done = false;
+    let forceTimer, finishTimer;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(forceTimer); clearTimeout(finishTimer);
+      child.removeListener('exit', finish);
+      if (serverProcess === child) serverProcess = null;
+      managedSetupToken = null;
       resolve();
-    }
+    };
+    child.once('exit', finish);
+    forceTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch (_) {}
+      }
+      finishTimer = setTimeout(finish, 2000);
+    }, 12000);
+    try {
+      if (child.connected) child.send({ type: 'filmgallery-shutdown' }, err => { if (err) { try { child.kill('SIGTERM'); } catch (_) {} } });
+      else child.kill('SIGTERM');
+    } catch (_) { try { child.kill('SIGTERM'); } catch (_) {} }
   });
 }
 
-function waitForUrl(url, timeout = 10000, interval = 300) {
-  const start = Date.now();
+async function waitForUrl(url, timeout = 10000, interval = 300) {
+  const target = new URL(url);
+  const transport = target.protocol === 'https:' ? https : http;
+  const deadline = Date.now() + timeout;
   return new Promise((resolve, reject) => {
     (function check() {
-      const req = http.get(url, res => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return reject(new Error('timeout'));
+      const retry = () => setTimeout(check, Math.min(interval, Math.max(0, deadline - Date.now())));
+      const req = transport.get(target, res => {
+        clearTimeout(timer);
         res.destroy();
-        resolve(true);
+        if (res.statusCode === 200) resolve(true);
+        else retry();
       });
-      req.on('error', () => {
-        if (Date.now() - start > timeout) return reject(new Error('timeout'));
-        setTimeout(check, interval);
+      const timer = setTimeout(() => req.destroy(new Error('timeout')), Math.min(2000, remaining));
+      req.once('error', () => {
+        clearTimeout(timer);
+        retry();
       });
-      req.setTimeout(2000, () => { req.destroy(); if (Date.now() - start > timeout) return reject(new Error('timeout')); setTimeout(check, interval); });
     })();
   });
 }
@@ -398,6 +344,7 @@ function createTray() {
   if (tray) return tray;
   try {
     const iconCandidates = [
+      path.join(__dirname, 'assets', 'tray.png'),
       // buildResources (electron-builder) copies icons to buildResources dir (assets) or build
       path.join(process.resourcesPath || __dirname, 'assets', 'icon.png'),
       path.join(process.resourcesPath || __dirname, 'build', 'icon.png'),
@@ -461,6 +408,8 @@ function createTray() {
 }
 
 function createWindow() {
+  selectedExportDirectories.clear();
+  selectedExportSessionKey = getExportSessionKey();
   windowState = loadWindowState();
   const display = screen.getPrimaryDisplay();
   const bounds = display && display.workArea ? display.workArea : { x:0, y:0, width: 1600, height: 900 };
@@ -506,6 +455,7 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       preload: path.join(__dirname, 'electron-preload.js'),
+      additionalArguments: enablePiFilmLab ? ['--fg-pi-filmlab'] : [],
       webSecurity: true,
     },
   });
@@ -520,7 +470,7 @@ function createWindow() {
     "default-src 'self' 'unsafe-inline' data: blob:",
     "img-src * data: blob: file:",
     "connect-src * data: blob:",
-    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
     "style-src 'self' 'unsafe-inline' https:",
     "font-src * data:",
     "worker-src 'self' blob:",
@@ -545,15 +495,19 @@ function createWindow() {
   mainWindow.webContents.session.webRequest.onBeforeSendHeaders((details, callback) => {
     const requestHeaders = { ...details.requestHeaders };
     try {
+      const setupTarget = new URL(details.url);
+      if (managedSetupToken && serverProcess && details.webContentsId === mainWindow.webContents.id &&
+          ((appConfig && appConfig.serverMode) || 'local') === 'local' &&
+          setupTarget.origin === `http://127.0.0.1:${loopbackHttpPort()}` && ['/api/auth/setup', '/api/auth/status'].includes(setupTarget.pathname)) {
+        requestHeaders['X-FG-Setup-Token'] = managedSetupToken;
+      }
       if (rendererAuthToken) {
         const target = new URL(details.url);
         const mode = (appConfig && appConfig.serverMode) || 'local';
         const apiBase = mode === 'local'
           ? `http://127.0.0.1:${loopbackHttpPort()}`
           : (appConfig.apiBase || `http://127.0.0.1:${loopbackHttpPort()}`);
-        const apiOrigin = new URL(apiBase).origin;
-        if (target.origin === apiOrigin &&
-            (target.pathname.startsWith('/api/') || target.pathname.startsWith('/uploads/'))) {
+        if (mayAttachSession(target.href, rendererAuthBase, apiBase)) {
           requestHeaders.Authorization = `Bearer ${rendererAuthToken}`;
         }
       }
@@ -573,22 +527,48 @@ function createWindow() {
     }
   });
   // Save As dialog for FilmLab
-  ipcMain.handle('filmlab-save-as', async (_e, { defaultName, bytes, filters }) => {
+  ipcMain.handle('filmlab-save-as', async (event, { defaultName, bytes }) => {
     try {
+      if (!mainWindow || event.sender !== mainWindow.webContents) return { ok: false, error: 'invalid_sender' };
+      const suffix = path.extname(defaultName).slice(1).toLowerCase();
+      const extensions = ['tif', 'tiff'].includes(suffix) ? ['tif', 'tiff']
+        : ['jpg', 'jpeg'].includes(suffix) ? ['jpg', 'jpeg']
+        : /^[a-z0-9]+$/.test(suffix) ? [suffix] : [];
       const res = await dialog.showSaveDialog(mainWindow, {
         title: '保存处理结果',
-        defaultPath: defaultName || 'film-lab-output',
-        filters: filters || [
-          { name: 'Images', extensions: ['jpg','jpeg','tiff','png'] }
-        ]
+        defaultPath: defaultName,
+        filters: extensions.length ? [{ name: suffix.toUpperCase(), extensions }] : []
       });
-      if (res.canceled || !res.filePath) return { ok:false, canceled:true };
-      if (!bytes) return { ok:false, error:'no_bytes' };
-      fs.writeFileSync(res.filePath, Buffer.from(bytes));
-      return { ok:true, filePath: res.filePath };
-    } catch (err) {
-      return { ok:false, error: err && err.message };
+      if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+      if (extensions.length && !extensions.includes(path.extname(res.filePath).slice(1).toLowerCase())) {
+        return { ok: false, error: `请选择 .${extensions[0]} 扩展名` };
+      }
+      await fs.promises.writeFile(res.filePath, Buffer.from(bytes));
+      return { ok: true, filePath: res.filePath };
+    } catch (error) {
+      return { ok: false, error: error.message };
     }
+  });
+  ipcMain.handle('filmlab-pick-export-dir', async (event) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+    const scope = getExportSessionKey();
+    const res = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
+    if (res.canceled || !res.filePaths?.[0]) return null;
+    const selected = await fs.promises.realpath(res.filePaths[0]);
+    if (scope !== getExportSessionKey()) return null;
+    syncExportDirectorySession();
+    selectedExportDirectories.add(selected);
+    return selected;
+  });
+  ipcMain.handle('filmlab-download-photo', (event, payload) => desktopDownloadExport.download(event, payload));
+  ipcMain.handle('filmlab-cancel-download', (event, downloadId) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return false;
+    return desktopDownloadExport.cancel(downloadId);
+  });
+  ipcMain.handle('filmlab-write-export', (event, payload) => desktopRenderExport.write(event, payload));
+  ipcMain.handle('filmlab-cancel-export', (event, operationId) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return false;
+    return desktopRenderExport.cancel(operationId);
   });
   // Provide explicit exit IPC if needed later
   ipcMain.handle('app-exit', async () => { isQuitting = true; await stopServer(); app.quit(); });
@@ -773,11 +753,15 @@ async function ensureGpuWindow() {
 }
 
 ipcMain.handle('filmlab-gpu:process', async (_e, payload) => {
+  // Older renderers sent previews to the publishing IPC. Fail closed before
+  // fetching, creating an export directory or queuing a GPU job.
+  if (payload?.previewMode) return { ok: false, error: 'use_read_only_preview' };
+  if (payload?.outputDir) return { ok: false, error: 'use_render_only_export' };
+  if (clientOnly && !payload?.imageBytes && /\.tiff?$/i.test(String(payload?.imageUrl || '').split(/[?#]/, 1)[0])) {
+    return { ok: false, error: 'tiff_not_supported_no_sharp' };
+  }
   const jobId = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
   await ensureGpuWindow();
-  const ensureDir = (dir) => { try { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }); } catch(_){} };
-  const exportDir = path.join(app.getPath('userData'), 'gpu-exports');
-  ensureDir(exportDir);
 
   // Helper to fetch a URL into a Buffer
   const fetchBuffer = (url, authToken) => new Promise((resolve, reject) => {
@@ -858,34 +842,32 @@ ipcMain.handle('filmlab-gpu:process', async (_e, payload) => {
   let rawFormat = null;
 
   if (isTiff(imageBuffer)) {
-    const sharp = getSharp();
-    if (sharp) {
-      try {
-        // Optimization: Decode to raw RGBA pixels directly to avoid PNG encode/decode overhead
-        // This is the "direct" path the user requested (skipping browser decoding)
-        // Force 8-bit output (uchar) to ensure compatibility with WebGL UNSIGNED_BYTE
-        const { data, info } = await sharp(imageBuffer)
-          .ensureAlpha()
-          .toFormat('raw') // Explicitly request raw format
-          .toBuffer({ resolveWithObject: true });
-        
-        imageBuffer = data;
-        rawWidth = info.width;
-        rawHeight = info.height;
-        rawFormat = 'rgba';
-        mime = 'application/octet-stream'; // Generic binary
-      } catch (e) {
-        return { ok:false, error: 'tiff_conversion_failed: ' + e.message };
-      }
-    } else {
-      return { ok:false, error: 'tiff_not_supported_no_sharp' };
+    try {
+      const decode = getTiffDecoder();
+      if (!decode) return { ok:false, error: 'tiff_not_supported_no_sharp' };
+      const { data, info } = await decode(imageBuffer);
+      imageBuffer = data;
+      rawWidth = info.width;
+      rawHeight = info.height;
+      rawFormat = 'rgba';
+      mime = 'application/octet-stream';
+    } catch (e) {
+      return { ok:false, error: 'tiff_conversion_failed: ' + e.message };
     }
   }
 
   return new Promise((resolve) => {
     gpuJobs.set(jobId, {
       resolve,
-      meta: { photoId: payload && payload.photoId, authToken: payload && payload.authToken }
+      meta: {
+        photoId: payload && payload.photoId,
+        authToken: payload && payload.authToken,
+        apiBase: payload && payload.apiBase,
+        renderOnly: payload && payload.renderOnly === true,
+        exclusive: payload && payload.exclusive,
+        outputDir: payload && payload.outputDir,
+        outputFileName: payload && payload.outputFileName,
+      }
     });
     try {
       gpuWindow.webContents.send('filmlab-gpu:run', { 
@@ -927,9 +909,6 @@ const uploadBuffer = (url, buffer, filename, authToken) => {
     
     const options = {
       method: 'POST',
-      hostname: target.hostname,
-      port: target.port || 80,
-      path: target.pathname,
       headers: {
         'Content-Type': `multipart/form-data; boundary=${boundary}`,
         'Content-Length': Buffer.byteLength(header) + buffer.length + Buffer.byteLength(footer),
@@ -939,7 +918,8 @@ const uploadBuffer = (url, buffer, filename, authToken) => {
     
     LOG('[uploadBuffer] Request options:', { ...options, headers: { ...options.headers, ...(authToken ? { Authorization: '[redacted]' } : {}) } });
     
-    const req = httpMod.request(options, (res) => {
+    const req = httpMod.request(target, options, (res) => {
+      res.on('error', reject);
       LOG('[uploadBuffer] Response status:', res.statusCode);
       const chunks = [];
       res.on('data', d => chunks.push(d));
@@ -963,6 +943,7 @@ const uploadBuffer = (url, buffer, filename, authToken) => {
       });
     });
     
+    req.setTimeout(180000, () => req.destroy(new Error('Upload timed out')));
     req.on('error', (e) => {
       LOG('[uploadBuffer] Request error:', e.message);
       reject(e);
@@ -1000,6 +981,19 @@ _ipcMainAlias.on('filmlab-gpu:result', async (_e, result) => {
     }
     LOG('[GPU-RESULT] JPEG buffer size:', buf.length);
 
+    if (meta.renderOnly) {
+      if (!appConfig || Object.keys(appConfig).length === 0) appConfig = loadConfig();
+      const mode = appConfig.serverMode || 'local';
+      const API_BASE = mode === 'local'
+        ? `http://127.0.0.1:${loopbackHttpPort()}`
+        : (appConfig.apiBase || `http://127.0.0.1:${loopbackHttpPort()}`);
+      if (normalizeApiBase(meta.apiBase) !== normalizeApiBase(API_BASE) ||
+          normalizeApiBase(meta.apiBase) !== rendererAuthBase || meta.authToken !== rendererAuthToken) {
+        return done({ ok: false, error: 'session_changed' });
+      }
+      return done(createRenderOnlyResult(result));
+    }
+
     // If we have a target photoId, upload to backend to ingest into roll storage
     const photoId = meta.photoId;
     if (photoId) {
@@ -1013,6 +1007,9 @@ _ipcMainAlias.on('filmlab-gpu:result', async (_e, result) => {
           ? `http://127.0.0.1:${loopbackHttpPort()}`
           : (appConfig.apiBase || `http://127.0.0.1:${loopbackHttpPort()}`);
           
+        if (meta.apiBase && (normalizeApiBase(meta.apiBase) !== normalizeApiBase(API_BASE) || normalizeApiBase(meta.apiBase) !== rendererAuthBase || meta.authToken !== rendererAuthToken)) {
+          return done({ ok: false, error: 'session_changed' });
+        }
         LOG('[GPU-RESULT] Using API_BASE:', API_BASE);
 
         // Use robust upload instead of fetch+FormData
@@ -1083,21 +1080,12 @@ _ipcMainAlias.on('filmlab-gpu:result', async (_e, result) => {
 
 // --- Simple config persistence ---
 const CONFIG_PATH = () => path.join(app.getPath('userData'), 'config.json');
-function clientOnlyDefaults() {
-  try {
-    const packageJson = JSON.parse(fs.readFileSync(path.join(app.getAppPath(), 'package.json'), 'utf8'));
-    if (packageJson.filmgalleryClientOnly) {
-      return {
-        serverMode: 'remote',
-        apiBase: packageJson.filmgalleryDefaultApiBase || 'https://filmgallery.cloud',
-      };
-    }
-  } catch (_) {}
-  return {};
-}
 function loadConfig() {
-  const defaults = clientOnlyDefaults();
-  try { return { ...defaults, ...JSON.parse(fs.readFileSync(CONFIG_PATH(), 'utf-8')) }; } catch { return defaults; }
+  let saved = {};
+  try { saved = JSON.parse(fs.readFileSync(CONFIG_PATH(), 'utf-8')) || {}; } catch {}
+  if (!clientOnly) return saved;
+  return { ...saved, serverMode: saved.serverMode === 'hybrid' ? 'hybrid' : 'remote',
+    apiBase: saved.apiBase || packageInfo.filmgalleryDefaultApiBase || 'https://filmgallery.cloud' };
 }
 function saveConfig(next) {
   appConfig = { ...(appConfig||{}), ...(next||{}) };
@@ -1121,9 +1109,18 @@ ipcMain.on('get-server-port-sync', (event) => {
   event.returnValue = loopbackHttpPort();
 });
 
+ipcMain.on('config-get-server-mode-sync', (event) => {
+  if (!appConfig || Object.keys(appConfig).length === 0) appConfig = loadConfig();
+  event.returnValue = appConfig.serverMode || 'local';
+});
+
 // Renderer pushes the current account session token here (login/logout/start)
-ipcMain.on('auth-token', (_event, token) => {
-  rendererAuthToken = (typeof token === 'string' && token) ? token : null;
+ipcMain.on('auth-token', (event, session) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  const base = normalizeApiBase(session?.apiBase);
+  rendererAuthToken = base && typeof session?.token === 'string' ? session.token : null;
+  rendererAuthBase = rendererAuthToken ? base : null;
+  syncExportDirectorySession();
 });
 
 // Async handler for runtime port retrieval
@@ -1186,6 +1183,9 @@ ipcMain.handle('config-set-api-base', async (e, url) => {
   if (!parsed.hostname) {
     return { ok: false, error: 'invalid_host' };
   }
+  rendererAuthToken = null;
+  rendererAuthBase = null;
+  syncExportDirectorySession();
   saveConfig({ apiBase: trimmed });
   LOG('config-set-api-base: saved', trimmed);
   return { ok: true, apiBase: trimmed };
@@ -1193,7 +1193,7 @@ ipcMain.handle('config-set-api-base', async (e, url) => {
 
 // Set server mode (local/remote/hybrid)
 ipcMain.handle('config-set-server-mode', async (e, mode, options = {}) => {
-  if (!['local', 'remote', 'hybrid'].includes(mode)) {
+  if ((clientOnly && mode === 'local') || !['local', 'remote', 'hybrid'].includes(mode)) {
     return { ok: false, error: 'invalid_mode' };
   }
   const update = { 
@@ -1206,6 +1206,9 @@ ipcMain.handle('config-set-server-mode', async (e, mode, options = {}) => {
   } else if (options.remoteUrl) {
     update.apiBase = options.remoteUrl.trim();
   }
+  rendererAuthToken = null;
+  rendererAuthBase = null;
+  syncExportDirectorySession();
   saveConfig(update);
   LOG('config-set-server-mode: saved', mode, JSON.stringify(options));
   return { ok: true, config: appConfig };

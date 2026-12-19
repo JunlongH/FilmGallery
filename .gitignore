@@ -9,6 +9,10 @@ build/
 dist/
 **/dist/
 dist_v*/
+.tmp-packaged-smoke/
+client/build-smoke-*/
+__pycache__/
+*.pyc
 *.zip
 *.apk
 
@@ -56,3 +60,6 @@ packages/@filmgallery/libraw-native/bin/
 # Signing
 *.keystore
 filmgallery-ca.pem
+
+# Headless AI encryption key (back up separately with the database)
+.ai-key

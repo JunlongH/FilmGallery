@@ -1,3 +1,4 @@
+const { photoForClient, METADATA_COLUMNS, METADATA_JOINS } = require('../utils/photo-metadata-sql');
 /**
  * Digital Sessions Route — import batch / shooting day metadata.
  *
@@ -42,15 +43,17 @@ router.get('/:id/photos', async (req, res, next) => {
     const session = await PreparedStmt.getAsync('digitalSessions.getById', [req.params.id]);
     if (!session) return res.status(404).json({ error: 'Session not found' });
     const rows = await allAsync(
-      `SELECT p.*, ds.label AS session_label
+      `SELECT p.*, ${METADATA_COLUMNS}, ds.label AS session_label
        FROM photos p
+       LEFT JOIN rolls r ON r.id = p.roll_id
+       ${METADATA_JOINS}
        LEFT JOIN digital_sessions ds
          ON p.session_id = ds.id AND ds.deleted_at IS NULL
        WHERE p.session_id = ? AND p.deleted_at IS NULL
-       ORDER BY p.date_taken ASC`,
+       ORDER BY effective_date_taken ASC NULLS LAST, effective_time_taken ASC NULLS LAST, p.id ASC`,
       [req.params.id]
     );
-    res.json(rows);
+    res.json(rows.map(photoForClient));
   } catch (err) {
     next(err);
   }

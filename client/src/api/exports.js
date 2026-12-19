@@ -76,28 +76,28 @@ export async function createBatchRenderDownload(options) {
  * Get batch render progress
  */
 export async function getBatchRenderProgress(jobId) {
-  return jsonFetch(`/api/batch-render/progress/${jobId}`);
+  return jsonFetch(`/api/batch-render/${jobId}/progress`);
 }
 
 /**
  * Cancel batch render
  */
 export async function cancelBatchRender(jobId) {
-  return postJson(`/api/batch-render/cancel/${jobId}`, {});
+  return postJson(`/api/batch-render/${jobId}/cancel`, {});
 }
 
 /**
  * Pause batch render
  */
 export async function pauseBatchRender(jobId) {
-  return postJson(`/api/batch-render/pause/${jobId}`, {});
+  return postJson(`/api/batch-render/${jobId}/pause`, {});
 }
 
 /**
  * Resume batch render
  */
 export async function resumeBatchRender(jobId) {
-  return postJson(`/api/batch-render/resume/${jobId}`, {});
+  return postJson(`/api/batch-render/${jobId}/resume`, {});
 }
 
 /**

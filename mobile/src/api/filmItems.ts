@@ -35,6 +35,11 @@ export async function updateFilmItem(id: number | string, patch?: Partial<FilmIt
   return data;
 }
 
+export async function appendShotLog(id: number | string, entry: { _id: string }): Promise<FilmItem> {
+  const response = await api.films.items.appendShotLog(id, entry);
+  return response.item;
+}
+
 export async function deleteFilmItem(id: number | string, { hard = false }: { hard?: boolean } = {}): Promise<any> {
   return api.http.delete(`/api/film-items/${id}${hard ? '?hard=true' : ''}`);
 }

@@ -15,9 +15,11 @@ const EventEmitter = require('events');
 const path = require('path');
 const fs = require('fs').promises;
 const sharp = require('sharp');
+const { sharpFrom16Bit, sharpFromSrgb8, readRenderPixels } = require('./render-16bit');
+const { getImageInput } = require('./filmlab-service');
 
 // 共享处理核心 — 使用统一的 RenderCore (替代 legacy filmlab-core)
-const RenderCore = require('../../packages/shared/render/RenderCore');
+const { RenderCore } = require('../../packages/shared/render/RenderCore');
 const { buildExportParams, validateExportParams } = require('../../packages/shared/filmLabExport');
 const { JPEG_QUALITY, EXPORT_MAX_WIDTH } = require('../../packages/shared/filmLabConstants');
 const { uploadsDir } = require('../config/paths');
@@ -489,14 +491,9 @@ class ExportQueue extends EventEmitter {
     const { format, quality, maxWidth } = options;
     
     // 使用 sharp 加载图像
-    const image = sharp(inputPath, { failOn: 'none' });
+    const { input } = await getImageInput(inputPath);
+    const image = sharp(input, { failOn: 'none', ignoreIcc: true });
     const metadata = await image.metadata();
-    
-    // 判断源图是否为高位深 (RAW/16-bit TIFF/PNG)
-    // sharp metadata.depth: 'uchar' (8-bit), 'ushort' (16-bit), 'float' (32-bit)
-    const isHighBitDepth = metadata.depth === 'ushort' || metadata.depth === 'float';
-    // TIFF 导出使用 16-bit 以保留动态范围
-    const use16bit = isHighBitDepth && (format === 'TIFF' || format === 'PNG');
     
     // 计算目标尺寸
     const scale = maxWidth ? Math.min(1, maxWidth / metadata.width) : 1;
@@ -513,92 +510,25 @@ class ExportQueue extends EventEmitter {
       pipeline = pipeline.resize({ width: targetWidth, withoutEnlargement: true });
     }
     
-    // 获取像素数据 — 高位深源使用 16-bit 以保留 RAW 动态范围
-    let rawOpts = {};
-    if (use16bit) {
-      rawOpts = { depth: 'ushort' };
-    }
-    
-    const { data, info } = await pipeline
-      .raw(rawOpts)
-      .toBuffer({ resolveWithObject: true });
-    
-    // 创建 RenderCore 实例 — 传入完整参数 (自动归一化/兼容映射)
+    const { data, info, is16bit } = await readRenderPixels(pipeline, { preserveAlpha: format === 'PNG' });
+    const samples = is16bit ? new Uint16Array(data.buffer, data.byteOffset, data.byteLength / 2) : data;
+    const output16 = format === 'TIFF' || (format === 'PNG' && is16bit);
+    const inputMax = is16bit ? 65535 : 255;
+    const outputMax = output16 ? 65535 : 255;
+    const output = output16 ? new Uint16Array(samples.length) : Buffer.allocUnsafe(samples.length);
     const renderer = new RenderCore(params);
-    
-    // 处理像素
-    const channels = info.channels;
-    
-    if (use16bit) {
-      // ── 16-bit 浮点路径: 充分利用 RAW 色深和动态范围 ──
-      // data 是 Uint16Array (0–65535), 使用 processPixelFloat (0–1 范围)
-      const pixels = new Uint16Array(data.buffer, data.byteOffset, data.byteLength / 2);
-      const output = new Uint16Array(pixels.length);
-      const maxVal = 65535;
-      
-      for (let i = 0; i < pixels.length; i += channels) {
-        const rIn = pixels[i] / maxVal;
-        const gIn = pixels[i + 1] / maxVal;
-        const bIn = pixels[i + 2] / maxVal;
-        
-        const [rOut, gOut, bOut] = renderer.processPixelFloat(rIn, gIn, bIn);
-        
-        output[i] = Math.round(rOut * maxVal);
-        output[i + 1] = Math.round(gOut * maxVal);
-        output[i + 2] = Math.round(bOut * maxVal);
-        
-        if (channels === 4) {
-          output[i + 3] = pixels[i + 3]; // 保留 alpha
-        }
-      }
-      
-      // 重新构造 sharp 管线 (16-bit raw input)
-      let finalPipeline = sharp(Buffer.from(output.buffer), {
-        raw: {
-          width: info.width,
-          height: info.height,
-          channels: info.channels,
-          depth: 'ushort',
-        },
-      });
-      
-      if (params.cropRect) {
-        finalPipeline = this._applyCrop(finalPipeline, params.cropRect, info);
-      }
-      
-      await this._writeOutput(finalPipeline, outputPath, format, quality, true);
-    } else {
-      // ── 8-bit 源路径: 使用 processPixelFloat 保证一致性 ──
-      const output = Buffer.alloc(data.length);
-      
-      for (let i = 0; i < data.length; i += channels) {
-        const [rF, gF, bF] = renderer.processPixelFloat(
-          data[i] / 255, data[i + 1] / 255, data[i + 2] / 255
-        );
-        
-        output[i] = Math.min(255, Math.max(0, Math.round(rF * 255)));
-        output[i + 1] = Math.min(255, Math.max(0, Math.round(gF * 255)));
-        output[i + 2] = Math.min(255, Math.max(0, Math.round(bF * 255)));
-        
-        if (channels === 4) {
-          output[i + 3] = data[i + 3]; // 保留 alpha
-        }
-      }
-      
-      let finalPipeline = sharp(output, {
-        raw: {
-          width: info.width,
-          height: info.height,
-          channels: info.channels,
-        },
-      });
-      
-      if (params.cropRect) {
-        finalPipeline = this._applyCrop(finalPipeline, params.cropRect, info);
-      }
-      
-      await this._writeOutput(finalPipeline, outputPath, format, quality, false);
+    const rgb = [0, 0, 0];
+    for (let i = 0; i < samples.length; i += info.channels) {
+      renderer.processPixelFloat(samples[i] / inputMax, samples[i + 1] / inputMax, samples[i + 2] / inputMax, rgb);
+      output[i] = Math.round(rgb[0] * outputMax);
+      output[i + 1] = Math.round(rgb[1] * outputMax);
+      output[i + 2] = Math.round(rgb[2] * outputMax);
+      if (info.channels === 4) output[i + 3] = Math.round(samples[i + 3] * outputMax / inputMax);
     }
+
+    let result = output16 ? sharpFrom16Bit(output, info) : sharpFromSrgb8(output, info);
+    if (params.cropRect) result = this._applyCrop(result, params.cropRect, info);
+    await this._writeOutput(result, outputPath, format, quality);
   }
 
   /**
@@ -625,14 +555,12 @@ class ExportQueue extends EventEmitter {
    * @param {string} outputPath - 输出路径
    * @param {string} format - 输出格式
    * @param {number} quality - JPEG 质量
-   * @param {boolean} is16bit - 是否保持 16-bit 输出
    */
-  async _writeOutput(pipeline, outputPath, format, quality, is16bit) {
+  async _writeOutput(pipeline, outputPath, format, quality) {
     switch (format) {
       case 'TIFF':
         await pipeline.tiff({
           compression: 'lzw',
-          bitdepth: is16bit ? 16 : 8,
         }).toFile(outputPath);
         break;
       case 'PNG':

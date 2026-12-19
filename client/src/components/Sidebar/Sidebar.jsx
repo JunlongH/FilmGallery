@@ -6,8 +6,8 @@
  * 顶部切换按钮在两种模式间切换
  */
 
-import React, { useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useLayoutEffect, useMemo } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { Button } from '@heroui/react';
 import {
@@ -15,7 +15,7 @@ import {
   Camera,
   Film,
   Calendar,
-  Map,
+  Map as MapIcon,
   Heart,
   Tag,
   BarChart2,
@@ -30,6 +30,7 @@ import {
   Moon,
   Bot,
   Repeat,
+  Trash2,
 } from 'lucide-react';
 
 import { SidebarItem, SidebarSubItem } from './SidebarItem';
@@ -37,9 +38,11 @@ import { SidebarSection } from './SidebarSection';
 import { useSidebar } from './SidebarContext';
 import { useTheme } from '../../providers';
 import { useAIPanel } from '../AIPanel/AIPanelContext';
+import { agentUi } from '../AIPanel/agentUi.mjs';
 
 const SIDEBAR_WIDTH = 240;
 const SIDEBAR_COLLAPSED_WIDTH = 72;
+const agentPages = new Map([['/', 'overview'], ['/calendar', 'calendar_page'], ['/favorites', 'favorites'], ['/library', 'library_page']]);
 
 const FILM_SHORTCUTS = {
   '1': '/',
@@ -71,8 +74,25 @@ const DIGITAL_SHORTCUTS = {
 export function Sidebar({ tags = [], mode = 'film', onToggleMode }) {
   const { isCollapsed, toggleCollapsed } = useSidebar();
   const { theme, toggleTheme } = useTheme();
-  const { isOpen: aiPanelOpen, togglePanel: toggleAIPanel } = useAIPanel();
+  const { isOpen: aiPanelOpen, togglePanel: toggleAIPanel, overlayContext } = useAIPanel();
   const navigate = useNavigate();
+  const location = useLocation();
+  const { pathname, search, hash, key } = location;
+  const navigation = useMemo(() => {
+    const open = path => navigate(path, { replace: pathname === path && !search && !hash });
+    return {
+      open_overview: () => open('/'),
+      open_calendar: () => open('/calendar'),
+      open_favorites: () => open('/favorites'),
+      ...(mode === 'digital' ? { open_digital_library: () => open('/library') } : {}),
+    };
+  }, [navigate, pathname, search, hash, mode]);
+
+  useLayoutEffect(() => {
+    const page = agentPages.get(pathname);
+    if (!page || (pathname === '/library' && mode !== 'digital') || search || hash || overlayContext || !['film', 'digital'].includes(mode)) return;
+    return agentUi.register('navigation', { active: mode + '_' + page, actions: navigation });
+  }, [navigation, mode, overlayContext, pathname, search, hash, key]);
 
   const shortcuts = mode === 'film' ? FILM_SHORTCUTS : DIGITAL_SHORTCUTS;
 
@@ -141,15 +161,16 @@ export function Sidebar({ tags = [], mode = 'film', onToggleMode }) {
         {mode === 'film' ? (
           <>
             <SidebarSection>
-              <SidebarItem to="/" icon={<Home className="w-5 h-5" />} label="Overview" exact shortcut="⌘1" />
+              <SidebarItem to="/" onOpen={navigation.open_overview} icon={<Home className="w-5 h-5" />} label="Overview" exact shortcut="⌘1" />
               <SidebarItem to="/rolls" icon={<Camera className="w-5 h-5" />} label="Rolls" shortcut="⌘2" />
               <SidebarItem to="/films" icon={<Film className="w-5 h-5" />} label="Films" shortcut="⌘3" />
             </SidebarSection>
 
             <SidebarSection title="Browse" divider>
-              <SidebarItem to="/calendar" icon={<Calendar className="w-5 h-5" />} label="Calendar" shortcut="⌘4" />
-              <SidebarItem to="/map" icon={<Map className="w-5 h-5" />} label="Map" shortcut="⌘5" />
-              <SidebarItem to="/favorites" icon={<Heart className="w-5 h-5" />} label="Favorites" shortcut="⌘6" />
+              <SidebarItem to="/calendar" onOpen={navigation.open_calendar} icon={<Calendar className="w-5 h-5" />} label="Calendar" shortcut="⌘4" />
+              <SidebarItem to="/map" icon={<MapIcon className="w-5 h-5" />} label="Map" shortcut="⌘5" />
+              <SidebarItem to="/favorites" onOpen={navigation.open_favorites} icon={<Heart className="w-5 h-5" />} label="Favorites" shortcut="⌘6" />
+              <SidebarItem to="/recently-deleted" icon={<Trash2 className="w-5 h-5" />} label="Recently Deleted" />
               <SidebarItem to="/themes" icon={<Tag className="w-5 h-5" />} label="Themes" shortcut="⌘7">
                 {tags.map((tag) => (
                   <SidebarSubItem key={tag.id} to={`/themes/${tag.id}`} label={tag.name} />
@@ -167,19 +188,20 @@ export function Sidebar({ tags = [], mode = 'film', onToggleMode }) {
         ) : (
           <>
             <SidebarSection>
-              <SidebarItem to="/" icon={<Home className="w-5 h-5" />} label="Overview" exact shortcut="⌘1" />
+              <SidebarItem to="/" onOpen={navigation.open_overview} icon={<Home className="w-5 h-5" />} label="Overview" exact shortcut="⌘1" />
               <SidebarItem to="/albums" icon={<BookMarked className="w-5 h-5" />} label="Albums" shortcut="⌘2" />
             </SidebarSection>
 
             <SidebarSection title="Organize" divider>
-              <SidebarItem to="/library" icon={<Images className="w-5 h-5" />} label="Library" shortcut="⌘3" />
+              <SidebarItem to="/library" onOpen={navigation.open_digital_library} icon={<Images className="w-5 h-5" />} label="Library" shortcut="⌘3" />
               <SidebarItem to="/digital-import" icon={<FolderPlus className="w-5 h-5" />} label="Import" shortcut="⌘4" />
             </SidebarSection>
 
             <SidebarSection title="Browse" divider>
-              <SidebarItem to="/calendar" icon={<Calendar className="w-5 h-5" />} label="Calendar" shortcut="⌘5" />
-              <SidebarItem to="/map" icon={<Map className="w-5 h-5" />} label="Map" shortcut="⌘6" />
-              <SidebarItem to="/favorites" icon={<Heart className="w-5 h-5" />} label="Favorites" shortcut="⌘7" />
+              <SidebarItem to="/calendar" onOpen={navigation.open_calendar} icon={<Calendar className="w-5 h-5" />} label="Calendar" shortcut="⌘5" />
+              <SidebarItem to="/map" icon={<MapIcon className="w-5 h-5" />} label="Map" shortcut="⌘6" />
+              <SidebarItem to="/favorites" onOpen={navigation.open_favorites} icon={<Heart className="w-5 h-5" />} label="Favorites" shortcut="⌘7" />
+              <SidebarItem to="/recently-deleted" icon={<Trash2 className="w-5 h-5" />} label="Recently Deleted" />
               <SidebarItem to="/themes" icon={<Tag className="w-5 h-5" />} label="Themes" shortcut="⌘8">
                 {tags.map((tag) => (
                   <SidebarSubItem key={tag.id} to={`/themes/${tag.id}`} label={tag.name} />

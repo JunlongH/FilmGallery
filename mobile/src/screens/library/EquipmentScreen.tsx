@@ -2,8 +2,8 @@
  * EquipmentScreen - Mobile equipment management
  * Manage cameras, lenses, and flashes
  */
-import React, { useState, useCallback, useContext, useRef, useMemo } from 'react';
-import { View, FlatList, StyleSheet, RefreshControl, TouchableOpacity, Animated } from 'react-native';
+import React, { useState, useContext, useMemo } from 'react';
+import { View, FlatList, StyleSheet, RefreshControl, TouchableOpacity } from 'react-native';
 import {
   Text,
   FAB,
@@ -16,7 +16,6 @@ import {
   Button,
   TextInput
 } from 'react-native-paper';
-import { useFocusEffect } from '@react-navigation/native';
 import { getCameras, getLenses, getFlashes, createCamera, createLens, createFlash, deleteCamera, deleteLens, deleteFlash } from '../../api/equipment';
 import { getFilms } from '../../api/filmItems';
 import { spacing, radius } from '../../theme';
@@ -55,21 +54,6 @@ export default function EquipmentScreen({ navigation }: any) {
   );
   const items = useMemo(() => data ?? [], [data]);
   
-  // Animation
-  const fadeAnim = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(20)).current;
-  
-  // Animate on focus
-  useFocusEffect(
-    useCallback(() => {
-      fadeAnim.setValue(0);
-      slideAnim.setValue(20);
-      Animated.parallel([
-        Animated.timing(fadeAnim, { toValue: 1, duration: 300, useNativeDriver: true }),
-        Animated.timing(slideAnim, { toValue: 0, duration: 300, useNativeDriver: true }),
-      ]).start();
-    }, [])
-  );
   
   // Add dialog - common fields
   const [showAddDialog, setShowAddDialog] = useState(false);
@@ -332,6 +316,7 @@ export default function EquipmentScreen({ navigation }: any) {
 
       {/* FAB */}
       <FAB
+        color={theme.colors.onPrimary}
         icon="plus"
         style={[styles.fab, { backgroundColor: theme.colors.primary }]}
         onPress={() => setShowAddDialog(true)}
@@ -518,7 +503,7 @@ const styles = StyleSheet.create({
     marginRight: spacing.sm,
   },
   cardTitle: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '600' as const,
     marginBottom: 2,
   },

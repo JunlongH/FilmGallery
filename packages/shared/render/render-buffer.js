@@ -49,6 +49,7 @@ function renderBuffer(buffer, { width, height, channels, is16bit, wantTiff16, pa
   // transfer these buffers' .buffer without copying.
   const jpeg8 = Buffer.allocUnsafeSlow(width * height * 3);
   const tiff16 = wantTiff16 ? Buffer.allocUnsafeSlow(width * height * 3 * 2) : null;
+  const rgb = [0, 0, 0];
 
   // 单循环：processPixelFloat 只算一次，同时写 jpeg8（必要时 tiff16）。
   // 旧实现 tiff16 路径独立循环，16-bit 输出 CPU 成本 ×2。
@@ -70,17 +71,17 @@ function renderBuffer(buffer, { width, height, channels, is16bit, wantTiff16, pa
   if (is16bit) {
     const pixels = new Uint16Array(buffer.buffer, buffer.byteOffset, buffer.byteLength / 2);
     for (let i = 0, j = 0; i < pixels.length; i += channels, j += 3) {
-      const [rF, gF, bF] = core.processPixelFloat(
-        pixels[i] / 65535, pixels[i + 1] / 65535, pixels[i + 2] / 65535
+      core.processPixelFloat(
+        pixels[i] / 65535, pixels[i + 1] / 65535, pixels[i + 2] / 65535, rgb
       );
-      writePixel(j, rF, gF, bF);
+      writePixel(j, rgb[0], rgb[1], rgb[2]);
     }
   } else {
     for (let i = 0, j = 0; i < buffer.length; i += channels, j += 3) {
-      const [rF, gF, bF] = core.processPixelFloat(
-        buffer[i] / 255, buffer[i + 1] / 255, buffer[i + 2] / 255
+      core.processPixelFloat(
+        buffer[i] / 255, buffer[i + 1] / 255, buffer[i + 2] / 255, rgb
       );
-      writePixel(j, rF, gF, bF);
+      writePixel(j, rgb[0], rgb[1], rgb[2]);
     }
   }
 

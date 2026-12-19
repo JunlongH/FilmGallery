@@ -1,12 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { BackHandler } from 'react-native';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
+import { BackHandler, Alert } from 'react-native';
+import { api } from '../services/api';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { FilmItem } from '../types';
 import type { RootStackParamList } from '../types/navigation';
 import SelectRollStep, { FixedLensInfo } from './shotlog/SelectRollStep';
 import ParamsStep, { ShotParams } from './shotlog/ParamsStep';
-import LocationStep from './shotlog/LocationStep';
+import LocationStep, { LocationDraft } from './shotlog/LocationStep';
 
 type ShotLogStep = 'roll' | 'params' | 'location';
 
@@ -17,6 +18,10 @@ const ShotLogScreen: React.FC = () => {
   const [filmName, setFilmName] = useState<string | undefined>(undefined);
   const [filmIso, setFilmIso] = useState<string | undefined>(undefined);
   const [fixedLensInfo, setFixedLensInfo] = useState<FixedLensInfo | undefined>(undefined);
+  const [locationDraft, setLocationDraft] = useState<LocationDraft>({ country: '', city: '', detailLocation: '', latitude: '', longitude: '' });
+  const quickId = useRef(`${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const [saving, setSaving] = useState(false);
+  const [paramsVersion, setParamsVersion] = useState(0);
   const [params, setParams] = useState<ShotParams | null>(null);
 
   const goBackStep = useCallback(() => {
@@ -55,6 +60,7 @@ const ShotLogScreen: React.FC = () => {
     selectedFilmIso: string | undefined,
     selectedFixedLensInfo: FixedLensInfo | undefined
   ) => {
+    if (selectedRoll.id !== roll?.id) { setParams(null); setLocationDraft({ country: '', city: '', detailLocation: '', latitude: '', longitude: '' }); }
     setRoll(selectedRoll);
     setFilmName(selectedFilmName);
     setFilmIso(selectedFilmIso);
@@ -68,17 +74,42 @@ const ShotLogScreen: React.FC = () => {
   };
 
   const handleSaved = () => {
-    navigation.goBack();
+    setParams(current => current ? { ...current, count: 1 } : current);
+    setStep('params');
+  };
+
+  const handleQuickSave = async (shotParams: ShotParams) => {
+    if (!roll || saving) return;
+    setSaving(true);
+    try {
+      const now = new Date();
+      await api.appendShotLog(roll.id!, {
+        _id: quickId.current,
+        date: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`,
+        count: shotParams.count, lens: fixedLensInfo?.text || roll.lens || undefined,
+        aperture: shotParams.aperture ?? undefined, shutter_speed: shotParams.shutterSpeed,
+      });
+      quickId.current = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      setParams({ ...shotParams, count: 1 });
+      setParamsVersion(value => value + 1);
+      Alert.alert('Saved', 'Shot log saved.');
+    } catch (error: any) { Alert.alert('Error', error.message || 'Failed to save shot log'); }
+    finally { setSaving(false); }
   };
 
   if (step === 'params' && roll) {
     return (
       <ParamsStep
+        key={`${roll.id}-${paramsVersion}`}
         roll={roll}
         filmName={filmName}
         filmIso={filmIso}
         fixedLensInfo={fixedLensInfo}
         onNext={handleParamsNext}
+        onChange={setParams}
+        initialParams={params}
+        saving={saving}
+        onQuickSave={handleQuickSave}
       />
     );
   }
@@ -92,6 +123,8 @@ const ShotLogScreen: React.FC = () => {
         fixedLensInfo={fixedLensInfo}
         params={params}
         onSaved={handleSaved}
+        draft={locationDraft}
+        onDraftChange={setLocationDraft}
       />
     );
   }

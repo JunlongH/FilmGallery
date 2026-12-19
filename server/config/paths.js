@@ -38,4 +38,12 @@ if (!fs.existsSync(rollsDir)) fs.mkdirSync(rollsDir, { recursive: true });
 const filmDir = path.join(uploadsDir, 'films');
 if (!fs.existsSync(filmDir)) fs.mkdirSync(filmDir, { recursive: true });
 
-module.exports = { uploadsDir, tmpUploadDir, localTmpDir, rollsDir, filmDir };
+const { getServerMode } = require('../../packages/shared/serverCapabilities');
+if (getServerMode() === 'nas' && process.env.DATA_ROOT) {
+  fs.mkdirSync(path.join(process.env.DATA_ROOT, 'exports'), { recursive: true });
+}
+const lutDir = getServerMode() === 'nas' && process.env.DATA_ROOT
+  ? path.join(process.env.DATA_ROOT, 'luts')
+  : path.join(__dirname, '..', 'data', 'luts');
+
+module.exports = { uploadsDir, tmpUploadDir, localTmpDir, rollsDir, filmDir, lutDir };

@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useMemo, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { Tabs, Tab } from '@heroui/react';
 import { Calendar, Clock } from 'lucide-react';
 import { LifeLogView } from './LifeLog';
 import { TimelineView } from './Timeline';
+import { agentUi } from './AIPanel/agentUi.mjs';
 
 /**
  * CalendarView - Main view for Timeline and Life Log (Photo Calendar)
@@ -14,6 +16,19 @@ import { TimelineView } from './Timeline';
  */
 export default function CalendarView({ mode }) {
   const [viewMode, setViewMode] = useState(mode === 'digital' ? 'calendar' : 'timeline');
+  const { pathname, search, hash, key } = useLocation();
+  const tabs = useMemo(() => ({
+    show_timeline: () => setViewMode('timeline'),
+    show_calendar: () => setViewMode('calendar'),
+  }), []);
+
+  useLayoutEffect(() => {
+    if (mode !== 'film' || pathname !== '/calendar' || search || hash) return;
+    return agentUi.register('calendar', {
+      active: viewMode === 'timeline' ? 'timeline' : 'life_log',
+      actions: tabs,
+    });
+  }, [mode, pathname, search, hash, key, viewMode, tabs]);
 
   if (mode === 'digital') {
     return (
@@ -31,7 +46,10 @@ export default function CalendarView({ mode }) {
       <div className="px-6 pt-8 pb-4">
         <Tabs
           selectedKey={viewMode}
-          onSelectionChange={setViewMode}
+          onSelectionChange={tab => {
+            if (tab === 'timeline') tabs.show_timeline();
+            if (tab === 'calendar') tabs.show_calendar();
+          }}
           variant="solid"
           color="primary"
           size="md"

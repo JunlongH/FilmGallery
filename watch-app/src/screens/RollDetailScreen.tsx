@@ -108,6 +108,9 @@ const RollDetailScreen: React.FC = () => {
         {renderHeader()}
         <View style={styles.errorContainer}>
           <Text style={styles.errorText}>{error}</Text>
+          {roll?.id != null && <TouchableOpacity onPress={loadPhotos} accessibilityRole="button" style={styles.retryButton}>
+            <Text style={styles.retryText}>Retry</Text>
+          </TouchableOpacity>}
         </View>
       </View>
     );
@@ -186,6 +189,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
+  retryButton: { backgroundColor: '#4CAF50', borderRadius: 24, paddingHorizontal: 24, paddingVertical: 12, marginTop: 12 },
+  retryText: { color: '#fff', fontWeight: 'bold', fontSize: 16 },
   errorContainer: {
     flex: 1,
     justifyContent: 'center',

@@ -64,6 +64,40 @@ const { getEffectiveInverted, packLUT3DForWebGL, buildCombinedLUT, getLUT3DIndex
 const { parseCubeLUT } = require('../packages/shared/lutParser');
 const { remapDetectedCropRect, nearestOrthogonal } = require('../packages/shared/autoCropCoord');
 const { detectEdges, getExpectedAspectRatio, getThresholdsFromSensitivity } = require('../packages/shared/edgeDetection');
+const { RenderCore } = require('../packages/shared/render/RenderCore');
+
+describe('FilmLab white balance measurement', () => {
+  test('samples after base, inversion and LUT, ahead of the current WB and grade', () => {
+    const swapRB = [];
+    for (const b of [0, 1]) for (const g of [0, 1]) for (const r of [0, 1]) swapRB.push(b, g, r);
+    const recipe = {
+      baseMode: 'linear', baseRed: 1.25, inverted: true, inversionMode: 'linear',
+      lut1: { size: 2, data: swapRB }, red: 1.08, green: 1.02, blue: 0.98,
+      temp: 50, tint: -15, contrast: 40, exposure: 40, saturation: -100,
+    };
+    const result = new RenderCore(recipe).measureWhiteBalance([100, 120, 110, 255]);
+    const expected = solveTempTintFromSample([145, 135, 130], recipe);
+    expect(result.temp).toBeCloseTo(expected.temp, 7);
+    expect(result.tint).toBeCloseTo(expected.tint, 7);
+  });
+
+  test('clipped and transparent samples have no effect while gray and bright tinted patches are valid', () => {
+    const core = new RenderCore({ inverted: false });
+    expect(core.measureWhiteBalance([0, 0, 0, 255, 255, 255, 255, 255, 90, 56, 30, 0])).toBeNull();
+    expect(core.measureWhiteBalance([240, 240, 240, 255])).toEqual({ temp: 0, tint: 0 });
+    expect(core.measureWhiteBalance([250, 245, 230, 255])).toEqual(solveTempTintFromSample([250, 245, 230]));
+    expect(core.measureWhiteBalance([255, 0, 0, 255], { automatic: true })).toBeNull();
+  });
+
+  test.each([[220, 35, 40], [38, 65, 218]])('automatic balance favors a gray card beside a saturated object (%i, %i, %i)', (...color) => {
+    const card = [140, 128, 116];
+    const pixels = Array.from({ length: 100 }, (_, i) => [...(i < 60 ? card : color), 255]).flat();
+    const solved = new RenderCore({ inverted: false }).measureWhiteBalance(pixels, { automatic: true });
+    const gains = computeWBGains(solved);
+    const corrected = card.map((value, i) => value * gains[i]);
+    expect(Math.max(...corrected) - Math.min(...corrected)).toBeLessThan(6);
+  });
+});
 
 // ============================================================================
 // filmLabInversion — 负片反转

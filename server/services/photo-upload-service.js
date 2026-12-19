@@ -20,8 +20,25 @@ const fs = require('fs');
 const imageProcessor = require('./image-processor');
 const rollFileService = require('./roll-file-service');
 const scanExifService = require('./scan-exif-service');
-const { runAsync, getAsync } = require('../utils/db-helpers');
+const { captureTimePatch, validateRollDate } = require('../utils/capture-time');
+const { isValidLatLng } = require('@filmgallery/shared/mapUtils');
+const { runAsync, getAsync, withTransaction } = require('../utils/db-helpers');
 const { localTmpDir, rollsDir } = require('../config/paths');
+
+function scanMetadata(scannerInfo, raw, defaults = {}) {
+  const source = scannerInfo ? scanExifService.formatForDatabase(scannerInfo) : {};
+  return {
+    scannerEquipId: defaults.scanner_equip_id ?? null,
+    scanResolution: source.scan_resolution ?? defaults.scan_resolution ?? null,
+    scanSoftware: source.source_software || defaults.scan_software || null,
+    scanDate: source.scan_date || defaults.scan_date || null,
+    scanBitDepth: source.scan_bit_depth ?? null,
+    sourceMake: source.source_make || raw?.make || null,
+    sourceModel: source.source_model || raw?.camera || null,
+    sourceSoftware: source.source_software || raw?.software || null,
+    sourceLens: source.source_lens || raw?.lens || null,
+  };
+}
 
 /**
  * Location cache for deduplication during batch processing.
@@ -30,7 +47,6 @@ const { localTmpDir, rollsDir } = require('../config/paths');
 class LocationCache {
   constructor() {
     this.cache = new Map();
-    this.rollLocationIds = new Set();
   }
 
   /**
@@ -50,7 +66,6 @@ class LocationCache {
     
     if (this.cache.has(key)) {
       const id = this.cache.get(key);
-      this.rollLocationIds.add(id);
       return id;
     }
 
@@ -67,7 +82,6 @@ class LocationCache {
 
     if (existing && existing.id) {
       this.cache.set(key, existing.id);
-      this.rollLocationIds.add(existing.id);
       return existing.id;
     }
 
@@ -80,18 +94,11 @@ class LocationCache {
     const insertedId = result?.lastID || null;
     if (insertedId) {
       this.cache.set(key, insertedId);
-      this.rollLocationIds.add(insertedId);
     }
     return insertedId;
   }
 
-  /**
-   * Get all location IDs collected during batch processing.
-   * @returns {number[]}
-   */
-  getRollLocationIds() {
-    return Array.from(this.rollLocationIds);
-  }
+
 }
 
 /**
@@ -304,16 +311,12 @@ async function processFileForRoll({
   // 3. CSV import with shot logs
 
   // Compute final metadata values
-  const dateTaken = meta.date || null;
-  const takenAt = dateTaken
-    ? (meta.shot_time ? `${dateTaken}T${meta.shot_time}:00` : `${dateTaken}T12:00:00`)
-    : null;
+  const capture = captureTimePatch({ date_taken: meta.date || null, time_taken: meta.shot_time || null });
+  validateRollDate(capture.date_taken, rollDefaults);
+  const lensForPhoto = meta.lens || null;
+  const cameraForPhoto = meta.camera || null;
+  const photographerForPhoto = meta.photographer || null;
 
-  // Film camera/lens - only from user input or roll defaults, NOT from EXIF
-  const lensForPhoto = meta.lens || rollDefaults.lens || null;
-  const cameraForPhoto = rollDefaults.camera || null;  // Film camera, not digitization device
-  const photographerForPhoto = rollDefaults.photographer || null;
-  
   // Exposure data - only from user input (shot logs), NOT from EXIF
   // EXIF aperture/shutter are from the scanning device, not the film exposure
   const apertureForPhoto = meta.aperture !== undefined && meta.aperture !== null && meta.aperture !== '' 
@@ -332,7 +335,6 @@ async function processFileForRoll({
     locationId = await locationCache.ensureLocationId(meta.country, meta.city);
   } else {
     locationId = rollDefaults.default_location_id;
-    if (locationId) locationCache.rollLocationIds.add(locationId);
   }
 
   const detailLoc = meta.detail_location || null;
@@ -341,20 +343,8 @@ async function processFileForRoll({
   const longitudeForPhoto = meta.longitude !== undefined && meta.longitude !== null && meta.longitude !== '' 
     ? Number(meta.longitude) : null;
 
-  // Scanner info (EXIF priority, then RAW metadata, then roll defaults)
-  // RAW metadata provides digitization device info (camera used for scanning)
-  const scanDbInfo = scannerInfo ? scanExifService.formatForDatabase(scannerInfo) : {};
-  
-  // If no scanner info from EXIF but we have RAW metadata, use that as source info
-  // This handles DSLR scanning where the camera is the digitization device
-  if (rawMetadata && !scanDbInfo.source_make) {
-    scanDbInfo.source_make = rawMetadata.make || null;
-    scanDbInfo.source_model = rawMetadata.camera || null;
-    scanDbInfo.source_software = rawMetadata.software || null;
-    // Also capture the lens used for scanning
-    if (rawMetadata.lens) {
-      scanDbInfo.source_lens = rawMetadata.lens;
-    }
+  if (!isValidLatLng(latitudeForPhoto, longitudeForPhoto)) {
+    throw Object.assign(new Error('Invalid latitude/longitude pair'), { status: 400 });
   }
 
   // Caption from shot log mapping
@@ -365,8 +355,11 @@ async function processFileForRoll({
     finalName: `${baseName}.jpg`,
     ...pathData,
     caption: captionForPhoto,
-    takenAt,
-    dateTaken,
+    takenAt: capture.taken_at,
+    dateTaken: capture.date_taken,
+    timeTaken: capture.time_taken,
+    captureOffset: capture.capture_offset,
+    captureSubseconds: capture.capture_subseconds,
     locationId,
     detailLoc,
     countryForPhoto,
@@ -380,16 +373,7 @@ async function processFileForRoll({
     focalLengthForPhoto,
     latitudeForPhoto,
     longitudeForPhoto,
-    // Scanner info
-    scannerEquipId: scanDbInfo.scanner_equip_id || scannerDefaults.scanner_equip_id || null,
-    scanResolution: scanDbInfo.scan_resolution || scannerDefaults.scan_resolution || null,
-    scanSoftware: scanDbInfo.scan_software || scannerDefaults.scan_software || null,
-    scanDate: scanDbInfo.scan_date || scannerDefaults.scan_date || null,
-    scanBitDepth: scanDbInfo.scan_bit_depth || null,
-    sourceMake: scanDbInfo.source_make || null,
-    sourceModel: scanDbInfo.source_model || null,
-    sourceSoftware: scanDbInfo.source_software || null,
-    sourceLens: scanDbInfo.source_lens || null
+    ...scanMetadata(scannerInfo, rawMetadata, scannerDefaults)
   };
 
   return { stagedOps, stagedTempArtifacts, photoData };
@@ -405,167 +389,120 @@ async function processFileForRoll({
  * @param {Object} params.options - Upload options (uploadType, caption, etc.)
  * @returns {Promise<Object>} - Created photo record
  */
-async function uploadSinglePhoto({ rollId, file, options = {} }) {
-  const {
-    uploadType,
-    isNegative: isNegativeFlag,
-    caption,
-    taken_at,
-    rating,
-    camera: photoCamera,
-    lens: photoLens,
-    photographer: photoPhotographer
-  } = options;
-
+async function uploadSinglePhoto({ rollId, file, options = {}, rawImport = null }) {
+  const { uploadType, isNegative, caption, rating, camera, lens, photographer } = options;
+  if (!/^\d+$/.test(String(rollId))) { await fs.promises.unlink(file.path).catch(() => {}); throw Object.assign(new Error('Invalid roll id'), { status: 400 }); }
+  const rollMeta = await getAsync('SELECT id FROM rolls WHERE id = ?', [rollId]);
+  if (!rollMeta) { await fs.promises.unlink(file.path).catch(() => {}); throw Object.assign(new Error('Roll not found'), { status: 404 }); }
   const rollFolder = path.join(rollsDir, String(rollId));
-  fs.mkdirSync(rollFolder, { recursive: true });
-
-  const originalExt = path.extname(file.originalname || file.filename) || '.jpg';
-  const isRawFile = imageProcessor.isRawFile(file.originalname || file.filename);
-
-  // Get next frame number — use MAX(frame_number) + 1 to avoid collisions after deletions
-  const PreparedStmt = require('../utils/prepared-statements');
-  const maxRow = await PreparedStmt.getAsync('rolls.maxFrameNumber', [rollId]);
-  const nextIndex = (maxRow && maxRow.max_frame ? maxRow.max_frame : 0) + 1;
-  const frameNumber = String(nextIndex).padStart(2, '0');
-  const baseName = `${rollId}_${frameNumber}`;
-  const finalName = `${baseName}.jpg`;
-
-  // Ensure directories
-  const fullDir = path.join(rollFolder, 'full');
-  const thumbDir = path.join(rollFolder, 'thumb');
-  const originalsDir = path.join(rollFolder, 'originals');
-  
-  fs.mkdirSync(fullDir, { recursive: true });
-  fs.mkdirSync(thumbDir, { recursive: true });
-  fs.mkdirSync(originalsDir, { recursive: true });
-
-  // Prepare input
-  let processInput = file.path;
-  let rawMetadata = null;
-
-  if (isRawFile) {
-    console.log(`[PhotoUpload] Detected RAW file: ${file.originalname}`);
-    try {
-      const decoded = await imageProcessor.decodeRawFile(file.path);
-      processInput = decoded.buffer;
-      rawMetadata = decoded.metadata;
-    } catch (rawErr) {
-      console.error('[PhotoUpload] RAW decode failed, using original as fallback:', rawErr.message);
+  await fs.promises.mkdir(rollFolder, { recursive: true });
+  const stagingDir = await fs.promises.mkdtemp(path.join(rollFolder, '.photo-stage-'));
+  const created = [];
+  let committed = false;
+  try {
+    const capture = captureTimePatch(options) || {};
+    const originalExt = path.extname(file.originalname || file.filename) || '.jpg';
+    const raw = imageProcessor.isRawFile(file.originalname || file.filename);
+    let processInput = file.path;
+    let rawMetadata = null;
+    let processingTimeMs;
+    if (raw) {
+      try {
+        const start = Date.now();
+        const decoded = await imageProcessor.decodeRawFile(file.path, rawImport?.decodeOptions);
+        processInput = decoded.buffer;
+        rawMetadata = decoded.metadata;
+        processingTimeMs = Date.now() - start;
+      } catch (err) {
+        if (rawImport) throw err;
+        console.error('[PhotoUpload] RAW decode failed, using original as fallback:', err.message);
+      }
     }
+    if (rawImport && !Buffer.isBuffer(processInput)) throw new Error('RAW decoder did not return an image');
+    const scannerInfo = await scanExifService.extractScannerInfo(file.path);
+    const original = path.join(stagingDir, 'original');
+    const image = path.join(stagingDir, 'image.jpg');
+    const thumb = path.join(stagingDir, 'thumb.jpg');
+    const keepOriginal = !rawImport || rawImport.saveOriginal;
+    const tiff = path.join(stagingDir, 'decoded.tiff');
+    if (keepOriginal) await fs.promises.copyFile(file.path, original);
+    if (rawImport) await fs.promises.writeFile(tiff, processInput);
+    await imageProcessor.processToJpeg(processInput, image, { quality: 95, srgb: Boolean(rawImport) });
+    await imageProcessor.generateThumbnail(image, thumb, { quality: 60 });
+    const mode = uploadType || (isNegative === 'true' || isNegative === true ? 'negative' : 'positive');
+    const negative = mode === 'negative' || mode === 'original';
+    const dirs = ['originals', 'thumb', negative ? 'negative' : 'full', ...(negative ? ['negative/thumb'] : [])];
+    await Promise.all(dirs.map(dir => fs.promises.mkdir(path.join(rollFolder, dir), { recursive: true })));
+    const result = await withTransaction(async () => {
+      const currentRoll = await getAsync('SELECT r.*, f.iso AS film_iso FROM rolls r LEFT JOIN films f ON f.id=r.filmId WHERE r.id=?', [rollId]);
+      if (!currentRoll) throw Object.assign(new Error('Roll not found'), { status: 404 });
+      validateRollDate(capture.date_taken, currentRoll);
+      const PreparedStmt = require('../utils/prepared-statements');
+      const maxRow = await PreparedStmt.getAsync('rolls.maxFrameNumber', [rollId]);
+      const frameNumber = String((maxRow?.max_frame || 0) + 1).padStart(2, '0');
+      const baseName = `${rollId}_${frameNumber}`;
+      const finalName = `${baseName}.${rawImport ? 'tiff' : 'jpg'}`;
+      const prefix = `rolls/${rollId}`;
+      const fullRelPath = negative ? null : `${prefix}/full/${finalName}`;
+      const positiveRelPath = rawImport ? `${prefix}/full/${baseName}.jpg` : fullRelPath;
+      const originalRelPath = keepOriginal ? `${prefix}/originals/${baseName}_original${originalExt}` : fullRelPath;
+      const negativeRelPath = negative ? `${prefix}/negative/${baseName}_neg.jpg` : null;
+      const thumbRelPath = `${prefix}/thumb/${baseName}-thumb.jpg`;
+      const negativeThumbRelPath = negative ? `${prefix}/negative/thumb/${baseName}-thumb.jpg` : null;
+      const destinations = [
+        ...(keepOriginal ? [[original, originalRelPath]] : []),
+        ...(rawImport ? [[tiff, fullRelPath]] : []),
+        [image, negativeRelPath || positiveRelPath], [thumb, thumbRelPath],
+        ...(negative ? [[thumb, negativeThumbRelPath]] : []),
+      ];
+      const { uploadsDir } = require('../config/paths');
+      for (const [src, relative] of destinations) {
+        const destination = path.join(uploadsDir, relative);
+        try {
+          await fs.promises.link(src, destination);
+          created.push(destination);
+        } catch (err) {
+          if (!['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS', 'EXDEV'].includes(err.code)) throw err;
+          const reserved = await fs.promises.open(destination, 'wx');
+          created.push(destination);
+          await reserved.close();
+          if (err.code === 'EXDEV' || (negative && relative === thumbRelPath)) {
+            await fs.promises.copyFile(src, destination);
+          } else {
+            await fs.promises.rename(src, destination);
+          }
+        }
+      }
+      const finalCamera = camera || currentRoll.camera || null;
+      const finalLens = lens || currentRoll.lens || null;
+      const finalPhotographer = photographer || currentRoll.photographer || null;
+      const scan = scanMetadata(scannerInfo, rawMetadata, currentRoll);
+      const inserted = await runAsync(`INSERT INTO photos (
+        roll_id, frame_number, filename, full_rel_path, thumb_rel_path, negative_rel_path,
+        original_rel_path, positive_rel_path, positive_thumb_rel_path, negative_thumb_rel_path,
+        is_negative_source, caption, taken_at, rating, camera, lens, photographer,
+        source_make, source_model, source_software, source_lens,
+        source_type, date_taken, time_taken, capture_offset, capture_subseconds, iso,
+        scanner_equip_id, scan_resolution, scan_software, scan_date, scan_bit_depth
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'film',?,?,?,?,?,?,?,?,?,?)`, [
+        rollId, frameNumber, finalName, fullRelPath, thumbRelPath, negativeRelPath,
+        originalRelPath, positiveRelPath, negative ? null : thumbRelPath, negativeThumbRelPath,
+        negative ? 1 : 0, caption, capture.taken_at, rating, camera || null, lens || null, photographer || null,
+        scan.sourceMake, scan.sourceModel, scan.sourceSoftware, scan.sourceLens,
+        capture.date_taken, capture.time_taken, capture.capture_offset, capture.capture_subseconds, currentRoll.film_iso,
+        scan.scannerEquipId, scan.scanResolution, scan.scanSoftware, scan.scanDate, scan.scanBitDepth,
+      ]);
+      return { ok: true, id: inserted?.lastID, filename: finalName, fullRelPath, thumbRelPath, negativeRelPath, originalRelPath,
+        ...(rawImport ? { metadata: rawMetadata, processingTimeMs } : {}),
+        isNegativeSource: negative ? 1 : 0, camera: finalCamera, lens: finalLens, photographer: finalPhotographer, sourceMake: scan.sourceMake, sourceModel: scan.sourceModel };
+    });
+    committed = true;
+    return result;
+  } finally {
+    if (!committed) await Promise.allSettled(created.map(name => fs.promises.unlink(name)));
+    await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(err => console.warn('[PhotoUpload] staging cleanup failed:', err.message));
+    await fs.promises.unlink(file.path).catch(() => {});
   }
-
-  // Save original first
-  const originalName = `${baseName}_original${originalExt}`;
-  const originalPath = path.join(originalsDir, originalName);
-  const { moveFileSync } = require('../utils/file-helpers');
-  moveFileSync(file.path, originalPath);
-
-  // Compute original_rel_path for DB (consistent with roll-file-service pattern)
-  const originalRelPath = `rolls/${rollId}/originals/${originalName}`;
-
-  // If processInput is still a file path (i.e. non-RAW), update it to the new location
-  // since the original upload file has been moved to originals/
-  if (typeof processInput === 'string') {
-    processInput = originalPath;
-  }
-
-  // Determine upload mode
-  const effectiveUploadType = uploadType || (isNegativeFlag === 'true' || isNegativeFlag === true ? 'negative' : 'positive');
-  const isNeg = effectiveUploadType === 'negative';
-  const isOriginal = effectiveUploadType === 'original';
-
-  let negativeRelPath = null;
-  let fullRelPath = null;
-  let thumbRelPath = null;
-  let positiveRelPath = null;
-  let positiveThumbRelPath = null;
-  let negativeThumbRelPath = null;
-  let isNegativeSource = 0;
-
-  if (isOriginal || isNeg) {
-    // Negative mode
-    const negDir = path.join(rollFolder, 'negative');
-    const negThumbDir = path.join(rollFolder, 'negative', 'thumb');
-    fs.mkdirSync(negDir, { recursive: true });
-    fs.mkdirSync(negThumbDir, { recursive: true });
-
-    const negName = `${baseName}_neg.jpg`;
-    const negPath = path.join(negDir, negName);
-    const negThumbName = `${baseName}-thumb.jpg`;
-    const negThumbPath = path.join(negThumbDir, negThumbName);
-    const mainThumbPath = path.join(thumbDir, negThumbName);
-
-    await imageProcessor.processToJpeg(processInput, negPath, { quality: 95 });
-    await imageProcessor.generateThumbnail(negPath, negThumbPath, { quality: 60 });
-
-    // Copy to main thumb
-    if (fs.existsSync(negThumbPath)) {
-      fs.copyFileSync(negThumbPath, mainThumbPath);
-      thumbRelPath = `rolls/${rollId}/thumb/${negThumbName}`;
-      negativeThumbRelPath = `rolls/${rollId}/negative/thumb/${negThumbName}`;
-    }
-
-    negativeRelPath = `rolls/${rollId}/negative/${negName}`;
-    isNegativeSource = 1;
-  } else {
-    // Positive mode
-    const destPath = path.join(fullDir, finalName);
-    const thumbName = `${baseName}-thumb.jpg`;
-    const thumbPath = path.join(thumbDir, thumbName);
-
-    await imageProcessor.processToJpeg(processInput, destPath, { quality: 95 });
-    await imageProcessor.generateThumbnail(destPath, thumbPath, { quality: 60 });
-
-    fullRelPath = `rolls/${rollId}/full/${finalName}`;
-    positiveRelPath = fullRelPath;
-    thumbRelPath = `rolls/${rollId}/thumb/${thumbName}`;
-    positiveThumbRelPath = thumbRelPath;
-  }
-
-  // Get roll defaults
-  const rollMeta = await getAsync('SELECT camera, lens, photographer FROM rolls WHERE id = ?', [rollId]) || {};
-
-  const finalCamera = photoCamera || rollMeta.camera || null;
-  const finalLens = photoLens || rollMeta.lens || null;
-  const finalPhotographer = photoPhotographer || rollMeta.photographer || null;
-
-  // RAW source info (digitization device, not film camera)
-  const sourceMake = isRawFile ? (rawMetadata?.make || null) : null;
-  const sourceModel = isRawFile ? (rawMetadata?.camera || null) : null;
-  const sourceSoftware = isRawFile ? (rawMetadata?.software || null) : null;
-  const sourceLens = isRawFile ? (rawMetadata?.lens || null) : null;
-
-  // Insert photo
-  const sql = `INSERT INTO photos (
-    roll_id, frame_number, filename, full_rel_path, thumb_rel_path, negative_rel_path,
-    original_rel_path, positive_rel_path, positive_thumb_rel_path, negative_thumb_rel_path,
-    is_negative_source, caption, taken_at, rating, camera, lens, photographer,
-    source_make, source_model, source_software, source_lens
-  ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
-
-  const result = await runAsync(sql, [
-    rollId, frameNumber, finalName, fullRelPath, thumbRelPath, negativeRelPath,
-    originalRelPath, positiveRelPath, positiveThumbRelPath, negativeThumbRelPath,
-    isNegativeSource, caption, taken_at, rating, finalCamera, finalLens, finalPhotographer,
-    sourceMake, sourceModel, sourceSoftware, sourceLens
-  ]);
-
-  return {
-    ok: true,
-    id: result?.lastID,
-    filename: finalName,
-    fullRelPath,
-    thumbRelPath,
-    negativeRelPath,
-    originalRelPath,
-    isNegativeSource,
-    camera: finalCamera,
-    lens: finalLens,
-    photographer: finalPhotographer,
-    sourceMake,
-    sourceModel
-  };
 }
 
 /**
@@ -590,6 +527,9 @@ function groupFilesByBaseName(incoming) {
 
     if (!groups.has(base)) {
       groups.set(base, { main: null, thumb: null });
+    }
+    if (groups.get(base)[type]) {
+      throw Object.assign(new Error(`Ambiguous image names: ${groups.get(base)[type].originalName}, ${originalName}. Rename one and retry.`), { status: 400 });
     }
     groups.get(base)[type] = f;
   }

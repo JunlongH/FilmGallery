@@ -35,8 +35,7 @@ jest.mock('../../services/edge-detection-service', () => ({
   detectEdgesBatch: jest.fn().mockResolvedValue([]),
 }));
 
-const db = require('../../db');
-const { getAsync } = require('../../utils/db-helpers');
+const { getAsync, runAsync } = require('../../utils/db-helpers');
 const filmlabRouter = require('../filmlab');
 const photosRouter = require('../photos');
 const edgeDetectionRouter = require('../edge-detection');
@@ -64,9 +63,41 @@ beforeEach(() => {
   jest.clearAllMocks();
 });
 
+describe('GET /api/filmlab/negative-preview/:id', () => {
+  const app = buildApp(a => a.use('/api/filmlab', filmlabRouter));
+
+  test('converts a legacy TIFF negative to a bounded JPEG without inverting or overwriting the scan', async () => {
+    const sharp = require('sharp');
+    const fs = require('fs/promises');
+    const path = require('path');
+    const { uploadsDir } = require('../../config/paths');
+    const rel = 'tmp/' + require('crypto').randomUUID() + '.tiff';
+    const filename = path.join(uploadsDir, rel);
+    try {
+      await sharp({ create: { width: 240, height: 3840, channels: 3, background: '#b06030' } }).tiff().toFile(filename);
+      getAsync.mockResolvedValue({ ...filmPhotoNoPath, negative_rel_path: rel });
+      const result = await request(app).get('/api/filmlab/negative-preview/2').expect(200).expect('Content-Type', /image\/jpeg/);
+      expect(result.headers['cache-control']).toBe('private, no-store');
+      expect(await sharp(result.body).metadata()).toMatchObject({ format: 'jpeg', width: 192, height: 3072 });
+      const pixel = await sharp(result.body).resize(1, 1).raw().toBuffer();
+      expect(pixel[0]).toBeGreaterThan(pixel[2]);
+      expect(await sharp(filename).metadata()).toMatchObject({ format: 'tiff', height: 3840 });
+      expect(runAsync).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(filename, { force: true });
+    }
+  });
+
+  test('rejects digital photos and film photos without a negative source', async () => {
+    getAsync.mockResolvedValueOnce(digitalPhoto).mockResolvedValueOnce({ ...filmPhotoNoPath, full_rel_path: 'positive.jpg' });
+    await request(app).get('/api/filmlab/negative-preview/1').expect(409);
+    await request(app).get('/api/filmlab/negative-preview/2').expect(400);
+  });
+});
+
 describe('POST /api/filmlab/preview — source_type guard', () => {
   test('digital photo → 409 source_type_mismatch', async () => {
-    db.get.mockImplementation((sql, params, cb) => cb(null, digitalPhoto));
+    getAsync.mockResolvedValue(digitalPhoto);
     const app = buildApp((a) => a.use('/api/filmlab', filmlabRouter));
     const res = await request(app)
       .post('/api/filmlab/preview')
@@ -78,7 +109,7 @@ describe('POST /api/filmlab/preview — source_type guard', () => {
   });
 
   test('film photo → passes guard (not 409, not 404)', async () => {
-    db.get.mockImplementation((sql, params, cb) => cb(null, filmPhotoNoPath));
+    getAsync.mockResolvedValue(filmPhotoNoPath);
     const app = buildApp((a) => a.use('/api/filmlab', filmlabRouter));
     const res = await request(app)
       .post('/api/filmlab/preview')
@@ -90,18 +121,18 @@ describe('POST /api/filmlab/preview — source_type guard', () => {
 
 describe('POST /api/filmlab/render — source_type guard', () => {
   test('digital photo → 409 source_type_mismatch (prevents positive_rel_path overwrite)', async () => {
-    db.get.mockImplementation((sql, params, cb) => cb(null, digitalPhoto));
+    getAsync.mockResolvedValue(digitalPhoto);
     const app = buildApp((a) => a.use('/api/filmlab', filmlabRouter));
     const res = await request(app)
       .post('/api/filmlab/render')
       .send({ photoId: 1, params: {}, sourceType: 'original' });
     expect(res.status).toBe(409);
     expect(res.body.error).toBe('source_type_mismatch');
-    expect(db.run).not.toHaveBeenCalled();
+    expect(runAsync).not.toHaveBeenCalled();
   });
 
   test('film photo → passes guard (not 409, not 404)', async () => {
-    db.get.mockImplementation((sql, params, cb) => cb(null, filmPhotoNoPath));
+    getAsync.mockResolvedValue(filmPhotoNoPath);
     const app = buildApp((a) => a.use('/api/filmlab', filmlabRouter));
     const res = await request(app)
       .post('/api/filmlab/render')
@@ -113,18 +144,18 @@ describe('POST /api/filmlab/render — source_type guard', () => {
 
 describe('POST /api/filmlab/export — source_type guard', () => {
   test('digital photo → 409 source_type_mismatch', async () => {
-    db.get.mockImplementation((sql, params, cb) => cb(null, digitalPhoto));
+    getAsync.mockResolvedValue(digitalPhoto);
     const app = buildApp((a) => a.use('/api/filmlab', filmlabRouter));
     const res = await request(app)
       .post('/api/filmlab/export')
       .send({ photoId: 1, params: {}, sourceType: 'original' });
     expect(res.status).toBe(409);
     expect(res.body.error).toBe('source_type_mismatch');
-    expect(db.run).not.toHaveBeenCalled();
+    expect(runAsync).not.toHaveBeenCalled();
   });
 
   test('film photo → passes guard (not 409, not 404)', async () => {
-    db.get.mockImplementation((sql, params, cb) => cb(null, filmPhotoNoPath));
+    getAsync.mockResolvedValue(filmPhotoNoPath);
     const app = buildApp((a) => a.use('/api/filmlab', filmlabRouter));
     const res = await request(app)
       .post('/api/filmlab/export')

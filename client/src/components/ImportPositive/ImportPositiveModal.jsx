@@ -1,3 +1,4 @@
+import { createJobRegistry, jobKey, ownsJob } from '../../services/backgroundJobs';
 /**
  * 导入外部正片模态框
  * 
@@ -8,17 +9,24 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import MatchPreviewTable from './MatchPreviewTable';
 import ManualMatchPanel from './ManualMatchPanel';
+import RemoteFileBrowser from '../common/RemoteFileBrowser';
 import {
   previewImport,
   updateManualMatch,
   executeImport,
-  getImportProgress
+  getImportProgress,
+  retryImport,
+  cancelImport
 } from '../../api';
 import useIsDarkMode from '../../hooks/useIsDarkMode';
 
 // ============================================================================
 // 常量
 // ============================================================================
+
+const importJobs = createJobRegistry('positive-import');
+
+const POSITIVE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'tif', 'tiff'];
 
 const STRATEGY = {
   FILENAME: 'filename',
@@ -49,11 +57,17 @@ export default function ImportPositiveModal({
   onComplete
 }) {
   const isDark = useIsDarkMode();
+  const pollGeneration = useRef(0);
+  const jobIdentity = useRef(null);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
   // 步骤状态
   const [step, setStep] = useState('select'); // 'select' | 'preview' | 'importing' | 'done'
   
   // 文件选择
   const [filePaths, setFilePaths] = useState([]);
+  const [browseMode, setBrowseMode] = useState(null);
+  const browseServer = window.__electron?.serverMode !== 'local';
   const [inputPath, setInputPath] = useState('');
   
   // 匹配策略
@@ -71,35 +85,19 @@ export default function ImportPositiveModal({
   const [conflictResolution, setConflictResolution] = useState(CONFLICT_RESOLUTION.OVERWRITE);
   
   // 导入状态
-  // const [currentJobId, setCurrentJobId] = useState(null); // unused
+  const [currentJobId, setCurrentJobId] = useState(null);
   const [progress, setProgress] = useState({ completed: 0, total: 0, status: '' });
   const [importResult, setImportResult] = useState(null);
   
   // 加载状态
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  
-  // 重置状态
-  useEffect(() => {
-    if (isOpen) {
-      setStep('select');
-      setFilePaths([]);
-      setInputPath('');
-      setStrategy(STRATEGY.FILENAME);
-      setMatches([]);
-      setStats({ total: 0, matched: 0, conflict: 0, unmatched: 0 });
-      setUnmatchedPhotos([]);
-      setSelectedFileIndex(null);
-      setConflictResolution(CONFLICT_RESOLUTION.OVERWRITE);
-      // setCurrentJobId(null);
-      setProgress({ completed: 0, total: 0, status: '' });
-      setImportResult(null);
-      setError(null);
-    }
-  }, [isOpen]);
+  const [pollError, setPollError] = useState(null);
+  const [cancelRequested, setCancelRequested] = useState(false);
   
   // 选择文件/文件夹
   const handleSelectFiles = async () => {
+    if (browseServer) { setBrowseMode('file'); return; }
     if (window.__electron && window.__electron.selectFiles) {
       const files = await window.__electron.selectFiles({ multiple: true });
       if (files && files.length > 0) {
@@ -113,6 +111,7 @@ export default function ImportPositiveModal({
   };
   
   const handleSelectFolder = async () => {
+    if (browseServer) { setBrowseMode('directory'); return; }
     if (window.__electron && window.__electron.selectDirectory) {
       const dir = await window.__electron.selectDirectory();
       if (dir) {
@@ -225,17 +224,27 @@ export default function ImportPositiveModal({
     setLoading(true);
     setError(null);
     setStep('importing');
+    const generation = ++pollGeneration.current;
+    const contextKey = jobKey(rollId);
     
     try {
       const result = await executeImport(rollId, matches, conflictResolution);
       
-      if (result.jobId) {
-        // setCurrentJobId(result.jobId);
+      if (result.jobId && contextKey === jobKey(rollId)) {
+        importJobs.set(jobKey(rollId), result.jobId);
+        jobIdentity.current = { key: contextKey, id: result.jobId };
+        if (generation !== pollGeneration.current) return;
+        setCurrentJobId(result.jobId);
         setProgress({ completed: 0, total: result.total, status: 'processing' });
         
         // 轮询进度
-        pollProgress(result.jobId);
+        pollProgress(result.jobId, generation, contextKey);
       } else {
+        if (result.success) {
+          setImportResult({ status: 'completed', completed: 0, skipped: result.skipped, failed: 0 });
+          setStep('done');
+          return;
+        }
         setError(result.error || '启动导入失败');
         setStep('preview');
       }
@@ -251,9 +260,12 @@ export default function ImportPositiveModal({
   const pollTimerRef = useRef(null);
 
   // 轮询进度
-  const pollProgress = useCallback(async (jid) => {
+  const pollProgress = useCallback(async (jid, generation, key) => {
     try {
+      if (!ownsJob(importJobs, key, jid, rollId)) return;
       const p = await getImportProgress(jid);
+      if (generation !== pollGeneration.current || !ownsJob(importJobs, key, jid, rollId)) return;
+      setPollError(null);
       setProgress({
         completed: p.completed,
         total: p.total,
@@ -262,24 +274,86 @@ export default function ImportPositiveModal({
         skipped: p.skipped
       });
 
-      if (p.status === 'completed' || p.status === 'failed' || p.status === 'cancelled') {
+      if (p.status === 'completed' || p.status === 'failed' || p.status === 'cancelled' || p.status === 'partial') {
+        setCancelRequested(false);
         setStep('done');
         setImportResult(p);
-        if (onComplete) {
-          onComplete(p);
-        }
+        if (onCompleteRef.current) onCompleteRef.current(p);
       } else {
-        pollTimerRef.current = setTimeout(() => pollProgress(jid), 500);
+        pollTimerRef.current = setTimeout(() => pollProgress(jid, generation, key), 500);
       }
     } catch (e) {
+      if (generation !== pollGeneration.current || !ownsJob(importJobs, key, jid, rollId)) return;
       console.error('Poll progress error:', e);
-      pollTimerRef.current = setTimeout(() => pollProgress(jid), 1000);
+      if (e?.status === 404) {
+        setCancelRequested(false);
+        setProgress({ completed: 0, total: 0, failed: 0, skipped: 0, status: 'missing' });
+        setImportResult({ status: 'missing', completed: 0, total: 0, failed: 0, skipped: 0, error: '服务器已找不到此任务' });
+        setStep('done');
+        return;
+      }
+      setPollError(e?.message || '无法获取导入进度，正在重试。');
+      pollTimerRef.current = setTimeout(() => pollProgress(jid, generation, key), 1000);
     }
-  }, [onComplete]);
+  }, [rollId]);
+
+  async function retryFailed() {
+    const identity = jobIdentity.current;
+    if (loading || !identity || !ownsJob(importJobs, identity.key, identity.id, rollId)) return;
+    const generation = ++pollGeneration.current;
+    setLoading(true);
+    setError(null);
+    try {
+      await retryImport(identity.id);
+      if (generation !== pollGeneration.current || !ownsJob(importJobs, identity.key, identity.id, rollId)) return;
+      setStep('importing');
+      pollProgress(identity.id, generation, identity.key);
+    } catch (e) {
+      if (generation === pollGeneration.current) setError(e.message);
+    } finally { setLoading(false); }
+  }
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const key = jobKey(rollId);
+    const id = importJobs.get(key);
+    if (id) {
+      jobIdentity.current = { key, id };
+      setCurrentJobId(id);
+      setStep('importing');
+      const generation = ++pollGeneration.current;
+      pollProgress(id, generation, key);
+    } else {
+      setStep('select');
+      setCurrentJobId(null);
+      setError(null);
+    }
+    return () => {
+      pollGeneration.current++;
+      clearTimeout(pollTimerRef.current);
+    };
+  }, [isOpen, rollId, pollProgress]);
+
+  useEffect(() => {
+    const clearVisibleJob = () => {
+      pollGeneration.current++;
+      clearTimeout(pollTimerRef.current);
+      jobIdentity.current = null;
+      setCurrentJobId(null);
+      setStep('select');
+    };
+    window.addEventListener('fg-auth-token-changed', clearVisibleJob);
+    window.addEventListener('fg-server-changing', clearVisibleJob);
+    return () => {
+      window.removeEventListener('fg-auth-token-changed', clearVisibleJob);
+      window.removeEventListener('fg-server-changing', clearVisibleJob);
+    };
+  }, []);
 
   // 卸载时停止轮询
   useEffect(() => {
     return () => {
+      pollGeneration.current++;
       if (pollTimerRef.current) {
         clearTimeout(pollTimerRef.current);
         pollTimerRef.current = null;
@@ -289,11 +363,10 @@ export default function ImportPositiveModal({
   
   // 关闭
   const handleClose = () => {
-    if (step === 'importing') {
-      if (!window.confirm('导入正在进行中，确定要关闭吗？')) {
-        return;
-      }
-    }
+    const identity = jobIdentity.current;
+    if (step === 'done' && identity && ownsJob(importJobs, identity.key, identity.id, rollId)) importJobs.delete(identity.key);
+    pollGeneration.current++;
+    clearTimeout(pollTimerRef.current);
     onClose();
   };
   
@@ -362,6 +435,21 @@ export default function ImportPositiveModal({
           </button>
         </div>
         
+        {browseMode && (
+          <RemoteFileBrowser
+            isOpen={isOpen}
+            mode={browseMode}
+            title={browseMode === 'file' ? '选择服务器上的正片' : '选择服务器上的正片文件夹'}
+            fileFilter={POSITIVE_EXTENSIONS}
+            onClose={() => setBrowseMode(null)}
+            onSelect={selected => {
+              const paths = browseMode === 'directory' ? [selected] : [...new Set([...filePaths, selected])];
+              setFilePaths(paths);
+              setInputPath(paths.join('; '));
+              setBrowseMode(null);
+            }}
+          />
+        )}
         {/* 错误提示 */}
         {error && (
           <div style={{
@@ -413,11 +501,30 @@ export default function ImportPositiveModal({
         )}
         
         {step === 'importing' && (
-          <ImportingStep progress={progress} colors={colors} />
+          <div>
+            <ImportingStep progress={progress} colors={colors} />
+            {pollError && <div role="alert" style={{ color: '#f44336', margin: '0 0 12px' }}>
+              {pollError}{' '}
+              <button onClick={() => {
+                const identity = jobIdentity.current;
+                if (!identity || !ownsJob(importJobs, identity.key, identity.id, rollId)) return;
+                clearTimeout(pollTimerRef.current);
+                const generation = ++pollGeneration.current;
+                setPollError(null);
+                pollProgress(identity.id, generation, identity.key);
+              }}>重试进度</button>
+            </div>}
+            <button disabled={!currentJobId || cancelRequested || progress.status === 'cancelling'} onClick={async () => {
+              const identity = jobIdentity.current;
+              if (!identity || !ownsJob(importJobs, identity.key, identity.id, rollId)) return;
+              setCancelRequested(true);
+              try { await cancelImport(identity.id); } catch (e) { if (ownsJob(importJobs, identity.key, identity.id, rollId)) { setError(e.message); setCancelRequested(false); } }
+            }}>{cancelRequested ? '正在停止后续导入…' : '取消剩余导入'}</button>
+          </div>
         )}
         
         {step === 'done' && (
-          <DoneStep result={importResult} onClose={handleClose} colors={colors} />
+          <DoneStep result={importResult} onRetry={retryFailed} loading={loading} onClose={handleClose} colors={colors} />
         )}
       </div>
     </div>
@@ -625,13 +732,14 @@ function PreviewStep({
 }
 
 function ImportingStep({ progress, colors }) {
-  const percent = progress.total > 0 ? (progress.completed / progress.total * 100) : 0;
+  const processed = progress.completed + (progress.failed || 0) + (progress.skipped || 0);
+  const percent = progress.total > 0 ? Math.min(100, processed / progress.total * 100) : 0;
   
   return (
     <div style={{ textAlign: 'center', padding: 40 }}>
       <div style={{ fontSize: 48, marginBottom: 16 }}>📥</div>
       <div style={{ color: colors.text, fontSize: 18, marginBottom: 20 }}>
-        正在导入...
+        {progress.status === 'cancelling' ? '正在取消…' : '正在导入…'}
       </div>
       
       {/* 进度条 */}
@@ -652,13 +760,13 @@ function ImportingStep({ progress, colors }) {
       </div>
       
       <div style={{ color: colors.textMuted }}>
-        {progress.completed} / {progress.total}
+        {processed} / {progress.total}
       </div>
     </div>
   );
 }
 
-function DoneStep({ result, onClose, colors }) {
+function DoneStep({ result, onClose, onRetry, loading, colors }) {
   const isSuccess = result?.status === 'completed';
   const btnPrimaryStyle = getBtnPrimary(colors);
   
@@ -668,17 +776,27 @@ function DoneStep({ result, onClose, colors }) {
         {isSuccess ? '✅' : '⚠️'}
       </div>
       <div style={{ color: colors.text, fontSize: 18, marginBottom: 20 }}>
-        {isSuccess ? '导入完成' : '导入结束'}
+        {isSuccess ? '导入完成' : result?.status === 'partial' ? '部分照片导入失败' : result?.status === 'cancelled' ? '已取消剩余导入' : '导入失败'}
       </div>
       
       {result && (
         <div style={{ color: colors.textMuted, marginBottom: 20 }}>
           <div>成功: {result.completed} 张</div>
+          {result.error && <div role="alert">{result.error}</div>}
           {result.failed > 0 && <div style={{ color: '#f44336' }}>失败: {result.failed} 张</div>}
           {result.skipped > 0 && <div>跳过: {result.skipped} 张</div>}
         </div>
       )}
       
+      {result?.errors?.length > 0 && (
+        <div>
+          <details>
+            <summary>查看失败的 {result.errors.length} 张照片</summary>
+            <ul>{result.errors.map((item, index) => <li key={index}>{item.file} — {item.error}</li>)}</ul>
+          </details>
+          <button onClick={onRetry} disabled={loading} style={getBtnSecondary(colors)}>重试失败项</button>
+        </div>
+      )}
       <button onClick={onClose} style={btnPrimaryStyle}>
         关闭
       </button>

@@ -1,3 +1,4 @@
+import { refreshPhotoVisibility } from '../../../lib/photoVisibility';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -10,7 +11,10 @@ import {
 } from '../../../api';
 import { getCacheStrategy } from '../../../lib';
 import { groupPhotosByDate } from '../../../lib/dateGroups';
+import { getAlbumCaptureDate, orderAlbumPhotosByDate } from '@filmgallery/shared/albumPhotoOrder';
 import PhotoGrid from '../../PhotoGrid';
+import AdaptivePhotoGrid from '../../AdaptivePhotoGrid';
+import usePhotoGridFocus from '../../../hooks/usePhotoGridFocus';
 import PhotoItem from '../../PhotoItem';
 import TagEditModal from '../../TagEditModal';
 import ImageViewer from '../../common/LazyImageViewer';
@@ -21,24 +25,42 @@ import AlbumCard from './AlbumCard';
 
 export default function AlbumDetail() {
   const { id } = useParams();
+  return <AlbumContents key={id} id={id} />;
+}
+
+function applyManualOrder(photos, ids) {
+  const remaining = new Map(photos.map(photo => [photo.id, photo]));
+  const ordered = [];
+  for (const id of ids) {
+    if (remaining.has(id)) ordered.push(remaining.get(id));
+    remaining.delete(id);
+  }
+  return [...ordered, ...remaining.values()];
+}
+
+function AlbumContents({ id }) {
   const albumId = Number(id);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [showEdit, setShowEdit] = useState(false);
   const [showCreateSub, setShowCreateSub] = useState(false);
+  const [subAlbumsExpanded, setSubAlbumsExpanded] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
-  const [localPhotos, setLocalPhotos] = useState(null);
-  const [dropIndex, setDropIndex] = useState(null);
+  const [draftOrder, setDraftOrder] = useState(null);
+  const [dropId, setDropId] = useState(null);
   const [coverFeedback, setCoverFeedback] = useState(null);
   const [sortMode, setSortMode] = useState('date');
   const [groupBy, setGroupBy] = useState('month');
-  const [reversed, setReversed] = useState(false);
+  const [dateDirection, setDateDirection] = useState('desc');
+  const [manualReversed, setManualReversed] = useState(false);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selection, setSelection] = useState(new Set());
   const [batchEditPhotos, setBatchEditPhotos] = useState(null);
-  const [viewerIndex, setViewerIndex] = useState(null);
+  const [openedId, setOpenedId] = useState(null);
   const [editingTagsPhoto, setEditingTagsPhoto] = useState(null);
-  const dragIndexRef = useRef(null);
+  const draggedId = useRef(null);
+  const { setThumbnail, setGrid, restoreFocus } = usePhotoGridFocus();
+  const returnId = useRef(null);
   const coverFeedbackTimer = useRef(null);
 
   useEffect(() => () => clearTimeout(coverFeedbackTimer.current), []);
@@ -50,22 +72,26 @@ export default function AlbumDetail() {
   }, [coverFeedback]);
 
   useEffect(() => {
-    setLocalPhotos(null);
-    setDropIndex(null);
-    setViewerIndex(null);
-    dragIndexRef.current = null;
+    setDraftOrder(null);
+    setDropId(null);
+    setOpenedId(null);
+    draggedId.current = null;
   }, [sortMode]);
 
   const { data: album } = useQuery({
     queryKey: ['album', albumId],
     queryFn: () => getAlbum(id),
     ...getCacheStrategy('digitalAlbums'),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
 
   const { data: albums = [] } = useQuery({
     queryKey: ['albums'],
     queryFn: () => getAlbums(),
     ...getCacheStrategy('digitalAlbums'),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
 
   const children = useMemo(
@@ -77,9 +103,9 @@ export default function AlbumDetail() {
 
   useEffect(() => {
     if (!isAggregate) return;
-    setLocalPhotos(null);
-    setDropIndex(null);
-    dragIndexRef.current = null;
+    setDraftOrder(null);
+    setDropId(null);
+    draggedId.current = null;
   }, [isAggregate]);
 
   const { data: photos = [], isLoading } = useQuery({
@@ -88,6 +114,8 @@ export default function AlbumDetail() {
       ? getAlbumPhotos(id, { recursive: 1 })
       : getAlbumPhotos(id, effectiveSortMode === 'date' ? { sort: 'date_taken' } : undefined),
     ...getCacheStrategy('digitalPhotos'),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
 
   const { data: allTags = [] } = useQuery({
@@ -96,16 +124,34 @@ export default function AlbumDetail() {
     ...getCacheStrategy('tags'),
   });
 
-  const displayPhotos = localPhotos || photos;
-  const orderedPhotos = useMemo(
-    () => reversed ? [...displayPhotos].reverse() : displayPhotos,
-    [displayPhotos, reversed],
-  );
-  const orderDirty = !isAggregate && sortMode === 'manual' && localPhotos !== null;
+  const displayPhotos = useMemo(() => draftOrder ? applyManualOrder(photos, draftOrder) : photos, [photos, draftOrder]);
+  const orderedPhotos = useMemo(() => {
+    if (effectiveSortMode === 'date') return orderAlbumPhotosByDate(photos, dateDirection);
+    return manualReversed ? [...displayPhotos].reverse() : displayPhotos;
+  }, [photos, displayPhotos, effectiveSortMode, dateDirection, manualReversed]);
+  const orderDirty = effectiveSortMode === 'manual' && draftOrder !== null &&
+    displayPhotos.some((photo, index) => photo.id !== photos[index]?.id);
   const existingIds = useMemo(() => new Set(photos.map(p => p.id)), [photos]);
-  const photosRef = useRef(photos);
-  photosRef.current = photos;
-  const dragEnabled = !isAggregate && sortMode === 'manual' && !selectionMode && !reversed;
+  useEffect(() => {
+    if (!selection.size || isLoading) return;
+    const remaining = [...selection].filter(id => existingIds.has(id));
+    if (remaining.length !== selection.size) setSelection(new Set(remaining));
+  }, [selection, existingIds, isLoading]);
+  function openViewer(index) {
+    setOpenedId(orderedPhotos[index]?.id ?? null);
+  }
+
+  function closeViewer(id) {
+    returnId.current = { id: id ?? openedId, openedId };
+    setOpenedId(null);
+  }
+
+  useEffect(() => {
+    if (openedId !== null || !returnId.current) return;
+    const { id, openedId: initialId } = returnId.current;
+    restoreFocus(id, initialId);
+    returnId.current = null;
+  }, [openedId, restoreFocus]);
 
   const ancestors = useMemo(() => {
     const byId = new Map(albums.map(a => [a.id, a]));
@@ -128,7 +174,7 @@ export default function AlbumDetail() {
 
   const dateSections = useMemo(() => {
     if (effectiveSortMode !== 'date') return [];
-    const raw = groupPhotosByDate(orderedPhotos, groupBy, 'Unknown date');
+    const raw = groupPhotosByDate(orderedPhotos, groupBy, 'Unknown date', getAlbumCaptureDate);
     let offset = 0;
     return raw.map(s => {
       const out = { ...s, startIndex: offset };
@@ -159,7 +205,7 @@ export default function AlbumDetail() {
   const removeMutation = useMutation({
     mutationFn: (photoId) => removeAlbumPhoto(id, photoId),
     onSuccess: (_data, photoId) => {
-      setLocalPhotos(prev => (prev ? prev.filter(p => p.id !== photoId) : prev));
+      setDraftOrder(prev => prev?.filter(id => id !== photoId) ?? null);
       invalidateAlbumQueries();
     },
   });
@@ -171,7 +217,7 @@ export default function AlbumDetail() {
       }
     },
     onSuccess: () => {
-      setLocalPhotos(null);
+      setDraftOrder(null);
       invalidateAlbumQueries();
       clearSelection();
     },
@@ -191,16 +237,20 @@ export default function AlbumDetail() {
 
   const sortMutation = useMutation({
     mutationFn: (photoIds) => sortAlbumPhotos(id, photoIds),
-    onSuccess: () => {
-      setLocalPhotos(null);
-      setDropIndex(null);
+    onSuccess: (_response, ids) => {
+      queryClient.setQueryData(['album-photos', albumId, 'manual', 'direct'], cached =>
+        cached && applyManualOrder(cached, ids));
+      setDraftOrder(null);
+      setDropId(null);
       queryClient.invalidateQueries({ queryKey: ['album-photos', albumId] });
     },
   });
+  const dragEnabled = effectiveSortMode === 'manual' && !selectionMode && !sortMutation.isPending;
 
   const updatePhotoMutation = useMutation({
     mutationFn: ({ id: photoId, data }) => updatePhoto(photoId, data),
     onSuccess: (_res, { data }) => {
+      if (data.rating !== undefined) return refreshPhotoVisibility(queryClient, true);
       if (data.tags) {
         queryClient.invalidateQueries({ queryKey: ['tags'] });
         window.dispatchEvent(new Event('refresh-tags'));
@@ -252,14 +302,15 @@ export default function AlbumDetail() {
   }
 
   function handleSaveOrder() {
-    if (!localPhotos || localPhotos.length === 0) return;
-    sortMutation.mutate(localPhotos.map(p => p.id));
+    if (!orderDirty || sortMutation.isPending) return;
+    sortMutation.mutate(displayPhotos.map(p => p.id));
   }
 
   function handleCancelOrder() {
-    setLocalPhotos(null);
-    setDropIndex(null);
-    dragIndexRef.current = null;
+    setDraftOrder(null);
+    setDropId(null);
+    draggedId.current = null;
+    sortMutation.reset();
   }
 
   function changeSortMode(next) {
@@ -268,35 +319,36 @@ export default function AlbumDetail() {
     setSortMode(next);
   }
 
-  const handleDragStart = useCallback((idx) => (e) => {
-    dragIndexRef.current = idx;
+  const handleDragStart = useCallback((id) => (e) => {
+    draggedId.current = id;
     e.dataTransfer.effectAllowed = 'move';
   }, []);
 
-  const handleDragOver = useCallback((idx) => (e) => {
+  const handleDragOver = useCallback((id) => (e) => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-    setDropIndex(prev => prev === idx ? prev : idx);
+    setDropId(id);
   }, []);
 
-  const handleDrop = useCallback((idx) => (e) => {
+  const handleDrop = (targetId) => (e) => {
     e.preventDefault();
-    const from = dragIndexRef.current;
-    setDropIndex(null);
-    dragIndexRef.current = null;
-    if (from == null || from === idx) return;
-    setLocalPhotos(prev => {
-      const base = (prev || photosRef.current).slice();
-      const [moved] = base.splice(from, 1);
-      const insertAt = from < idx ? idx - 1 : idx;
-      base.splice(insertAt, 0, moved);
-      return base;
-    });
-  }, []);
+    const from = draggedId.current;
+    setDropId(null);
+    draggedId.current = null;
+    const ids = orderedPhotos.map(photo => photo.id);
+    const source = ids.indexOf(from);
+    const target = ids.indexOf(targetId);
+    if (source < 0 || target < 0 || source === target) return;
+    ids.splice(source, 1);
+    ids.splice(target, 0, from);
+    const canonical = manualReversed ? ids.reverse() : ids;
+    setDraftOrder(canonical.every((id, i) => id === photos[i]?.id) ? null : canonical);
+    if (sortMutation.isError) sortMutation.reset();
+  };
 
   const handleDragEnd = useCallback(() => {
-    dragIndexRef.current = null;
-    setDropIndex(null);
+    draggedId.current = null;
+    setDropId(null);
   }, []);
 
   return (
@@ -362,16 +414,18 @@ export default function AlbumDetail() {
               </Button>
             </div>
           )}
-          <Button
-            size="sm"
-            variant="flat"
-            color={reversed ? 'primary' : 'default'}
-            isIconOnly
-            onPress={() => setReversed(v => !v)}
-            title="逆序"
-          >
-            <ArrowDownUp className="w-4 h-4" />
-          </Button>
+          {effectiveSortMode === 'date' ? (
+            <Button size="sm" variant="flat"
+              onPress={() => setDateDirection(value => value === 'desc' ? 'asc' : 'desc')}>
+              <ArrowDownUp className="w-4 h-4" /> {dateDirection === 'desc' ? 'Newest first' : 'Oldest first'}
+            </Button>
+          ) : (
+            <Button size="sm" variant="flat" isIconOnly color={manualReversed ? 'primary' : 'default'}
+              aria-label="Reverse manual order" title="Reverse manual order" aria-pressed={manualReversed}
+              onPress={() => setManualReversed(value => !value)}>
+              <ArrowDownUp className="w-4 h-4" />
+            </Button>
+          )}
           {effectiveSortMode === 'date' && (
             <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 p-0.5">
               <Button
@@ -399,10 +453,13 @@ export default function AlbumDetail() {
               <Button color="primary" size="sm" onPress={handleSaveOrder} isLoading={sortMutation.isPending}>
                 <Check className="w-4 h-4" /> Save order
               </Button>
-              <Button variant="flat" size="sm" onPress={handleCancelOrder}>
+              <Button variant="flat" size="sm" onPress={handleCancelOrder} isDisabled={sortMutation.isPending}>
                 <X className="w-4 h-4" /> Cancel
               </Button>
             </>
+          )}
+          {orderDirty && sortMutation.isError && (
+            <span role="alert" className="text-sm text-danger">Could not save order. {sortMutation.error.message}</span>
           )}
           <Button
             size="sm"
@@ -441,11 +498,13 @@ export default function AlbumDetail() {
 
       {album && (
         <div className="mb-6">
-          <h3 className="text-sm font-semibold text-zinc-600 dark:text-zinc-300 mb-3 flex items-center gap-2">
-            Sub-albums
-            {children.length > 0 && (
-              <span className="text-zinc-400 dark:text-zinc-500 font-normal">· {children.length}</span>
-            )}
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-600 dark:text-zinc-300">
+              Sub-albums
+              {children.length > 0 && (
+                <span className="text-zinc-400 dark:text-zinc-500 font-normal">· {children.length}</span>
+              )}
+            </h3>
             <Button
               size="sm"
               variant="flat"
@@ -454,11 +513,23 @@ export default function AlbumDetail() {
             >
               <Plus className="w-3.5 h-3.5" /> 新建子相册
             </Button>
-          </h3>
+            {children.length > 0 && (
+              <Button
+                size="sm"
+                variant="light"
+                className="h-6 px-2 text-xs"
+                aria-controls="sub-album-list"
+                aria-expanded={subAlbumsExpanded}
+                onPress={() => setSubAlbumsExpanded(expanded => !expanded)}
+              >
+                {subAlbumsExpanded ? '收起' : '展开'}
+              </Button>
+            )}
+          </div>
           {children.length > 0 && (
-            <div className="flex gap-4 overflow-x-auto pb-2">
+            <div id="sub-album-list" className={subAlbumsExpanded ? 'flex flex-wrap gap-4' : 'hidden'}>
               {children.map(child => (
-                <div key={child.id} className="w-40 shrink-0">
+                <div key={child.id} className="w-40 max-w-full min-w-0">
                   <AlbumCard album={child} onClick={() => navigate(`/albums/${child.id}`)} />
                 </div>
               ))}
@@ -501,47 +572,46 @@ export default function AlbumDetail() {
               {section.label}
               <span className="ml-1.5 text-zinc-400 dark:text-zinc-500 font-normal">· {section.photos.length}</span>
             </h3>,
-            <div key={`${section.key}-g`} className="photo-grid mb-6">
-              {section.photos.map((p, i) => (
-                <PhotoItem
-                  key={p.id}
-                  p={p}
-                  index={section.startIndex + i}
-                  viewMode="positive"
-                  onSelect={(idx) => setViewerIndex(idx)}
-                  onSetCover={handleSetCover}
-                  onDeletePhoto={!isAggregate ? handleRemovePhoto : undefined}
-                  onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
-                  onEditTags={(photo) => setEditingTagsPhoto(photo)}
-                  deleteLabel="Remove"
-                />
-              ))}
-            </div>,
+            <AdaptivePhotoGrid key={`${section.key}-g`} className="mb-6" photos={section.photos} gallerySize={orderedPhotos.length}
+              ref={grid => setGrid(section.key, section.photos, grid)} renderPhoto={(p, i) => (
+              <PhotoItem
+                key={p.id}
+                p={p}
+                index={section.startIndex + i}
+                viewMode="positive"
+                onSelect={openViewer}
+                thumbnailRef={node => setThumbnail(p.id, node)}
+                onSetCover={handleSetCover}
+                onDeletePhoto={!isAggregate ? handleRemovePhoto : undefined}
+                onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
+                onEditTags={(photo) => setEditingTagsPhoto(photo)}
+                deleteLabel="Remove"
+              />
+            )} />,
           ])}
         </div>
       ) : (
-        <div className="photo-grid">
-          {orderedPhotos.map((p, idx) => (
-            <PhotoItem
-              key={p.id}
-              p={p}
-              index={idx}
-              viewMode="positive"
-              onSelect={(i) => setViewerIndex(i)}
-              onSetCover={handleSetCover}
-              onDeletePhoto={!isAggregate ? handleRemovePhoto : undefined}
-              onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
-              onEditTags={(photo) => setEditingTagsPhoto(photo)}
-              deleteLabel="Remove"
-              draggable={dragEnabled}
-              onDragStart={dragEnabled ? handleDragStart(idx) : undefined}
-              onDragOver={dragEnabled ? handleDragOver(idx) : undefined}
-              onDrop={dragEnabled ? handleDrop(idx) : undefined}
-              onDragEnd={dragEnabled ? handleDragEnd : undefined}
-              dragOver={dragEnabled && dropIndex === idx}
-            />
-          ))}
-        </div>
+        <AdaptivePhotoGrid photos={orderedPhotos} ref={grid => setGrid('all', orderedPhotos, grid)} renderPhoto={(p, idx) => (
+          <PhotoItem
+            key={p.id}
+            p={p}
+            index={idx}
+            viewMode="positive"
+            onSelect={openViewer}
+            thumbnailRef={node => setThumbnail(p.id, node)}
+            onSetCover={handleSetCover}
+            onDeletePhoto={!isAggregate ? handleRemovePhoto : undefined}
+            onUpdatePhoto={(photoId, data) => updatePhotoMutation.mutate({ id: photoId, data })}
+            onEditTags={(photo) => setEditingTagsPhoto(photo)}
+            deleteLabel="Remove"
+            draggable={dragEnabled}
+            onDragStart={dragEnabled ? handleDragStart(p.id) : undefined}
+            onDragOver={dragEnabled ? handleDragOver(p.id) : undefined}
+            onDrop={dragEnabled ? handleDrop(p.id) : undefined}
+            onDragEnd={dragEnabled ? handleDragEnd : undefined}
+            dragOver={dragEnabled && dropId === p.id}
+          />
+        )} />
       )}
 
       {selectionMode && selection.size > 0 && (
@@ -589,12 +659,13 @@ export default function AlbumDetail() {
         onClose={() => setShowCreateSub(false)}
         onSaved={handleSaved}
       />
-      <AlbumAddPhotosModal
+      {showAdd && <AlbumAddPhotosModal
+        key={albumId}
         albumId={albumId}
         existingIds={existingIds}
-        isOpen={showAdd}
+        isOpen
         onClose={() => setShowAdd(false)}
-      />
+      />}
 
       {editingTagsPhoto && (
         <TagEditModal
@@ -612,8 +683,10 @@ export default function AlbumDetail() {
         />
       )}
 
-      {viewerIndex !== null && (
-        <ImageViewer images={orderedPhotos} index={viewerIndex} onClose={() => setViewerIndex(null)} />
+      {openedId !== null && (
+        <ImageViewer images={orderedPhotos} index={orderedPhotos.findIndex(photo => photo.id === openedId)} preserveIdentity onClose={closeViewer}
+          onPhotoDeleted={() => refreshPhotoVisibility(queryClient)}
+          onPhotoUpdate={change => { if (change?.rating === undefined) invalidateAlbumQueries(); }} />
       )}
     </div>
   );

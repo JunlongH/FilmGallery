@@ -123,7 +123,7 @@ export const prefetchManager = new DataPrefetchManager();
  *
  * 注意：每个 queryKey 都必须有对应的 useQuery 消费者——
  * films:      FilmLibrary / NewRollForm
- * equipment:  EquipmentManager（['equipment', tab]）
+ * equipment:  EquipmentManager（['equipment', tab, filter]）
  * tags:       App 侧边栏 / RollDetail / TagGallery
  */
 export function prefetchCommonData() {
@@ -138,7 +138,7 @@ export function prefetchCommonData() {
 
     // 相机列表
     prefetchManager.add({
-      queryKey: ['equipment', 'cameras'],
+      queryKey: ['equipment', 'cameras', 'all'],
       queryFn: () => getCameras({}),
       priority: 5,
       options: { staleTime: CACHE_STRATEGIES.STATIC.staleTime },
@@ -146,7 +146,7 @@ export function prefetchCommonData() {
 
     // 镜头列表
     prefetchManager.add({
-      queryKey: ['equipment', 'lenses'],
+      queryKey: ['equipment', 'lenses', 'all'],
       queryFn: () => getLenses({}),
       priority: 6,
       options: { staleTime: CACHE_STRATEGIES.STATIC.staleTime },

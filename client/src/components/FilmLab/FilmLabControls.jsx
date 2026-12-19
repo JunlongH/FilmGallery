@@ -526,6 +526,7 @@ export default function FilmLabControls({
   baseMode, setBaseMode,
   isPickingBase, setIsPickingBase,
   handleAutoBase,
+  showBasePickHint,
   // Density Levels (Log domain auto-levels)
   densityLevelsEnabled, setDensityLevelsEnabled,
   densityLevels, setDensityLevels,
@@ -577,14 +578,18 @@ export default function FilmLabControls({
   onApplyPreset,
   onDeletePreset,
   onApplyPresetToRoll,
-  handleDownload, handleSave, onClose,
+  handleDownload, handleSave, saveBusy, onClose,
   onHighQualityExport,
   highQualityBusy,
   onGpuExport,
   gpuBusy,
+  downloadBusy,
+  canDownloadTiff,
+  onFineRawPreviewChange, fineRawPreview, rawPreviewLoading,
   exportFormat,
   setExportFormat
 }) {
+  const publishing = saveBusy || highQualityBusy || gpuBusy;
   const [presetName, setPresetName] = React.useState('');
   // LUT 库选择器状态
   const [showLutSelector, setShowLutSelector] = React.useState(false);
@@ -603,6 +608,12 @@ export default function FilmLabControls({
   const handleApplyWrapper = (p) => {
     setPresetName(p.name); // Auto-fill name for easier updating
     onApplyPreset(p);
+  };
+
+  const changeBaseMode = mode => {
+    if (baseMode === mode || !setBaseMode) return;
+    pushToHistory();
+    setBaseMode(mode);
   };
 
   const cycleCompare = (mode) => {
@@ -651,6 +662,15 @@ export default function FilmLabControls({
       </div>
 
       {/* Row 2: Action Buttons */}
+      {onFineRawPreviewChange && (
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <label title="从全分辨率 RAW 生成编辑预览" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={fineRawPreview} onChange={e => onFineRawPreviewChange(e.target.checked)} />
+            精细 RAW 预览
+          </label>
+          {rawPreviewLoading && <span role="status">更新中…</span>}
+        </div>
+      )}
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
         {onFinishBatchParams ? (
            <button 
@@ -662,12 +682,12 @@ export default function FilmLabControls({
            </button>
         ) : (
           <>
-            <button className="iv-btn iv-btn-primary" onClick={handleSave} style={{ padding: '6px 12px', flex: '1 1 auto', minWidth: 60 }} title="保存处理结果到正片库（始终写入JPEG）">SAVE</button>
-            <button className="iv-btn" onClick={onHighQualityExport} disabled={highQualityBusy} style={{ padding: '6px 12px', background: highQualityBusy ? '#555' : '#444', borderColor: highQualityBusy ? '#666' : '#555', flex: '1 1 auto', minWidth: 80 }} title="服务器基于原始高位深扫描生成高质量正片">
+            <button className="iv-btn iv-btn-primary" onClick={handleSave} disabled={publishing} style={{ padding: '6px 12px', flex: '1 1 auto', minWidth: 60 }} title="保存处理结果到正片库（始终写入JPEG）">{saveBusy ? 'SAVING…' : 'SAVE'}</button>
+            <button className="iv-btn" onClick={onHighQualityExport} disabled={publishing} style={{ padding: '6px 12px', background: highQualityBusy ? '#555' : '#444', borderColor: highQualityBusy ? '#666' : '#555', flex: '1 1 auto', minWidth: 80 }} title="服务器基于原始高位深扫描生成高质量正片">
               {highQualityBusy ? 'EXPORTING…' : 'HQ EXPORT'}
             </button>
             {typeof window !== 'undefined' && window.__electron && (
-              <button className="iv-btn" onClick={onGpuExport} disabled={gpuBusy} style={{ padding: '6px 12px', flex: '1 1 auto', minWidth: 80 }} title="Electron+WebGL GPU 导出（离线工作窗口）">
+              <button className="iv-btn" onClick={onGpuExport} disabled={publishing} style={{ padding: '6px 12px', flex: '1 1 auto', minWidth: 80 }} title="Electron+WebGL GPU 导出（离线工作窗口）">
                 {gpuBusy ? 'GPU…' : 'GPU EXPORT'}
               </button>
             )}
@@ -682,15 +702,15 @@ export default function FilmLabControls({
             <span style={{ fontSize:11, fontWeight:600, color:'#aaa' }}>SAVE AS</span>
             <div style={{ display:'flex', gap:6, alignItems:'center' }}>
               <label style={{ fontSize:10, color:'#aaa' }}>Format</label>
-              <select value={exportFormat} onChange={(e)=>setExportFormat(e.target.value)} style={{ background:'#333', color:'#eee', border:'1px solid #444', fontSize:10, borderRadius:3, padding:'2px 4px' }}>
+              <select disabled={downloadBusy} value={exportFormat} onChange={(e)=>setExportFormat(e.target.value)} style={{ background:'#333', color:'#eee', border:'1px solid #444', fontSize:10, borderRadius:3, padding:'2px 4px' }}>
                 <option value="jpeg">JPEG</option>
-                <option value="tiff16">TIFF 16-bit</option>
-                <option value="both">Both</option>
+                <option value="tiff16" disabled={!canDownloadTiff}>TIFF 16-bit</option>
+                <option value="both" disabled={!canDownloadTiff}>JPEG + TIFF</option>
               </select>
-              <button className="iv-btn" onClick={handleDownload} style={{ padding: '4px 12px' }} title="下载当前处理结果（不写入正片库）">DOWNLOAD</button>
+              <button className="iv-btn" disabled={downloadBusy || (exportFormat !== 'jpeg' && !canDownloadTiff)} onClick={handleDownload} style={{ padding: '4px 12px' }} title="下载当前处理结果（不写入正片库）">{downloadBusy ? '下载中…' : 'DOWNLOAD'}</button>
             </div>
           </div>
-          <div style={{ fontSize:10, color:'#666', lineHeight:1.4 }}>“SAVE” 写入正片库（JPEG）。 “SAVE AS”/“DOWNLOAD” 为临时文件，可选择格式，不改变库。</div>
+          <div style={{ fontSize:10, color:'#666', lineHeight:1.4 }}>{canDownloadTiff ? '下载所选源的处理结果。' : '当前支持 JPEG 下载。16 位 TIFF 需要支持渲染的服务器。'}</div>
         </div>
       )}
       
@@ -770,7 +790,7 @@ export default function FilmLabControls({
             {/* Base Mode Selector */}
             <div style={{ display: 'flex', gap: 2 }}>
               <button
-                onClick={() => setBaseMode && setBaseMode('linear')}
+                onClick={() => changeBaseMode('linear')}
                 title="Linear: Traditional multiplicative gain correction"
                 style={{
                   padding: '2px 6px',
@@ -786,7 +806,7 @@ export default function FilmLabControls({
                 Linear
               </button>
               <button
-                onClick={() => setBaseMode && setBaseMode('log')}
+                onClick={() => changeBaseMode('log')}
                 title="Log: Physically accurate density-domain correction (Beer-Lambert law)"
                 style={{
                   padding: '2px 6px',
@@ -828,6 +848,11 @@ export default function FilmLabControls({
               AUTO DETECT
             </button>
           </div>
+          {showBasePickHint && (
+            <p role="status" style={{ fontSize: 11, margin: '6px 0' }}>
+              Couldn’t identify the film base. Use PICK (MANUAL) on a clear, unexposed area of film.
+            </p>
+          )}
 
           {/* Density Levels - Advanced Panel (Collapsible) */}
           {baseMode === 'log' && (
@@ -1169,7 +1194,12 @@ export default function FilmLabControls({
                 <div style={{ flex: 1, fontSize: 11, color: '#ddd', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.name}</div>
                 <button className="iv-btn" style={{ fontSize: 10, padding: '4px 6px' }} onClick={() => handleApplyWrapper(p)}>APPLY</button>
                 <button className="iv-btn" style={{ fontSize: 10, padding: '4px 6px' }} onClick={() => onApplyPresetToRoll(p)}>ROLL</button>
-                <button className="iv-btn iv-btn-danger" style={{ fontSize: 10, padding: '4px 6px' }} onClick={() => onDeletePreset(p.name)}>✕</button>
+                <button className="iv-btn iv-btn-danger" style={{ fontSize: 10, padding: '4px 6px' }} onClick={async () => {
+                  const entered = window.prompt(`输入预设名称“${p.name}”以确认删除`);
+                  if (entered !== p.name) return;
+                  const deleted = await onDeletePreset(p.name);
+                  if (!deleted) window.alert(`删除预设“${p.name}”失败，预设仍保留。`);
+                }}>✕</button>
               </div>
             ))}
           </div>

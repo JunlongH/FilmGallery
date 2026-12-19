@@ -37,7 +37,7 @@ export type RootStackParamList = {
   DigitalAlbumDetail: { id: number; title?: string };
   DigitalImport: { albumId?: number; albumTitle?: string } | undefined;
   // The Albums tab. Lives in RootTabParamList too; kept here so cross-stack
-  // navigation.navigate('Albums') (e.g. from BrowseSection in OverviewStack)
+  // navigation.navigate('Albums') from the Overview stack
   // typechecks, since the global RootParamList extends RootStackParamList.
   Albums: undefined;
 };

@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const crypto = require('node:crypto');
 const rateLimit = require('express-rate-limit');
 const { validatePassword } = require('../utils/auth-account');
 const { sessionCookie } = require('../utils/auth');
@@ -26,22 +27,32 @@ function isTrustedSetupRequest(req) {
   }
 }
 
-function createAuthSettingsRouter({ accountStore }) {
+function validSetupToken(req, token) {
+  const supplied = req.headers && req.headers['x-fg-setup-token'];
+  if (!token || typeof supplied !== 'string') return false;
+  const a = Buffer.from(token), b = Buffer.from(supplied);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function createAuthSettingsRouter({ accountStore, setupToken = process.env.FG_SETUP_TOKEN }) {
   if (!accountStore) throw new TypeError('accountStore is required');
   const router = express.Router();
   router.use((req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 
   router.get('/status', (req, res) => {
-    try { return res.json({ ok: true, configured: accountStore.isConfigured() }); }
+    try {
+      const configured = accountStore.isConfigured();
+      return res.json({ ok: true, configured, can_setup: !configured && isTrustedSetupRequest(req) && validSetupToken(req, setupToken) });
+    }
     catch (_) { return res.status(503).json({ ok: false, error: 'Authentication unavailable' }); }
   });
 
   router.post('/setup', (req, res) => {
-    if (!isTrustedSetupRequest(req)) return res.status(404).json({ ok: false, error: 'Not found' });
+    if (!isTrustedSetupRequest(req) || !validSetupToken(req, setupToken)) return res.status(404).json({ ok: false, error: 'Not found' });
     try {
       if (accountStore.isConfigured()) return res.status(404).json({ ok: false, error: 'Not found' });
       validatePassword(req.body && req.body.password);
-      accountStore.setPassword(req.body.password, req.body.username);
+      accountStore.createAccount(req.body.password, req.body.username);
       return res.status(201).json({ ok: true });
     } catch (error) {
       return res.status(400).json({ ok: false, error: error.message });
@@ -81,4 +92,4 @@ function createAuthSettingsRouter({ accountStore }) {
   return router;
 }
 
-module.exports = { createAuthSettingsRouter, isTrustedSetupRequest };
+module.exports = { createAuthSettingsRouter, isTrustedSetupRequest, validSetupToken };

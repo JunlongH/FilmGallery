@@ -1,3 +1,4 @@
+const { METADATA_COLUMNS, METADATA_JOINS, camera } = require('./photo-metadata-sql');
 // Prepared statements cache for SQLite3
 // Centralizes frequently-used queries for better performance and maintainability
 
@@ -28,7 +29,7 @@ const STATEMENTS = {
   // Photos
   'photos.getById': 'SELECT * FROM photos WHERE id = ?',
   'photos.getByIdWithPaths': 'SELECT id, roll_id, filename, original_rel_path, positive_rel_path, full_rel_path, negative_rel_path, thumb_rel_path, positive_thumb_rel_path, negative_thumb_rel_path FROM photos WHERE id = ?',
-  'photos.listByRoll': 'SELECT p.*, COALESCE(l.country_name, p.country) AS country_name, COALESCE(l.city_name, p.city) AS city_name, l.country_code, l.city_lat AS location_lat, l.city_lng AS location_lng FROM photos p LEFT JOIN locations l ON p.location_id = l.id WHERE p.roll_id = ? AND p.deleted_at IS NULL ORDER BY p.frame_number',
+  'photos.listByRoll': `SELECT p.*, ${METADATA_COLUMNS}, COALESCE(l.country_name, p.country) AS country_name, COALESCE(l.city_name, p.city) AS city_name, l.country_code, l.city_lat AS location_lat, l.city_lng AS location_lng FROM photos p LEFT JOIN rolls r ON r.id = p.roll_id ${METADATA_JOINS} LEFT JOIN locations l ON p.location_id = l.id WHERE p.roll_id = ? AND p.deleted_at IS NULL ORDER BY p.frame_number`,
   'photos.getByRollSimple': 'SELECT id, roll_id, source_type, frame_number, full_rel_path, thumb_rel_path, positive_rel_path, positive_thumb_rel_path FROM photos WHERE id = ?',
   'photos.updateRating': 'UPDATE photos SET rating = ? WHERE id = ?',
   'photos.delete': 'UPDATE photos SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?',
@@ -88,7 +89,7 @@ const STATEMENTS = {
       SELECT tree.ancestor_id, a.id FROM albums a JOIN tree ON a.parent_id = tree.album_id
     )
     SELECT a.*,
-           (SELECT thumb_rel_path FROM photos WHERE id = a.cover_photo_id) AS cover_thumb,
+           (SELECT thumb_rel_path FROM photos WHERE id = a.cover_photo_id AND deleted_at IS NULL) AS cover_thumb,
            COUNT(p.id) AS photo_count,
            COALESCE(t.total, 0) AS total_photo_count,
            MIN(p.date_taken) AS date_range_start,
@@ -113,12 +114,13 @@ const STATEMENTS = {
     WHERE a.id = ? AND a.deleted_at IS NULL`,
 
   'albums.photos': `
-    SELECT p.*, ap.sort_order AS album_sort_order, ap.added_at AS album_added_at,
+    SELECT p.*, ${METADATA_COLUMNS}, ap.sort_order AS album_sort_order, ap.added_at AS album_added_at,
            r.title AS roll_title,
            ds.label AS session_label, ds.session_date
     FROM album_photos ap
     JOIN photos p ON ap.photo_id = p.id
     LEFT JOIN rolls r ON p.roll_id = r.id
+    ${METADATA_JOINS}
     LEFT JOIN digital_sessions ds
       ON p.session_id = ds.id AND ds.deleted_at IS NULL
     WHERE ap.album_id = ? AND p.deleted_at IS NULL
@@ -126,14 +128,14 @@ const STATEMENTS = {
 
   // Photos (digital-aware)
   'photos.listDigital': `
-    SELECT p.*, ds.label AS session_label, ds.session_date,
-           c.brand || ' ' || c.model AS camera_name
+    SELECT p.*, ${METADATA_COLUMNS}, ds.label AS session_label, ds.session_date, ${camera.value} AS camera_name
     FROM photos p
     LEFT JOIN digital_sessions ds
       ON p.session_id = ds.id AND ds.deleted_at IS NULL
-    LEFT JOIN equip_cameras c ON p.camera_equip_id = c.id
+    LEFT JOIN rolls r ON r.id = p.roll_id
+    ${METADATA_JOINS}
     WHERE p.source_type = 'digital' AND p.deleted_at IS NULL
-    ORDER BY p.date_taken DESC NULLS LAST, p.id DESC`,
+    ORDER BY effective_date_taken DESC NULLS LAST, effective_time_taken DESC NULLS LAST, p.id DESC`,
 };
 
 /**
@@ -239,17 +241,13 @@ function runAsync(key, params = []) {
 /**
  * Finalize all prepared statements (call on shutdown)
  */
-function finalizeAll() {
-  console.log(`[STMT] Finalizing ${stmtCache.size} prepared statements...`);
-  for (const [key, stmt] of stmtCache) {
-    try {
-      stmt.finalize();
-    } catch (err) {
-      console.error(`[STMT] Error finalizing ${key}:`, err.message);
-    }
-  }
+async function finalizeAll() {
+  const statements = [...stmtCache.entries()];
   stmtCache.clear();
-  console.log('[STMT] ✅ All statements finalized');
+  await Promise.all(statements.map(([key, stmt]) => new Promise(resolve => {
+    try { stmt.finalize(err => { if (err) console.error(`[STMT] Error finalizing ${key}:`, err.message); resolve(); }); }
+    catch (err) { console.error(`[STMT] Error finalizing ${key}:`, err.message); resolve(); }
+  })));
 }
 
 /**
@@ -260,7 +258,7 @@ async function finalizeAllWithCheckpoint() {
   console.log('[STMT] Starting graceful shutdown...');
   
   // 1. Finalize all prepared statements first
-  finalizeAll();
+  await finalizeAll();
   
   // 2. Force WAL checkpoint to merge all changes into main DB
   // TRUNCATE mode: merge and remove WAL file

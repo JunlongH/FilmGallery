@@ -24,19 +24,20 @@ const COMPUTE_ROUTES = [
   '/api/filmlab/process',
   '/api/filmlab/preview',
   '/api/filmlab/export',
+  '/api/filmlab/render',
   '/api/raw/decode',
   '/api/raw/preview',
   '/api/batch-render',
   '/api/edge-detection/detect',
   '/api/edge-detection/auto-crop',
   '/api/digital-develop/preview',
-  '/api/digital-develop/export',
-  '/api/digital/import/preview'
+  '/api/digital-develop/save',
+  '/api/digital-develop/export'
 ];
 
 // 参数化 compute 路由（无法用前缀表达，前缀 /api/photos 属于 DATA 类）
 const COMPUTE_ROUTE_PATTERNS = [
-  /^\/api\/photos\/[^/]+\/render-positive$/
+  /^\/api\/photos\/[^/]+\/(?:render-positive|export-positive)\/?$/i
 ];
 
 // Data routes available in all modes
@@ -54,8 +55,10 @@ const DATA_ROUTES = [
   '/api/conflicts',
   '/api/health',
   '/api/discover',
+  '/api/export-storage',
   '/api/export-history',
-  '/api/import'
+  '/api/import',
+  '/api/digital/import'
 ];
 
 /**
@@ -79,7 +82,8 @@ function setDigitalAvailabilityProbe(fn) {
  * Get current server mode from environment
  */
 function getServerMode() {
-  const mode = (process.env.SERVER_MODE || 'standalone').toLowerCase();
+  const configured = typeof process !== 'undefined' && process.env ? process.env.SERVER_MODE : null;
+  const mode = (configured || 'standalone').toLowerCase();
   if (Object.values(SERVER_MODES).includes(mode)) {
     return mode;
   }
@@ -98,8 +102,9 @@ function isComputeEnabled() {
  * Check if a route requires compute capability
  */
 function isComputeRoute(path) {
-  return COMPUTE_ROUTES.some(route => path.startsWith(route)) ||
-         COMPUTE_ROUTE_PATTERNS.some(re => re.test(path));
+  const pathname = path.toLowerCase();
+  return COMPUTE_ROUTES.some(route => pathname === route || pathname.startsWith(route + '/')) ||
+         COMPUTE_ROUTE_PATTERNS.some(re => re.test(pathname));
 }
 
 /**
@@ -124,7 +129,8 @@ function getCapabilities() {
       data: true,
       compute: computeEnabled,
       storage: true,
-      digital
+      digital,
+      jpegImport: true
     },
     endpoints: {
       data: DATA_ROUTES,

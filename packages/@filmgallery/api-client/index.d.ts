@@ -51,7 +51,7 @@ export interface DigitalImportApi {
   }) => Promise<{ jobId: string }>;
   progress: (jobId: string) => Promise<{
     jobId: string;
-    status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+    status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
     total: number;
     done: number;
     failed: number;

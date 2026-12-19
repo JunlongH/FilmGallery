@@ -25,15 +25,18 @@ function createDefaultParams() {
 function sanitizeParams(raw) {
   const base = createDefaultParams();
   const merged = { ...base, ...(raw || {}) };
-  if (merged.temp == null && merged.temperature != null) merged.temp = merged.temperature;
+  if (raw?.temp == null && raw?.temperature != null) merged.temp = raw.temperature;
   delete merged.temperature;
   if (merged.crop == null || (merged.crop.x === 0 && merged.crop.y === 0 && merged.crop.w === 1 && merged.crop.h === 1)) {
     if (merged.cropRect && typeof merged.cropRect === 'object') merged.crop = merged.cropRect;
   }
   merged.crop = { ...base.crop, ...(merged.crop || {}) };
+  delete merged.cropRect;
   merged.curves = { ...DEFAULT_CURVES, ...(merged.curves || {}) };
-  merged.hslParams = { ...DEFAULT_HSL_PARAMS, ...(merged.hslParams || {}) };
-  const st = merged.splitToning || {};
+  merged.hslParams = { ...DEFAULT_HSL_PARAMS, ...(raw?.hslParams || raw?.hsl || {}) };
+  delete merged.hsl;
+  const st = raw?.splitToning || raw?.splitTone || {};
+  delete merged.splitTone;
   merged.splitToning = {
     highlights: { ...DEFAULT_SPLIT_TONE_PARAMS.highlights, ...(st.highlights || {}) },
     midtones: { ...DEFAULT_SPLIT_TONE_PARAMS.midtones, ...(st.midtones || {}) },
@@ -124,6 +127,11 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
   const paramsRef = useRef(params);
   const cropModeRef = useRef(false);
   const dragCleanupRef = useRef(null);
+  const editing = useRef(null);
+  const lifetime = useRef(null);
+  const original = useRef(null);
+  const [originalUrl, setOriginalUrl] = useState(null);
+  const [ready, setReady] = useState(false);
 
   // Cleanup debounce timer, object URL, in-flight request, and any active
   // crop-drag window listeners on unmount
@@ -135,21 +143,6 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
       if (dragCleanupRef.current) dragCleanupRef.current();
     };
   }, []);
-
-  // Load saved params on mount
-  useEffect(() => {
-    let cancelled = false;
-    getDevelopParams(photoId)
-      .then(data => {
-        if (!cancelled && data?.params) {
-          const next = sanitizeParams(data.params);
-          paramsRef.current = next;
-          setParams(next);
-        }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [photoId]);
 
   // Load digital presets on mount
   useEffect(() => {
@@ -172,16 +165,16 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
   // space; the crop is only baked into the render when crop mode is off.
   const triggerPreview = useCallback((newParams) => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
+    abortRef.current?.abort();
+    const gen = ++previewGenRef.current;
     setError(null);
     debounceRef.current = setTimeout(async () => {
-      if (abortRef.current) abortRef.current.abort();
       const controller = new AbortController();
       abortRef.current = controller;
-      const gen = ++previewGenRef.current;
       setLoading(true);
       try {
         const effective = cropModeRef.current ? { ...newParams, crop: null } : newParams;
-        const blob = await developPreview(photoId, effective, { signal: controller.signal });
+        const blob = await developPreview(photoId, effective, { context: editing.current, signal: controller.signal });
         if (gen !== previewGenRef.current) return;
         const url = URL.createObjectURL(blob);
         if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
@@ -197,6 +190,51 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
       }
     }, 300);
   }, [photoId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    setReady(false);
+    setOriginalUrl(null);
+    setPreviewUrl(imageUrl);
+    getDevelopParams(photoId, { signal: controller.signal }).then(context => {
+      if (controller.signal.aborted) return;
+      editing.current = context;
+      const next = sanitizeParams(context.params);
+      paramsRef.current = next;
+      setParams(next);
+      setReady(true);
+      triggerPreview(next);
+    }).catch(err => { if (!controller.signal.aborted) setError(err.message); });
+    return () => {
+      controller.abort();
+      editing.current = null;
+      ++previewGenRef.current;
+      clearTimeout(debounceRef.current);
+      abortRef.current?.abort();
+      if (original.current?.url) URL.revokeObjectURL(original.current.url);
+      original.current = null;
+    };
+  }, [photoId, imageUrl, triggerPreview]);
+
+  function compareOriginal() {
+    if (!editing.current) return;
+    setShowOriginal(true);
+    if (original.current) return;
+    const entry = {};
+    original.current = entry;
+    const signal = lifetime.current.signal;
+    developPreview(photoId, {}, { context: editing.current, signal }).then(blob => {
+      if (signal.aborted) return;
+      entry.url = URL.createObjectURL(blob);
+      setOriginalUrl(entry.url);
+    }).catch(err => {
+      if (signal.aborted) return;
+      original.current = null;
+      setError(err.message);
+      setShowOriginal(false);
+    });
+  }
 
   const updateParam = useCallback((key, value) => {
     const nextVal = typeof value === 'function' ? value(paramsRef.current[key]) : value;
@@ -373,7 +411,7 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
     setSaving(true);
     setError(null);
     try {
-      await developSave(photoId, paramsRef.current);
+      await developSave(photoId, paramsRef.current, { context: editing.current, signal: lifetime.current.signal });
       onSaved?.();
       onClose?.();
     } catch (err) {
@@ -388,7 +426,7 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
     setExporting(true);
     setError(null);
     try {
-      const blob = await developExport(photoId, paramsRef.current);
+      const blob = await developExport(photoId, paramsRef.current, { context: editing.current, signal: lifetime.current.signal });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -438,7 +476,7 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
   }
 
   const crop = params.crop;
-  const displayUrl = showOriginal ? imageUrl : previewUrl;
+  const displayUrl = showOriginal && originalUrl ? originalUrl : previewUrl;
 
   const handlePos = (h) => {
     const [left, top] = HANDLE_POS[h];
@@ -456,9 +494,9 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
           className="max-w-full max-h-full object-contain select-none"
           draggable={false}
           onLoad={updateImgRect}
-          onMouseDown={() => { if (!cropModeRef.current) setShowOriginal(true); }}
+          onMouseDown={() => { if (!cropModeRef.current) compareOriginal(); }}
         />
-        {loading && (
+        {(loading || (showOriginal && !originalUrl)) && (
           <div className="absolute top-4 right-4 px-3 py-1.5 rounded-lg bg-black/60 text-sm">
             Rendering…
           </div>
@@ -466,7 +504,7 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
         {/* Press-and-hold compare button */}
         <button
           title="Hold to compare"
-          onMouseDown={() => setShowOriginal(true)}
+          onMouseDown={compareOriginal}
           onMouseUp={() => setShowOriginal(false)}
           onMouseLeave={() => setShowOriginal(false)}
           className={`absolute top-4 left-4 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm ${showOriginal ? 'bg-primary text-white' : 'bg-black/60 text-zinc-300 hover:bg-black/80'}`}
@@ -525,6 +563,7 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
           </div>
         )}
 
+        <fieldset disabled={!ready || saving || exporting} className="flex min-h-0 flex-1 flex-col">
         {/* Presets */}
         <div className="flex items-center gap-2 px-4 pt-3">
           <select
@@ -693,6 +732,7 @@ export default function DigitalDevelop({ photoId, imageUrl, onClose, onSaved }) 
             <Save className="w-4 h-4" /> Save
           </Button>
         </div>
+        </fieldset>
       </div>
 
       {showLutSelector && (

@@ -31,26 +31,16 @@ jest.mock('@react-navigation/native', () => ({
 
 jest.mock('../src/api/client', () => ({
   api: { http: { get: jest.fn() } },
+  subscribeAuthChanges: () => () => {},
+  getAuthRevision: () => 0,
+  getAuthToken: () => null,
   subscribeApiErrors: () => () => {},
 }));
 
-// W5: LibraryScreen now calls getFilmItems() to resolve the active "loaded"
-// film before navigating to ShotLog. Mock it per-test via jest.fn().
 jest.mock('../src/api/filmItems', () => ({
   getFilmItems: jest.fn(),
+  getFilms: jest.fn(),
 }));
-
-// QuickMeterSheet is rendered inline by LibraryScreen (for the multi-loaded
-// case). Stub it to a lightweight component that exposes a testID reflecting
-// the `visible` prop so tests can assert the picker opens.
-jest.mock('../src/components/metering/QuickMeterSheet', () => {
-  const R = require('react');
-  const { View: V } = require('react-native');
-  return function FakeQuickMeterSheet(props: any) {
-    if (!props.visible) return null;
-    return R.createElement(V, { testID: 'quick-meter-sheet' });
-  };
-});
 
 jest.mock('../src/components/CachedImage', () => {
   const R = require('react');
@@ -82,7 +72,12 @@ jest.mock('lucide-react-native', () => {
 import LibraryScreen from '../src/screens/library/LibraryScreen';
 import { ApiContext } from '../src/context/ApiContext';
 import { AppModeProvider, useAppMode } from '../src/context/AppModeContext';
-import { getFilmItems } from '../src/api/filmItems';
+import { getFilmItems, getFilms } from '../src/api/filmItems';
+import QuickMeterSheet from '../src/components/metering/QuickMeterSheet';
+import { FlatList, TouchableOpacity } from 'react-native';
+import { Button } from 'react-native-paper';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { t } from '../src/i18n';
 
 const BASE = 'http://test.local';
 
@@ -154,8 +149,7 @@ beforeEach(async () => {
   mockNavigate.mockReset();
   modeSetter = null;
   (getFilmItems as jest.Mock).mockReset();
-  // Suppress the Alert popup in tests by default; individual tests override.
-  jest.spyOn(require('react-native').Alert, 'alert').mockImplementation(() => {});
+  (getFilms as jest.Mock).mockReset().mockResolvedValue([]);
   // AppModeProvider reads `library_mode@<baseUrl>` from AsyncStorage on mount.
   // The jest mock is an in-memory store that persists across tests, so a
   // 'digital' written by an earlier mode-switch test would leak in and start
@@ -177,7 +171,7 @@ afterEach(() => {
 });
 
 describe('LibraryScreen / "More" tab (N5)', () => {
-  test('film mode renders 7 entries with localized labels', async () => {
+  test('film mode renders localized entries and opens the scanned negative library', async () => {
     let r: any;
     await act(async () => {
       r = renderLibrary();
@@ -188,7 +182,11 @@ describe('LibraryScreen / "More" tab (N5)', () => {
     // Default locale in tests is zh.
     const expected = [
       '收藏',
-      '合集',
+      t('library.allNegatives'),
+      t('library.collections'),
+      t('library.browse'),
+      t('library.shooting'),
+      t('library.resources'),
       '统计',
       '胶卷目录',
       '器材',
@@ -198,6 +196,8 @@ describe('LibraryScreen / "More" tab (N5)', () => {
     for (const label of expected) {
       expect(texts.some((s) => s === label)).toBe(true);
     }
+    act(() => pressEntry(r, 'entry-negatives'));
+    expect(mockNavigate).toHaveBeenCalledWith('Negatives', undefined);
     // Sanity: digital-only labels must NOT render in film mode.
     expect(texts.some((s) => s === '地图')).toBe(false);
   });
@@ -254,105 +254,118 @@ describe('LibraryScreen / "More" tab (N5)', () => {
     expect(mockNavigate).toHaveBeenCalledWith('Map', undefined);
   });
 
-  // W5: LibraryScreen ShotLog entry must not navigate to ShotLog without an
-  // itemId. It first resolves the loaded film inventory:
-  //   0 items → Alert + no nav
-  //   1 item  → navigate to ShotLog with that itemId
-  //   many    → open QuickMeterSheet (reused as "pick loaded roll" picker)
-  describe('ShotLog entry (W5)', () => {
-    test('0 loaded films → Alert, no navigation', async () => {
-      let r: any;
-      await act(async () => {
-        r = renderLibrary();
-      });
-      await settle();
+  test('recently deleted is discoverable with the active mode filter', async () => {
+    let r: any;
+    await act(async () => { r = renderLibrary(); });
+    await settle();
+    expect(allText(r)).toContain('最近删除');
+    act(() => pressEntry(r, 'entry-recentlyDeleted'));
+    expect(mockNavigate).toHaveBeenCalledWith('RecentlyDeleted', { mode: 'film' });
 
+    mockNavigate.mockReset();
+    await act(async () => { modeSetter!('digital'); });
+    await settle();
+    act(() => pressEntry(r, 'entry-recentlyDeleted'));
+    expect(mockNavigate).toHaveBeenCalledWith('RecentlyDeleted', { mode: 'digital' });
+  });
+
+  describe('Shot log and meter entry', () => {
+    async function openLibraryLog() {
+      let screen: any;
+      await act(async () => { screen = renderLibrary(); });
+      await act(async () => { pressEntry(screen, 'entry-shotlog'); });
+      return screen;
+    }
+
+    test('empty inventory explains how to load a roll and opens the Inventory tab screen', async () => {
       (getFilmItems as jest.Mock).mockResolvedValue({ items: [] });
-
-      await act(async () => {
-        pressEntry(r, 'entry-shotlog');
-        // Flush the async openShotLog() promise.
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
-      expect(getFilmItems).toHaveBeenCalledWith({ status: 'loaded', limit: 50 });
-      expect(require('react-native').Alert.alert).toHaveBeenCalled();
-      expect(mockNavigate).not.toHaveBeenCalled();
-      // Picker must not open when there's nothing to pick from.
-      expect(r.root.findAllByProps({ testID: 'quick-meter-sheet' })).toHaveLength(0);
+      const screen = await openLibraryLog();
+      expect(allText(screen)).toContain(t('shot.noLoaded'));
+      const manage = screen.root.findAllByType(TouchableOpacity).find((node: any) =>
+        node.findAllByType('Text').some((label: any) => label.props.children === t('common.manageInventory')));
+      await act(async () => { manage.props.onPress(); });
+      expect(mockNavigate).toHaveBeenCalledWith('Library', { screen: 'Inventory' });
     });
 
-    test('exactly 1 loaded film → navigates directly with itemId', async () => {
-      let r: any;
-      await act(async () => {
-        r = renderLibrary();
-      });
-      await settle();
-
-      (getFilmItems as jest.Mock).mockResolvedValue({
-        items: [{ id: 42, film_name: 'Portra 400' }],
-      });
-
-      await act(async () => {
-        pressEntry(r, 'entry-shotlog');
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
+    test('one loaded roll goes straight to its log, including older servers returning an array', async () => {
+      (getFilmItems as jest.Mock).mockResolvedValue([{ id: 42, film_name: 'Portra 400' }]);
+      await openLibraryLog();
       expect(mockNavigate).toHaveBeenCalledTimes(1);
-      expect(mockNavigate).toHaveBeenCalledWith('ShotLog', {
-        itemId: 42,
-        filmName: 'Portra 400',
-      });
-      // Picker not needed in the 1-item case.
-      expect(r.root.findAllByProps({ testID: 'quick-meter-sheet' })).toHaveLength(0);
+      expect(mockNavigate).toHaveBeenCalledWith('ShotLog', { itemId: 42, filmName: 'Portra 400' });
+      expect(getFilms).not.toHaveBeenCalled();
     });
 
-    test('multiple loaded films → opens QuickMeterSheet picker', async () => {
-      let r: any;
-      await act(async () => {
-        r = renderLibrary();
-      });
-      await settle();
-
-      (getFilmItems as jest.Mock).mockResolvedValue({
-        items: [
-          { id: 1, film_name: 'Portra 400' },
-          { id: 2, film_name: 'Ektar 100' },
-        ],
-      });
-
-      await act(async () => {
-        pressEntry(r, 'entry-shotlog');
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
-      // Should NOT navigate on its own — the picker takes over.
-      expect(mockNavigate).not.toHaveBeenCalled();
-      // Picker sheet must be mounted now (visible=true).
-      expect(r.root.findAllByProps({ testID: 'quick-meter-sheet' }).length).toBeGreaterThan(0);
+    test('multiple rolls use one inventory request and show the previously selected loaded roll first', async () => {
+      await AsyncStorage.setItem(`lastLoadedRoll@${BASE}`, '2');
+      (getFilmItems as jest.Mock).mockResolvedValue({ items: [
+        { id: 1, film_name: 'Portra', film_id: 4, iso: 400 },
+        { id: 2, film_name: 'Ektar', film_id: 5, iso: 100, loaded_camera: 'FM2' },
+      ] });
+      const screen = await openLibraryLog();
+      const list = screen.root.findByType(FlatList);
+      expect(list.props.data.map((item: any) => item.id)).toEqual([2, 1]);
+      expect(allText(screen)).toContain(t('shot.pickLoadedRoll'));
+      expect(getFilmItems).toHaveBeenCalledTimes(1);
+      expect(getFilms).not.toHaveBeenCalled();
+      const row = list.props.renderItem({ item: list.props.data[1] });
+      await act(async () => { row.props.onPress(); row.props.onPress(); });
+      expect(mockNavigate).toHaveBeenCalledTimes(1);
+      expect(mockNavigate).toHaveBeenCalledWith('ShotLog', { itemId: 1, filmName: 'Portra' });
+      expect(await AsyncStorage.getItem(`lastLoadedRoll@${BASE}`)).toBe('1');
     });
 
-    test('getFilmItems rejects → Alert + no navigation', async () => {
-      let r: any;
-      await act(async () => {
-        r = renderLibrary();
-      });
-      await settle();
+    test('a failed inventory request can be retried inside the picker', async () => {
+      (getFilmItems as jest.Mock).mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce({ items: [{ id: 7, film_type: 'Tri-X' }] });
+      const screen = await openLibraryLog();
+      expect(allText(screen)).toContain(t('shot.loadedRollsFailed'));
+      expect(allText(screen)).not.toContain(t('shot.noLoaded'));
+      const retry = screen.root.findByType(Button);
+      await act(async () => { retry.props.onPress(); });
+      expect(mockNavigate).toHaveBeenCalledWith('ShotLog', { itemId: 7, filmName: 'Tri-X' });
+    });
 
-      (getFilmItems as jest.Mock).mockRejectedValue(new Error('network'));
+    test('a roll on a later inventory page remains selectable', async () => {
+      const rolls = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, film_name: 'Gold' }));
+      (getFilmItems as jest.Mock).mockResolvedValueOnce({ items: rolls })
+        .mockResolvedValueOnce({ items: [{ id: 51, film_name: 'HP5' }] });
+      const screen = await openLibraryLog();
+      expect(getFilmItems).toHaveBeenNthCalledWith(2, { status: 'loaded', limit: 50, offset: 50 });
+      const list = screen.root.findByType(FlatList);
+      await act(async () => { list.props.renderItem({ item: list.props.data[50] }).props.onPress(); });
+      expect(mockNavigate).toHaveBeenCalledWith('ShotLog', { itemId: 51, filmName: 'HP5' });
+    });
 
-      await act(async () => {
-        pressEntry(r, 'entry-shotlog');
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+    test('catalog failure leaves loaded rolls selectable and does not assume ISO 400', async () => {
+      (getFilmItems as jest.Mock).mockResolvedValue({ items: [{ id: 1, film_id: 8 }, { id: 2, film_name: 'Gold' }] });
+      (getFilms as jest.Mock).mockRejectedValue(new Error('no catalog'));
+      const screen = await openLibraryLog();
+      const list = screen.root.findByType(FlatList);
+      expect(allText(screen)).not.toContain(t('shot.loadedRollsFailed'));
+      expect(list.props.data).toHaveLength(2);
+      expect(screen.root.findAllByType('Text').some((node: any) =>
+        Array.isArray(node.props.children) && node.props.children.includes('ISO '))).toBe(false);
+      await act(async () => { list.props.renderItem({ item: list.props.data[0] }).props.onPress(); });
+      expect(mockNavigate).toHaveBeenCalledWith('ShotLog', { itemId: 1, filmName: t('home.rollFallback', { id: 1 }) });
+    });
 
-      expect(require('react-native').Alert.alert).toHaveBeenCalled();
-      expect(mockNavigate).not.toHaveBeenCalled();
+    test('quick meter opens metering for a single roll and ignores late responses from a previous server', async () => {
+      let resolveOld: (items: any) => void = () => {};
+      (getFilmItems as jest.Mock)
+        .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+        .mockResolvedValueOnce({ items: [{ id: 3, film_name: 'Pan F' }] });
+      const onClose = jest.fn();
+      const sheet = (baseUrl: string) => <ApiContext.Provider value={{ baseUrl } as any}>
+        <PaperProvider><QuickMeterSheet visible onClose={onClose} /></PaperProvider>
+      </ApiContext.Provider>;
+      let screen: any;
+      await act(async () => { screen = TestRenderer.create(sheet('http://old')); });
+      lastRenderer = screen;
+      await act(async () => { screen.update(sheet('http://new')); });
+      await act(async () => { resolveOld({ items: [{ id: 99 }] }); });
+      expect(mockNavigate).toHaveBeenCalledTimes(1);
+      expect(mockNavigate).toHaveBeenCalledWith('ShotLog', { itemId: 3, filmName: 'Pan F', autoOpenShotMode: true });
+      expect(onClose).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -11,7 +11,7 @@
  *   const rolls = await api.rolls.list();
  *
  * Resilience:
- *   - `retry`: re-attempt the SAME url on network errors (watch-style).
+ *   - `retry`: re-attempt reads on the same URL after network errors.
  *   - `failover`: on network error, toggle to `backupUrl` for one attempt and
  *     KEEP using it (sticky) until setBaseUrl() resets it (mobile-style).
  *   HTTP status errors (4xx/5xx) are never retried — only transport failures.
@@ -197,6 +197,8 @@ function createHttpHelpers({ getBaseUrl, setBaseUrl, primaryBaseUrl, backupUrl, 
    * thrown immediately without retry.
    */
   async function request(path, init) {
+    const base = getBaseUrl();
+    const canRetry = init.method === 'GET';
     const maxRetries = (retry && retry.maxRetries) || 0;
     const delayMs = (retry && retry.delayMs) || 1000;
     const backoff = (retry && retry.backoff) === 'fixed' ? 'fixed' : 'linear';
@@ -204,10 +206,10 @@ function createHttpHelpers({ getBaseUrl, setBaseUrl, primaryBaseUrl, backupUrl, 
     let lastErr;
     for (let attemptIdx = 0; attemptIdx <= maxRetries; attemptIdx++) {
       try {
-        return await attempt(getBaseUrl() + path, init);
+        return await attempt(base + path, init);
       } catch (err) {
         lastErr = err;
-        if (!isNetworkError(err)) return handleError(err);
+        if (!canRetry || !isNetworkError(err)) return handleError(err);
         if (attemptIdx < maxRetries) {
           const factor = backoff === 'linear' ? (attemptIdx + 1) : 1;
           if (delayMs > 0) await sleep(delayMs * factor);
@@ -217,11 +219,12 @@ function createHttpHelpers({ getBaseUrl, setBaseUrl, primaryBaseUrl, backupUrl, 
 
     // Failover: toggle to the alternate base, single attempt (sticky).
     if (failover) {
-      const other = getBaseUrl() === primaryBaseUrl ? backupUrl : primaryBaseUrl;
-      if (other && other !== getBaseUrl()) {
-        setBaseUrl(other);
+      const other = base === primaryBaseUrl ? backupUrl : primaryBaseUrl;
+      if (other && other !== base && getBaseUrl() === base) {
         try {
-          return await attempt(getBaseUrl() + path, init);
+          const result = await attempt(other + path, init);
+          if (getBaseUrl() === base) setBaseUrl(other);
+          return result;
         } catch (err) {
           lastErr = err;
           if (!isNetworkError(err)) return handleError(err);

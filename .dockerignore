@@ -6,11 +6,19 @@
 # Dependencies (will be installed in container)
 node_modules
 **/node_modules
+.toolchain
+.toolset-*
+.opencode
+.npm-cache*
+.gradle-cache
+.tmp-*
 
 # Build outputs
 dist_v9
 dist_v9_client
 build
+**/build
+packages/@filmgallery/libraw-native/bin
 electron-gpu
 
 # Client (frontend is served separately or pre-built)
@@ -20,6 +28,20 @@ client
 uploads
 **/uploads
 data
+server/data
+**/.env
+**/.env.*
+**/.ai-key
+**/*.db.pre-migration
+**/*.db.backup-*
+**/auth-account.json
+**/auth-sessions.json
+**/*.pem
+**/*.key
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
 *.db
 *.db-journal
 *.db-shm

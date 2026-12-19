@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchQuery, getQueryData, getQueryError, subscribeQuery } from '../api/queryCache';
+import { fetchQuery, getQueryData, getQueryError, getQueryGeneration, subscribeQuery } from '../api/queryCache';
 
 export interface UseApiQueryResult<T> {
   data: T | undefined;
   error: string | undefined;
+  refreshError: string | undefined;
   loading: boolean;
   refreshing: boolean;
   refresh: () => void;
@@ -49,6 +50,7 @@ export function useApiQuery<T>(
 
   const data = key ? getQueryData<T>(key) : undefined;
   const error = key ? getQueryError(key) : undefined;
+  const generation = key ? getQueryGeneration(key) : 0;
 
   // Refetch when data is missing without an error — covers the post-invalidation
   // case where invalidateQueries() wiped the cached entry. fetchQuery dedupes
@@ -66,7 +68,7 @@ export function useApiQuery<T>(
     return () => {
       cancelled = true;
     };
-  }, [key, data, error, ttl]);
+  }, [key, data, error, ttl, generation]);
 
   const refresh = useCallback(() => {
     if (!key) return;
@@ -79,6 +81,7 @@ export function useApiQuery<T>(
   return {
     data,
     error: data === undefined ? error : undefined,
+    refreshError: data !== undefined ? error : undefined,
     loading: data === undefined && !error,
     refreshing,
     refresh,

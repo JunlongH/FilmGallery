@@ -12,6 +12,10 @@ const path = require('path');
 const fs = require('fs');
 const { 
   batchDownload, 
+  hashFile,
+  validateCheckpoint,
+  removeCompletedStage,
+  removeBuildingStage,
   prepareDownload, 
   cleanupTempFile, 
   getAvailableCount,
@@ -19,8 +23,9 @@ const {
   NAMING_PATTERNS 
 } = require('../services/download-service');
 const { uploadsDir } = require('../config/paths');
-const { isPathAllowed } = require('../utils/path-security');
+const { isPathAllowed, isPathConfined } = require('../utils/path-security');
 const exportHistory = require('../services/export-history-service');
+const jobStore = require('../services/batch-job-store');
 
 // ============================================================================
 // 任务管理
@@ -42,10 +47,15 @@ function createJobId() {
 async function getPhotoIdsByScope(rollId, scope, photoIds = []) {
   return new Promise((resolve, reject) => {
     if (scope === 'selected') {
-      return resolve(photoIds || []);
+      if (!Array.isArray(photoIds) || photoIds.length === 0) return resolve([]);
+      const placeholders = photoIds.map(() => '?').join(',');
+      return db.all(`SELECT id FROM photos WHERE roll_id = ? AND deleted_at IS NULL AND id IN (${placeholders})`, [rollId, ...photoIds], (err, rows) => {
+        if (err) reject(err);
+        else resolve((rows || []).map(row => row.id));
+      });
     }
     
-    const sql = 'SELECT id FROM photos WHERE roll_id = ?';
+    const sql = 'SELECT id FROM photos WHERE roll_id = ? AND deleted_at IS NULL';
     db.all(sql, [rollId], (err, rows) => {
       if (err) reject(err);
       else resolve((rows || []).map(r => r.id));
@@ -69,6 +79,7 @@ router.post('/', async (req, res, next) => {
       photoIds, 
       type = 'positive',
       outputDir,
+      exclusive = false,
       exif = { enabled: false },
       namingPattern = NAMING_PATTERNS.FILENAME
     } = req.body;
@@ -104,6 +115,7 @@ router.post('/', async (req, res, next) => {
       rollId,
       photoIds: ids,
       outputDir,
+      exclusive,
       exif,
       namingPattern,
       status: 'processing',
@@ -118,10 +130,13 @@ router.post('/', async (req, res, next) => {
       createdAt: new Date().toISOString()
     };
     
+    job.items = {};
+    job.checkpoints = {};
+    await jobStore.save('download', job);
     activeDownloadJobs.set(jobId, job);
     
     // 记录到历史
-    exportHistory.recordJob({
+    await exportHistory.recordJob({
       jobId,
       jobType: 'download',
       rollId,
@@ -131,13 +146,8 @@ router.post('/', async (req, res, next) => {
     });
     
     // 异步执行下载
-    executeDownloadJob(job).catch(e => {
-      console.error('[BatchDownload] Job execution error:', e);
-      const j = activeDownloadJobs.get(jobId);
-      if (j) j.status = 'failed';
-      exportHistory.failJob(jobId, e.message);
-    });
-    
+    startJob(job);
+
     res.json({
       jobId,
       totalPhotos: ids.length,
@@ -152,6 +162,99 @@ router.post('/', async (req, res, next) => {
   }
 });
 
+function updateCounts(job) {
+  const items = Object.values(job.items || {});
+  job.results = items.filter(item => item.file).map(item => item.file);
+  job.errors = items.filter(item => item.error);
+  job.completed = job.results.length;
+  job.skipped = items.filter(item => item.skipped).length;
+  job.failed = job.errors.length - job.skipped;
+}
+
+const runningJobs = new Set();
+function startJob(job) {
+  if (runningJobs.has(job.id)) return;
+  runningJobs.add(job.id);
+  executeDownloadJob(job).catch(async e => {
+    console.error('[BatchDownload] Job execution error:', e);
+    if (e.checkpointFailure) {
+      job.status = 'failed';
+      job.errors.push({ error: `无法保存任务进度：${e.message}；重启后可恢复` });
+      return;
+    }
+    job.status = 'failed';
+    job.errors.push({ error: e.message });
+    try { await jobStore.save('download', job); activeDownloadJobs.delete(job.id); await exportHistory.failJob(job.id, e.message); }
+    catch (err) { console.error('[BatchDownload] Failed to save job failure:', err); }
+  }).finally(() => runningJobs.delete(job.id));
+}
+
+let recovery;
+function recoverJobs() {
+  if (recovery) return recovery;
+  recovery = jobStore.load('download', { statuses: ['processing', 'cancelling'] }).then(async jobs => {
+  for (const job of jobs) {
+    if (runningJobs.has(job.id)) continue;
+    job.items ||= {}; job.checkpoints ||= {};
+    activeDownloadJobs.set(job.id, job);
+    if (isPathAllowed(job.outputDir)) {
+      for (const [photoId, checkpoint] of Object.entries(job.checkpoints)) {
+        const item = job.items[photoId];
+        if (!item?.file) continue;
+        removeCompletedStage(job.outputDir, job.id, photoId, checkpoint, item.file);
+        if (!fs.existsSync(checkpoint.stagePath)) delete job.checkpoints[photoId];
+      }
+      await jobStore.save('download', job);
+    }
+    if (!isPathAllowed(job.outputDir)) {
+      job.status = 'failed';
+      job.errors.push({ error: '下载目录不再允许访问' });
+      await jobStore.save('download', job);
+    } else if (job.status === 'processing') startJob(job);
+    else if (job.status === 'cancelling') {
+      const completedStages = [];
+      for (const [photoId, checkpoint] of Object.entries(job.checkpoints)) {
+        try {
+          validateCheckpoint(job.outputDir, job.id, photoId, checkpoint);
+          if (checkpoint.phase === 'building') { removeBuildingStage(job.outputDir, job.id, photoId, checkpoint); continue; }
+          const output = fs.statSync(checkpoint.outputPath);
+          let delivered = false;
+          if (checkpoint.mode === 'reservation' && !fs.existsSync(checkpoint.stagePath)) {
+            delivered = await hashFile(checkpoint.outputPath) === checkpoint.digest;
+          } else {
+            const stage = fs.statSync(checkpoint.stagePath);
+            delivered = !!(stage.ino && output.ino && stage.dev === output.dev && stage.ino === output.ino);
+          }
+          if (delivered) {
+            job.items[photoId] = { photoId: Number(photoId), file: checkpoint.outputPath };
+            completedStages.push([photoId, checkpoint]);
+          }
+        } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
+      updateCounts(job);
+      await jobStore.save('download', job);
+      for (const [photoId, checkpoint] of completedStages) {
+        removeCompletedStage(job.outputDir, job.id, photoId, checkpoint, checkpoint.outputPath);
+        if (!fs.existsSync(checkpoint.stagePath)) delete job.checkpoints[photoId];
+      }
+      job.status = 'cancelled';
+      await jobStore.save('download', job);
+      activeDownloadJobs.delete(job.id);
+    }
+  }
+  }).catch(err => { recovery = null; throw err; });
+  return recovery;
+}
+router.use((req, res, next) => {
+  if (req.path === '/availability' || req.path.startsWith('/single/')) return next();
+  recoverJobs().then(() => next(), next);
+});
+router.param('jobId', (req, res, next, id) => {
+  if (activeDownloadJobs.has(id)) return next();
+  jobStore.get('download', id).then(job => { req.storedJob = job; next(); }, next);
+});
+router.recoverJobs = recoverJobs;
+
 /**
  * 执行批量下载任务
  */
@@ -164,40 +267,76 @@ async function executeDownloadJob(job) {
     description: job.exif.description !== false
   } : {};
   
+  const remaining = job.photoIds.filter(id => !job.items?.[id]);
   const result = await batchDownload(
-    job.photoIds,
+    remaining,
     job.downloadType,
     job.outputDir,
     {
       writeExif: job.exif?.enabled || false,
       exifOptions,
       namingPattern: job.namingPattern,
-      onProgress: (current, total, photo) => {
+      exclusive: job.exclusive,
+      shouldCancel: () => job.status === 'cancelling',
+      jobId: job.id,
+      checkpoint: {
+        get: id => job.checkpoints[id],
+        set: async (id, value) => {
+          job.checkpoints[id] = value;
+          try {
+            await jobStore.checkpoint('download', job, { set: { checkpoints: { [id]: value } } });
+          } catch (e) { e.checkpointFailure = true; throw e; }
+        }
+      },
+      onItem: async item => {
+        job.items[item.photoId] = item;
+        if (!item.file) delete job.checkpoints[item.photoId];
+        if (item.file) { job.results.push(item.file); job.completed++; }
+        if (item.error) { job.errors.push(item); job.failed++; }
+        if (item.skipped) { job.skipped++; job.failed--; }
+        const append = {};
+        if (item.file) append.results = [item.file];
+        if (item.error) append.errors = [item];
+        try {
+          await jobStore.checkpoint('download', job, {
+            set: { items: { [item.photoId]: item } },
+            ...(item.file ? {} : { remove: { checkpoints: [item.photoId] } }),
+            append,
+          });
+        } catch (e) { e.checkpointFailure = true; throw e; }
+      },
+      onCleanup: async photoId => {
+        delete job.checkpoints[photoId];
+        try { await jobStore.checkpoint('download', job, { remove: { checkpoints: [photoId] } }); }
+        catch (e) { e.checkpointFailure = true; throw e; }
+      },
+      onProgress: (current, total, photo, result) => {
         job.current = { photoId: photo.id, filename: photo.filename };
-        job.completed = current;
+
       }
     }
   );
   
-  job.completed = result.success;
-  job.failed = result.failed;
-  job.skipped = result.skipped;
-  job.results = result.files;
-  job.errors = result.errors;
-  job.status = 'completed';
+  // Compatibility with workers that return aggregate results without callbacks.
+  if (!Object.keys(job.items).length && (result.success || result.failed || result.skipped)) {
+    job.completed = result.success; job.failed = result.failed; job.skipped = result.skipped;
+    job.results = result.files; job.errors = result.errors;
+  } else updateCounts(job);
+  job.status = job.status === 'cancelling' ? 'cancelled' : (job.failed || job.skipped ? 'partial' : 'completed');
   job.current = null;
   
-  // 更新历史记录
-  exportHistory.completeJob(job.id, result.success, result.failed);
+  await jobStore.save('download', job);
+  activeDownloadJobs.delete(job.id);
+  await exportHistory.completeJob(job.id, job.completed, job.failed).catch(e => console.error('[BatchDownload] History update failed:', e));
 }
 
 /**
  * GET /api/batch-download/:jobId/progress
  * 查询任务进度
  */
-router.get('/:jobId/progress', (req, res, next) => {
+router.get('/:jobId/progress', async (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeDownloadJobs.get(jobId);
+  const job = activeDownloadJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
@@ -212,7 +351,8 @@ router.get('/:jobId/progress', (req, res, next) => {
     failed: job.failed,
     skipped: job.skipped,
     current: job.current,
-    errors: job.errors
+    errors: job.errors,
+    settings: { type: job.downloadType, outputDir: job.outputDir, exif: job.exif, namingPattern: job.namingPattern }
   });
 });
 
@@ -220,16 +360,16 @@ router.get('/:jobId/progress', (req, res, next) => {
  * POST /api/batch-download/:jobId/cancel
  * 取消任务
  */
-router.post('/:jobId/cancel', (req, res, next) => {
+router.post('/:jobId/cancel', async (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeDownloadJobs.get(jobId);
+  const job = activeDownloadJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
   }
   
-  job.status = 'cancelled';
-  res.json({ ok: true, status: 'cancelled' });
+  if (job.status === 'processing') { job.status = 'cancelling'; await jobStore.save('download', job); }
+  res.json({ ok: true, status: job.status });
 });
 
 /**
@@ -268,18 +408,16 @@ router.get('/availability', async (req, res, next) => {
  * DELETE /api/batch-download/:jobId
  * 删除任务记录
  */
-router.delete('/:jobId', (req, res, next) => {
+router.delete('/:jobId', async (req, res, next) => {
   const { jobId } = req.params;
-  const job = activeDownloadJobs.get(jobId);
+  const job = activeDownloadJobs.get(jobId) || req.storedJob;
   
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
   }
   
-  if (job.status === 'processing') {
-    job.status = 'cancelled';
-  }
-  
+  if (job.status === 'processing' || job.status === 'cancelling') return res.status(409).json({ error: 'Cancel the job before deleting it' });
+  await jobStore.remove('download', jobId);
   activeDownloadJobs.delete(jobId);
   res.json({ ok: true });
 });
@@ -293,44 +431,61 @@ router.delete('/:jobId', (req, res, next) => {
  * 单张照片下载
  */
 router.get('/single/:id', async (req, res, next) => {
+  let result = null;
+  let stream = null;
+  let disconnected = false;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned || !result?.isTemp) return;
+    cleaned = true;
+    cleanupTempFile(result.filePath);
+  };
+  res.once('close', () => {
+    if (res.writableFinished) return;
+    disconnected = true;
+    if (stream) {
+      stream.destroy();
+      stream.once('close', cleanup);
+    } else {
+      cleanup();
+    }
+  });
   try {
     const photoId = parseInt(req.params.id);
     const { type = 'positive', exif = 'false' } = req.query;
     const shouldWriteExif = exif === 'true' || exif === '1';
     
-    const result = await prepareDownload({
+    result = await prepareDownload({
       photoId,
       type,
       writeExif: shouldWriteExif
     });
+    if (disconnected || res.destroyed) {
+      cleanup();
+      return;
+    }
     
     // 设置下载响应头
+    res.attachment(result.filename);
     res.setHeader('Content-Type', result.mimeType);
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(result.filename)}"`);
+    if (result.assetType) res.setHeader('X-FilmGallery-Asset', result.assetType);
     
     // 发送文件
-    const stream = fs.createReadStream(result.filePath);
+    stream = fs.createReadStream(result.filePath);
+    stream.once('close', cleanup);
     stream.pipe(res);
-    
-    // 如果是临时文件，发送完成后清理
-    stream.on('end', () => {
-      if (result.isTemp) {
-        cleanupTempFile(result.filePath);
-      }
-    });
-    
     stream.on('error', (err) => {
       console.error('[BatchDownload] Stream error:', err);
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.destroyed) {
         next(err);
-      }
-      if (result.isTemp) {
-        cleanupTempFile(result.filePath);
+      } else if (!res.destroyed) {
+        res.destroy(err);
       }
     });
   } catch (e) {
     console.error('[BatchDownload] Single download error:', e);
-    next(e);
+    if (!disconnected && !res.destroyed) next(e);
+    cleanup();
   }
 });
 

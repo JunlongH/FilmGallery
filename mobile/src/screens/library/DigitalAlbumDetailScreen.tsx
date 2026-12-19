@@ -6,7 +6,8 @@
 // let the FlatList windowize rendering (initialNumToRender / maxToRenderPerBatch
 // / windowSize are set inside DigitalPhotoGrid).
 
-import React, { useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useContext, useLayoutEffect, useMemo, useState } from 'react';
+import { orderAlbumPhotosByDate } from '@filmgallery/shared/albumPhotoOrder';
 import {
   View,
   Text,
@@ -14,12 +15,15 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   ScrollView,
+  Platform,
 } from 'react-native';
 import {
   useTheme,
   Modal,
   Snackbar,
   IconButton,
+  Menu,
+  Button,
 } from 'react-native-paper';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { ApiContext } from '../../context/ApiContext';
@@ -30,26 +34,27 @@ import { useT } from '../../i18n';
 import { Icon } from '../../components/ui';
 import CachedImage from '../../components/CachedImage';
 import DigitalPhotoGrid, { type DigitalPhoto } from '../../components/digital/DigitalPhotoGrid';
-import AlbumPickerSheet, { type AlbumPickerAlbum } from '../../components/digital/AlbumPickerSheet';
+import AlbumPickerSheet from '../../components/digital/AlbumPickerSheet';
 import CreateAlbumModal, {
   type AlbumRow,
 } from '../../components/library/CreateAlbumModal';
 import { computeAncestorChain } from '../../components/library/parentTree';
+import { useGalleryPalette } from '../../theme/gallery';
+import { buildUploadUrl } from '../../utils/urlHelper';
 
-interface AlbumMeta {
-  id: number;
-  title: string;
-  description?: string | null;
-  parent_id?: number | null;
-  cover_photo_id?: number | null;
-  cover_thumb?: string | null;
-  photo_count?: number;
-}
-
-type ActionKind = 'add' | 'remove' | 'cover' | null;
+const sortLabels = {
+  desc: 'digital.albumNewestFirst',
+  asc: 'digital.albumOldestFirst',
+  manual: 'digital.albumManualOrder',
+  manualReverse: 'digital.albumManualReverse',
+} as const;
+type SortOrder = keyof typeof sortLabels;
+const dateOrders: SortOrder[] = ['desc', 'asc'];
+const leafOrders: SortOrder[] = [...dateOrders, 'manual', 'manualReverse'];
 
 export default function DigitalAlbumDetailScreen() {
   const theme = useTheme();
+  const palette = useGalleryPalette();
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
   const { baseUrl } = useContext(ApiContext);
@@ -61,16 +66,17 @@ export default function DigitalAlbumDetailScreen() {
   const albumKey = baseUrl ? `digitalAlbum@${baseUrl}.${albumId}` : null;
   const albumsKey = baseUrl ? `digitalAlbums@${baseUrl}` : null;
 
-  const albumQuery = useApiQuery<AlbumMeta>(
+  const albumQuery = useApiQuery<AlbumRow>(
     albumKey,
     () => api.http.get(`/api/albums/${albumId}`),
   );
-  const albumsQuery = useApiQuery<AlbumMeta[]>(
+  const albumsQuery = useApiQuery<AlbumRow[]>(
     albumsKey,
     () => api.http.get('/api/albums', { include_deleted: false }),
   );
 
-  const [reversed, setReversed] = useState(false);
+  const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
 
   const children = useMemo(
     () => (albumsQuery.data ?? []).filter(
@@ -92,26 +98,22 @@ export default function DigitalAlbumDetailScreen() {
       ),
   );
 
+  const order = hasChildren && !dateOrders.includes(sortOrder) ? 'desc' : sortOrder;
+  const dateOrder = order === 'desc' || order === 'asc' ? order : undefined;
+  const reversed = order === 'manualReverse';
   const photos = useMemo(() => {
     const base = photosQuery.data ?? [];
+    if (dateOrder) return orderAlbumPhotosByDate(base, dateOrder);
     return reversed ? [...base].reverse() : base;
-  }, [photosQuery.data, reversed]);
+  }, [photosQuery.data, dateOrder, reversed]);
 
   const breadcrumb = useMemo(
     () => computeAncestorChain(albumsQuery.data ?? [], albumId),
     [albumsQuery.data, albumId],
   );
 
-  const childCoverUrl = useCallback(
-    (album: AlbumMeta): string | null => {
-      if (!baseUrl || !album.cover_thumb) return null;
-      return `${baseUrl}/uploads/${album.cover_thumb}`;
-    },
-    [baseUrl],
-  );
-
   const openChild = useCallback(
-    (album: AlbumMeta) => {
+    (album: AlbumRow) => {
       navigation.push('DigitalAlbumDetail', { id: album.id, title: album.title });
     },
     [navigation],
@@ -125,9 +127,15 @@ export default function DigitalAlbumDetailScreen() {
   const [newTitle, setNewTitle] = useState('');
   const [newParentId, setNewParentId] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [albumActionsOpen, setAlbumActionsOpen] = useState(false);
 
   const headerTitle = albumQuery.data?.title || routeTitle || t('digital.albumDetailTitle');
+  const parentPath = [t('tab.albums'), ...breadcrumb.slice(0, -1).map(album => album.title)].join(' / ');
   const photoCount = photos.length;
+  const importPhotos = () => {
+    setAlbumActionsOpen(false);
+    navigation.navigate('DigitalImport', { albumId, albumTitle: headerTitle });
+  };
 
   const handleCreateSubAlbum = useCallback(async () => {
     const title = newTitle.trim();
@@ -148,38 +156,20 @@ export default function DigitalAlbumDetailScreen() {
     }
   }, [newTitle, submitting, newParentId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     navigation.setOptions({
-      title: headerTitle,
+      title: parentPath,
+      headerTitleAlign: 'left',
+      headerTintColor: palette.text,
+      headerShadowVisible: false,
+      headerStyle: { backgroundColor: palette.background },
+      headerTitleStyle: { color: palette.secondary, fontSize: 16, fontWeight: '400' },
       headerRight: () => (
-        <View style={styles.headerActions}>
-          <IconButton
-            icon={() => (
-              <Icon
-                name="swap-vertical"
-                size={22}
-                color={reversed ? theme.colors.primary : theme.colors.onSurfaceVariant}
-              />
-            )}
-            accessibilityLabel={t('digital.reverseOrder')}
-            onPress={() => setReversed((v) => !v)}
-          />
-          <IconButton
-            icon="upload"
-            iconColor={theme.colors.primary}
-            size={22}
-            accessibilityLabel={t('digital.import.title')}
-            onPress={() =>
-              navigation.navigate('DigitalImport', {
-                albumId,
-                albumTitle: headerTitle,
-              })
-            }
-          />
-        </View>
+        <IconButton icon="dots-horizontal" iconColor={palette.text} size={24}
+          accessibilityLabel={t('tab.more')} onPress={() => setAlbumActionsOpen(true)} />
       ),
     });
-  }, [navigation, headerTitle, theme, albumId, t, reversed]);
+  }, [navigation, parentPath, palette, t]);
 
   const onPhotoPress = useCallback(
     (photo: DigitalPhoto, index: number) => {
@@ -187,11 +177,13 @@ export default function DigitalAlbumDetailScreen() {
         photo,
         photosKey,
         initialIndex: index,
+        albumDateOrder: dateOrder,
+        reversed,
         viewMode: 'positive',
         source_type: 'digital',
       });
     },
-    [navigation, photosKey],
+    [navigation, photosKey, dateOrder, reversed],
   );
 
   const onPhotoLongPress = useCallback((photo: DigitalPhoto) => {
@@ -270,136 +262,111 @@ export default function DigitalAlbumDetailScreen() {
 
   const header = (
     <View style={styles.header}>
-      <Text style={[styles.albumTitle, { color: theme.colors.onSurface }]} numberOfLines={2}>
+      <Text accessibilityRole="header" style={[styles.albumTitle, { color: palette.text }]} numberOfLines={2}>
         {headerTitle}
       </Text>
-      {breadcrumb.length > 1 ? (
-        <Text
-          style={[styles.breadcrumb, { color: theme.colors.onSurfaceVariant }]}
-          numberOfLines={1}
-        >
-          {breadcrumb.map((a) => a.title).join(' / ')}
+      {hasChildren && (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.subAlbumsList}>
+          {children.map(child => {
+            const cover = child.cover_thumb ? buildUploadUrl(child.cover_thumb, baseUrl) : null;
+            return (
+              <TouchableOpacity key={child.id} accessibilityRole="button" accessibilityLabel={child.title}
+                style={styles.subAlbumCard} onPress={() => openChild(child)}>
+                <View style={[styles.subAlbumCover, { backgroundColor: palette.mutedSurface }]}>
+                  {cover ? <CachedImage uri={cover} style={StyleSheet.absoluteFill} contentFit="cover" />
+                    : <Icon name="folder" size={19} color={palette.secondary} />}
+                </View>
+                <Text style={[styles.subAlbumTitle, { color: palette.text }]} numberOfLines={1}>{child.title}</Text>
+                <Icon name="chevron-right" size={15} color={palette.secondary} />
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      )}
+      <View style={[styles.albumMetaRow, { borderTopColor: palette.border }]}>
+        <Text style={[styles.albumMeta, { color: palette.secondary }]}>
+          {t('digital.albumPhotosCount', { count: photoCount })}
         </Text>
-      ) : null}
-      <Text style={[styles.albumMeta, { color: theme.colors.onSurfaceVariant }]}>
-        {t('digital.albumPhotosCount', { count: photoCount })}
-      </Text>
-      <View style={styles.subAlbumsSection}>
-        <View style={styles.subAlbumsHeader}>
-          <Text style={[styles.subAlbumsTitle, { color: theme.colors.onSurfaceVariant }]}>
-            {t('digital.subAlbums')}
-          </Text>
-          <TouchableOpacity
-            onPress={() => {
-              setNewParentId(albumId);
-              setCreateOpen(true);
-            }}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            style={styles.subAlbumAddBtn}
-          >
-            <Icon name="plus" size={16} color={theme.colors.primary} />
-            <Text style={[styles.subAlbumAddText, { color: theme.colors.primary }]}>
-              {t('digital.newSubAlbum')}
-            </Text>
-          </TouchableOpacity>
-        </View>
-        {children.length > 0 ? (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.subAlbumsList}
-          >
-            {children.map((child) => {
-              const childCover = childCoverUrl(child);
-              return (
-                <TouchableOpacity
-                  key={child.id}
-                  style={styles.subAlbumCard}
-                  activeOpacity={0.85}
-                  onPress={() => openChild(child)}
-                >
-                  <View
-                    style={[
-                      styles.subAlbumCover,
-                      { backgroundColor: theme.colors.surfaceVariant },
-                    ]}
-                  >
-                    {childCover ? (
-                      <CachedImage
-                        uri={childCover}
-                        style={styles.subAlbumCoverImg}
-                        contentFit="cover"
-                      />
-                    ) : (
-                      <View style={styles.subAlbumCoverPlaceholder}>
-                        <Icon name="folder" size={26} color={theme.colors.onSurfaceVariant} />
-                      </View>
-                    )}
-                  </View>
-                  <Text
-                    style={[styles.subAlbumTitle, { color: theme.colors.onSurface }]}
-                    numberOfLines={1}
-                  >
-                    {child.title}
-                  </Text>
-                  <Text
-                    style={[styles.subAlbumMeta, { color: theme.colors.onSurfaceVariant }]}
-                    numberOfLines={1}
-                  >
-                    {typeof child.photo_count === 'number'
-                      ? t('digital.albumPhotosCount', { count: child.photo_count })
-                      : ''}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-        ) : null}
+        <Menu
+          visible={sortMenuOpen}
+          onDismiss={() => setSortMenuOpen(false)}
+          anchorPosition="bottom"
+          contentStyle={{ backgroundColor: palette.surface }}
+          anchor={(
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel={t(sortLabels[order])}
+              accessibilityState={{ expanded: sortMenuOpen }} onPress={() => setSortMenuOpen(true)} style={styles.sortButton}>
+              <Text style={{ color: palette.text }}>
+                {t(dateOrder ? 'digital.exif.dateTaken' : 'digital.albumManualOrder')}
+              </Text>
+              <Icon name={order === 'desc' || reversed ? 'arrow-down' : 'arrow-up'} size={16} color={palette.text} />
+            </TouchableOpacity>
+          )}
+        >
+          {(hasChildren ? dateOrders : leafOrders).map(option => (
+            <Menu.Item
+              key={option}
+              title={t(sortLabels[option])}
+              trailingIcon={option === order ? 'check' : undefined}
+              accessibilityState={{ selected: option === order }}
+              onPress={() => { setSortOrder(option); setSortMenuOpen(false); }}
+            />
+          ))}
+        </Menu>
       </View>
     </View>
   );
 
+  const refresh = () => {
+    albumsQuery.refresh();
+    albumQuery.refresh();
+    photosQuery.refresh();
+  };
   const empty = (
     <View style={styles.empty}>
-      <Icon name="image" size={40} color={theme.colors.onSurfaceVariant} />
-      <Text style={[styles.emptyTitle, { color: theme.colors.onSurface }]}>
-        {t('digital.albumsEmptyTitle')}
-      </Text>
-      <Text style={[styles.emptyBody, { color: theme.colors.onSurfaceVariant }]}>
-        {t('digital.albumsEmptyBody')}
-      </Text>
+      {baseUrl && photosQuery.loading ? <ActivityIndicator color={palette.accent} /> : (
+        <>
+          <Icon name="image" size={36} color={palette.secondary} />
+          <Text style={[styles.emptyTitle, { color: palette.text }]}>
+            {t(photosQuery.error || !baseUrl ? 'digital.albumsLoadFailed' : 'overview.emptyTitle')}
+          </Text>
+          {photosQuery.error || !baseUrl
+            ? <Button textColor={palette.accent} onPress={refresh}>{t('common.retry')}</Button>
+            : <Button textColor={palette.accent} onPress={importPhotos}>{t('digital.import.title')}</Button>}
+        </>
+      )}
     </View>
   );
 
-  const loading = photosQuery.loading && photos.length === 0;
-
-  if (loading) {
-    return (
-      <View style={[styles.container, styles.center, { backgroundColor: theme.colors.background }]}>
-        <ActivityIndicator size="large" color={theme.colors.primary} />
-      </View>
-    );
-  }
-
   return (
-    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+    <View style={[styles.container, { backgroundColor: palette.background }]}>
       <DigitalPhotoGrid
         photos={photos}
         baseUrl={baseUrl}
         onPhotoPress={onPhotoPress}
         onPhotoLongPress={onPhotoLongPress}
-        refreshing={photosQuery.refreshing}
-        onRefresh={() => photosQuery.refresh()}
+        refreshing={photosQuery.refreshing || albumsQuery.refreshing || albumQuery.refreshing}
+        onRefresh={refresh}
         ListHeaderComponent={header}
         ListEmptyComponent={empty}
       />
 
+      <Modal visible={albumActionsOpen} onDismiss={() => setAlbumActionsOpen(false)}
+        contentContainerStyle={[styles.actionSheet, { backgroundColor: palette.surface }]}>
+        <ActionButton icon="upload" label={t('digital.import.title')} onPress={importPhotos} />
+        <ActionButton icon="folder-plus" label={t('digital.newSubAlbum')} onPress={() => {
+          setAlbumActionsOpen(false);
+          setNewParentId(albumId);
+          setCreateOpen(true);
+        }} />
+        <ActionButton label={t('common.cancel')} onPress={() => setAlbumActionsOpen(false)} />
+      </Modal>
+
       <Modal
         visible={!!activePhoto}
         onDismiss={closeAction}
-        contentContainerStyle={[styles.actionSheet, { backgroundColor: theme.colors.surface }]}
+        contentContainerStyle={[styles.actionSheet, { backgroundColor: palette.surface }]}
       >
-        <Text style={[styles.actionTitle, { color: theme.colors.onSurface }]}>
+        <Text style={[styles.actionTitle, { color: palette.text }]}>
           {t('digital.photoActions')}
         </Text>
         <ActionButton
@@ -420,7 +387,7 @@ export default function DigitalAlbumDetailScreen() {
             onPress={handleRemoveFromAlbum}
           />
         )}
-        <View style={[styles.actionDivider, { backgroundColor: theme.colors.outline }]} />
+        <View style={[styles.actionDivider, { backgroundColor: palette.border }]} />
         <ActionButton label={t('common.cancel')} onPress={closeAction} />
       </Modal>
 
@@ -441,7 +408,7 @@ export default function DigitalAlbumDetailScreen() {
           setNewTitle('');
           setNewParentId(null);
         }}
-        albums={(albumsQuery.data as AlbumRow[] | undefined) ?? []}
+        albums={albumsQuery.data ?? []}
         title={newTitle}
         onTitleChange={setNewTitle}
         parentId={newParentId}
@@ -462,7 +429,7 @@ export default function DigitalAlbumDetailScreen() {
 
       {busy && (
         <View style={styles.busyOverlay}>
-          <ActivityIndicator size="large" color={theme.colors.primary} />
+          <ActivityIndicator size="large" color={palette.accent} />
         </View>
       )}
     </View>
@@ -478,11 +445,13 @@ interface ActionButtonProps {
 
 function ActionButton({ label, icon, onPress, destructive }: ActionButtonProps) {
   const theme = useTheme();
-  const color = destructive ? theme.colors.error : theme.colors.onSurface;
+  const palette = useGalleryPalette();
+  const color = destructive ? theme.colors.error : palette.text;
   return (
     <TouchableOpacity
       onPress={onPress}
-      style={[styles.actionBtn, { borderBottomColor: theme.colors.outline + '20' }]}
+      accessibilityRole="button"
+      style={styles.actionBtn}
     >
       {icon ? <Icon name={icon} size={20} color={color} /> : <View style={{ width: 20 }} />}
       <Text style={[styles.actionBtnText, { color }]}>{label}</Text>
@@ -492,87 +461,29 @@ function ActionButton({ label, icon, onPress, destructive }: ActionButtonProps) 
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  center: { alignItems: 'center', justifyContent: 'center', padding: 24 },
-  header: {
-    paddingHorizontal: 8,
-    paddingTop: 4,
-    paddingBottom: 12,
-  },
+  header: { paddingHorizontal: 16, paddingTop: 2 },
   albumTitle: {
-    fontSize: 22,
-    fontWeight: '700',
+    fontSize: 29,
+    fontFamily: Platform.select({ ios: 'Georgia', android: 'serif' }),
+    marginBottom: 10,
   },
-  breadcrumb: {
-    fontSize: 12,
-    marginTop: 4,
-  },
-  albumMeta: {
-    fontSize: 13,
-    marginTop: 4,
-  },
-  headerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  subAlbumsSection: {
-    marginTop: 16,
-  },
-  subAlbumsHeader: {
+  albumMeta: { fontSize: 14, flexShrink: 1 },
+  albumMetaRow: {
+    minHeight: 48,
+    borderTopWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 8,
-    marginBottom: 8,
+    gap: 8,
   },
-  subAlbumsTitle: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  subAlbumAddBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    borderRadius: 10,
-  },
-  subAlbumAddText: {
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  subAlbumsList: {
-    paddingHorizontal: 8,
-    paddingBottom: 4,
-  },
-  subAlbumCard: {
-    width: 96,
-    marginRight: 12,
-  },
+  sortButton: { minHeight: 48, flexDirection: 'row', gap: 5, alignItems: 'center', paddingLeft: 6 },
+  subAlbumsList: { gap: 12, paddingBottom: 9 },
+  subAlbumCard: { maxWidth: 166, minHeight: 48, flexDirection: 'row', gap: 7, alignItems: 'center' },
   subAlbumCover: {
-    width: 96,
-    height: 96,
-    borderRadius: 12,
-    overflow: 'hidden',
+    width: 44, height: 39, borderRadius: 4, overflow: 'hidden',
+    justifyContent: 'center', alignItems: 'center',
   },
-  subAlbumCoverImg: {
-    width: '100%',
-    height: '100%',
-  },
-  subAlbumCoverPlaceholder: {
-    width: '100%',
-    height: '100%',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  subAlbumTitle: {
-    fontSize: 12,
-    fontWeight: '500',
-    marginTop: 6,
-  },
-  subAlbumMeta: {
-    fontSize: 11,
-    marginTop: 2,
-  },
+  subAlbumTitle: { flexShrink: 1, fontSize: 15, fontWeight: '500' },
   empty: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -583,11 +494,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     marginTop: 12,
-  },
-  emptyBody: {
-    fontSize: 13,
-    marginTop: 6,
-    textAlign: 'center',
   },
   actionSheet: {
     margin: 24,

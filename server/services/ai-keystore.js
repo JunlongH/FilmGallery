@@ -1,13 +1,20 @@
-/**
- * 安全存储工具 — API Key 加密/解密
- *
- * 策略（Phase 0 决策）：
- *   - Electron 桌面模式：使用 safeStorage 加密 API key 后存入 SQLite
- *   - Docker/NAS 无桌面环境：keychain 不可用时强制走 AI_API_KEY 环境变量，DB 不存 key
- *
- * safeStorage 是 Electron 主进程 API，仅在 Electron 进程内可用。
- * 当 require('electron') 失败（独立 Node / Docker），降级为 env-only 模式。
- */
+/** API key storage: Electron safeStorage or AES-GCM with a local key file. */
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { getDbPath } = require('../config/db-config');
+
+function localKey(create = true) {
+  const filename = path.join(path.dirname(getDbPath()), '.ai-key');
+  if (create) {
+    try { fs.writeFileSync(filename, crypto.randomBytes(32), { flag: 'wx', mode: 0o600 }); }
+    catch (err) { if (err.code !== 'EEXIST') throw err; }
+  }
+  const key = fs.readFileSync(filename);
+  if (key.length !== 32) throw new Error('Invalid AI encryption key file');
+  return key;
+}
 
 let _safeStorage = null;
 let _safeStorageAvailable = null;
@@ -35,7 +42,12 @@ function getSafeStorage() {
  */
 function encryptApiKey(plaintext) {
   if (!plaintext) return null;
-  if (!getSafeStorage()) return null; // 不可加密 → 调用方不应存 DB
+  if (!getSafeStorage()) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', localKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    return 'aes:' + Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64');
+  }
   const encrypted = _safeStorage.encryptString(plaintext);
   return 'enc:' + Buffer.from(encrypted).toString('base64');
 }
@@ -47,7 +59,13 @@ function encryptApiKey(plaintext) {
  */
 function decryptApiKey(stored) {
   if (!stored) return null;
-  // 历史明文 key（无前缀）直接返回
+  if (stored.startsWith('aes:')) {
+    const data = Buffer.from(stored.slice(4), 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', localKey(false), data.subarray(0, 12));
+    decipher.setAuthTag(data.subarray(12, 28));
+    return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
+  }
+  // Legacy plaintext remains readable until it can be migrated.
   if (!stored.startsWith('enc:')) return stored;
   if (!getSafeStorage()) return null; // 密文但无法解密（环境变化）
   try {

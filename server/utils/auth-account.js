@@ -123,6 +123,17 @@ function createAuthStore(options = {}) {
       saveSessions();
       return true;
     },
+    createAccount(password, username = defaultUsername) {
+      if (typeof username !== 'string' || !/^[^\s:]{1,64}$/.test(username)) throw new Error('Invalid username');
+      const account = { username, ...hashPassword(password), version: 1, updatedAt: new Date().toISOString() };
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const temp = `${file}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+      try {
+        fs.writeFileSync(temp, JSON.stringify(account) + '\n', { mode: 0o600, flag: 'wx' });
+        fs.linkSync(temp, file); // exclusive publication: never replace an existing account
+      } finally { try { fs.unlinkSync(temp); } catch (_) {} }
+      return true;
+    },
     verifyPassword(password) { return passwordMatches(password, readAccount(file)); },
     verifyCredentials(username, password) {
       const account = readAccount(file);
@@ -151,7 +162,8 @@ function createAuthStore(options = {}) {
       if (this.isConfigured()) return true;
       const bootstrap = process.env.FG_ADMIN_PASSWORD;
       if (!bootstrap) return false;
-      this.setPassword(bootstrap, defaultUsername);
+      try { this.createAccount(bootstrap, defaultUsername); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
       return true;
     }
   };

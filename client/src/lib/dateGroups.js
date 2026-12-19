@@ -1,4 +1,5 @@
 function readDateString(photo) {
+  if (photo.effective_date_taken !== undefined) return photo.effective_date_taken;
   const ds = photo.date_taken || photo.dateTaken || photo.created_at || photo.createdAt;
   if (!ds || typeof ds !== 'string') return null;
   return ds;
@@ -15,8 +16,8 @@ export function splitDateTime(ds) {
   return { date: ds, time: '' };
 }
 
-export function getPhotoGroupKey(photo, groupBy) {
-  const ds = readDateString(photo);
+export function getPhotoGroupKey(photo, groupBy, readDate = readDateString) {
+  const ds = readDate(photo);
   if (!ds) return null;
   if (groupBy === 'day') {
     const match = ds.match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -72,11 +73,11 @@ export function formatGroupLabel(key, groupBy, unknownLabel) {
   }
 }
 
-export function groupPhotosByDate(photos, groupBy, unknownLabel = 'Unknown') {
+export function groupPhotosByDate(photos, groupBy, unknownLabel = 'Unknown', readDate = readDateString) {
   const sections = [];
   let current = null;
   for (const photo of photos) {
-    const rawKey = getPhotoGroupKey(photo, groupBy);
+    const rawKey = getPhotoGroupKey(photo, groupBy, readDate);
     const isUnknown = rawKey === null;
     const sectionKey = isUnknown ? '__unknown__' : rawKey;
     if (!current || current.key !== sectionKey) {

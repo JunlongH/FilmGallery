@@ -18,6 +18,7 @@ jest.mock('../../utils/db-helpers', () => ({
   allAsync: jest.fn().mockResolvedValue([]),
   getAsync: jest.fn(),
   runAsync: jest.fn().mockResolvedValue({ changes: 1 }),
+  withTransaction: fn => fn(),
   paginateQuery: jest.fn().mockResolvedValue({ paginated: false, rows: [] }),
   validatePhotoUpdate: jest.fn(),
 }));

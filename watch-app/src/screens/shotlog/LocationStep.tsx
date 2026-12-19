@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   View,
   Text,
@@ -15,6 +15,8 @@ import { api } from '../../services/api';
 import { FixedLensInfo } from './SelectRollStep';
 import { ShotParams } from './ParamsStep';
 
+export interface LocationDraft { country: string; city: string; detailLocation: string; latitude: string; longitude: string }
+
 interface LocationStepProps {
   roll: FilmItem;
   filmName?: string;
@@ -22,6 +24,8 @@ interface LocationStepProps {
   fixedLensInfo?: FixedLensInfo;
   params: ShotParams;
   onSaved: () => void;
+  draft: LocationDraft;
+  onDraftChange: (draft: LocationDraft) => void;
 }
 
 const LocationStep: React.FC<LocationStepProps> = ({
@@ -30,7 +34,7 @@ const LocationStep: React.FC<LocationStepProps> = ({
   filmIso,
   fixedLensInfo,
   params,
-  onSaved,
+  onSaved, draft, onDraftChange,
 }) => {
   const { count, shutterSpeed, aperture } = params;
 
@@ -40,13 +44,16 @@ const LocationStep: React.FC<LocationStepProps> = ({
   // Use fixed lens text if available, otherwise use roll.lens
   const lensForLog = fixedLensInfo?.text || roll.lens || undefined;
 
-  const [country, setCountry] = useState('');
-  const [city, setCity] = useState('');
-  const [detailLocation, setDetailLocation] = useState('');
-  const [latitude, setLatitude] = useState('');
-  const [longitude, setLongitude] = useState('');
+  const [country, setCountry] = useState(draft.country);
+  const [city, setCity] = useState(draft.city);
+  const [detailLocation, setDetailLocation] = useState(draft.detailLocation);
+  const [latitude, setLatitude] = useState(draft.latitude);
+  const [longitude, setLongitude] = useState(draft.longitude);
   const [detecting, setDetecting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const entryId = useRef(`${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`);
+
+  React.useEffect(() => { onDraftChange({ country, city, detailLocation, latitude, longitude }); }, [country, city, detailLocation, latitude, longitude, onDraftChange]);
 
   const handleAutoDetect = async () => {
     try {
@@ -93,20 +100,11 @@ const LocationStep: React.FC<LocationStepProps> = ({
     try {
       setSaving(true);
 
-      // Get current shot logs
-      const filmItem = await api.getFilmItem(roll.id!);
-      let existingLogs: ShotLog[] = [];
-      if (filmItem.shot_logs) {
-        try {
-          existingLogs = JSON.parse(filmItem.shot_logs);
-        } catch (e) {
-          console.error('Failed to parse existing shot logs');
-        }
-      }
-
       // Create new shot log entry
-      const newLog: ShotLog = {
-        date: new Date().toISOString().split('T')[0],
+      const now = new Date();
+      const newLog: ShotLog & { _id: string } = {
+        _id: entryId.current,
+        date: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`,
         count,
         lens: lensForLog,
         aperture: aperture ?? undefined,
@@ -118,11 +116,7 @@ const LocationStep: React.FC<LocationStepProps> = ({
         longitude: longitude ? parseFloat(longitude) : undefined,
       };
 
-      // Add to existing logs
-      const updatedLogs = [...existingLogs, newLog];
-
-      // Save to server
-      await api.updateFilmItemShotLogs(roll.id!, updatedLogs);
+      await api.appendShotLog(roll.id!, newLog);
 
       Alert.alert('Success', 'Shot log saved successfully', [
         {

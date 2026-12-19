@@ -6,6 +6,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { classifyProgressError, retryablePhotoIds } from '../../services/jobProgress';
 
 /**
  * 进度条组件
@@ -59,6 +60,7 @@ export default function BatchExportProgress({
   jobType = 'render', // 'render' | 'download'
   onProgress,
   onComplete,
+  onRetry,
   onCancel,
   onPause,
   onResume,
@@ -78,14 +80,18 @@ export default function BatchExportProgress({
   
   // 轮询 timer 引用：卸载时必须清理，避免组件销毁后继续轮询并对已卸载组件 setState
   const pollTimerRef = useRef(null);
+  const pollGeneration = useRef(0);
+  const [connection, setConnection] = useState('connected');
 
   // 轮询进度
-  const pollProgress = useCallback(async () => {
+  const pollProgress = useCallback(async (generation) => {
     if (!jobId || !getProgress) return;
 
     try {
       const data = await getProgress(jobId);
+      if (generation !== pollGeneration.current) return;
       setProgress(data);
+      setConnection('connected');
 
       if (onProgress) {
         onProgress(data);
@@ -93,23 +99,28 @@ export default function BatchExportProgress({
 
       // 任务完成或终止 - 停止轮询，但不自动调用 onComplete
       // 让用户点击"完成"按钮来确认
-      if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
+      if (data.status === 'completed' || data.status === 'partial' || data.status === 'failed' || data.status === 'cancelled') {
         return; // 停止轮询
       }
 
       // 继续轮询
-      pollTimerRef.current = setTimeout(pollProgress, 500);
+      pollTimerRef.current = setTimeout(() => pollProgress(generation), 500);
     } catch (e) {
-      console.error('[BatchExportProgress] Poll error:', e);
-      pollTimerRef.current = setTimeout(pollProgress, 2000);
+      if (generation !== pollGeneration.current) return;
+      const state = classifyProgressError(e);
+      setConnection(state);
+      if (state === 'missing') return;
+      pollTimerRef.current = setTimeout(() => pollProgress(generation), 2000);
     }
   }, [jobId, getProgress, onProgress]);
 
   useEffect(() => {
+    const generation = ++pollGeneration.current;
     if (jobId) {
-      pollProgress();
+      pollProgress(generation);
     }
     return () => {
+      pollGeneration.current++;
       if (pollTimerRef.current) {
         clearTimeout(pollTimerRef.current);
         pollTimerRef.current = null;
@@ -140,7 +151,10 @@ export default function BatchExportProgress({
   
   const isPaused = progress.status === 'paused';
   const isProcessing = progress.status === 'processing';
-  const isComplete = progress.status === 'completed';
+  const issues = progress.failedItems?.length ? progress.failedItems : (progress.errors || []);
+  const retryIds = retryablePhotoIds(progress);
+  const isPartial = progress.status === 'partial' || (progress.status === 'completed' && ((progress.failed || 0) + (progress.skipped || 0) > 0));
+  const isComplete = progress.status === 'completed' && !isPartial;
   const isFailed = progress.status === 'failed';
   const isCancelled = progress.status === 'cancelled';
   
@@ -158,6 +172,10 @@ export default function BatchExportProgress({
         </h3>
       </div>
       
+      {connection !== 'connected' && <div role="alert" style={{ color: '#ff9800', marginBottom: 12 }}>
+        {connection === 'missing' ? '任务不存在，服务器可能已重启。可关闭后重新开始。' : '连接中断，正在重试；以下为上次取得的进度。'}
+        {connection === 'offline' && <button onClick={() => { clearTimeout(pollTimerRef.current); pollProgress(pollGeneration.current); }}>立即重试</button>}
+      </div>}
       {/* 当前处理 */}
       {progress.current && (
         <div style={{
@@ -177,7 +195,7 @@ export default function BatchExportProgress({
       
       {/* 进度条 */}
       <ProgressBar 
-        current={progress.completed + progress.failed}
+        current={progress.completed + progress.failed + (progress.skipped || 0)}
         total={progress.total}
         status={progress.status}
       />
@@ -195,8 +213,9 @@ export default function BatchExportProgress({
         <span style={{ color: progress.failed > 0 ? '#f44336' : '#666' }}>
           ✗ 失败: {progress.failed}
         </span>
+        <span style={{ color: '#ff9800' }}>跳过: {progress.skipped || 0}</span>
         <span style={{ color: '#888' }}>
-          ○ 待处理: {Math.max(0, progress.total - progress.completed - progress.failed)}
+          ○ 待处理: {Math.max(0, progress.total - progress.completed - progress.failed - (progress.skipped || 0))}
         </span>
       </div>
       
@@ -214,6 +233,7 @@ export default function BatchExportProgress({
         </div>
       )}
       
+      {isPartial && <div role="status" style={{ color: '#ff9800', marginBottom: 16 }}>部分项目未完成</div>}
       {isFailed && (
         <div style={{
           padding: 10,
@@ -223,7 +243,7 @@ export default function BatchExportProgress({
           color: '#f44336',
           textAlign: 'center'
         }}>
-          ✗ 任务失败
+          {progress.error || '任务失败'}
         </div>
       )}
       
@@ -254,7 +274,7 @@ export default function BatchExportProgress({
       )}
       
       {/* 失败项列表 */}
-      {progress.failedItems && progress.failedItems.length > 0 && (
+      {issues.length > 0 && (
         <div style={{
           marginBottom: 16,
           maxHeight: 100,
@@ -264,11 +284,11 @@ export default function BatchExportProgress({
           padding: 10
         }}>
           <div style={{ fontSize: 12, color: '#f44336', marginBottom: 8 }}>
-            失败项:
+            未完成项目
           </div>
-          {progress.failedItems.map((item, i) => (
+          {issues.map((item, i) => (
             <div key={i} style={{ fontSize: 11, color: '#888', marginBottom: 4 }}>
-              Photo #{item.photoId}: {item.error}
+              Photo #{item.photoId}: {item.uncertain ? '结果待确认 · ' : item.skipped ? '跳过 · ' : ''}{item.error}
             </div>
           ))}
         </div>
@@ -330,9 +350,10 @@ export default function BatchExportProgress({
           )}
         </div>
         
-        {(isComplete || isFailed || isCancelled) && (
+        {(isPartial || isFailed) && retryIds.length > 0 && onRetry && <button onClick={() => onRetry(retryIds, progress)}>仅重试失败项</button>}
+        {(isComplete || isPartial || isFailed || isCancelled || connection === 'missing') && (
           <button
-            onClick={() => onComplete && onComplete(progress)}
+            onClick={() => onComplete && onComplete(connection === 'missing' ? { ...progress, status: 'missing' } : progress)}
             style={{
               padding: '8px 20px',
               background: '#2196F3',
@@ -342,7 +363,7 @@ export default function BatchExportProgress({
               cursor: 'pointer'
             }}
           >
-            完成
+            {connection === 'missing' ? '关闭' : '完成'}
           </button>
         )}
       </div>

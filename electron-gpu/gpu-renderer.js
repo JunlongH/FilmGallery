@@ -18,6 +18,9 @@ let _hasFloatLinear  = false;   // Phase 2.4: float texture linear filtering
 // ============================================================================
 const { computeWBGains } = require('../packages/shared/filmLabWhiteBalance');
 const { buildFragmentShader } = require('./glsl-shared');
+const { packLUT3DForWebGL } = require('../packages/shared/filmLabHelpers');
+const { prepareGpuRecipe } = require('./prepare-recipe');
+const { storedJpegParts } = require('../packages/shared/exifOrientation');
 
 // ============================================================================
 // Shader Program Cache (Q19: avoid recompiling every frame)
@@ -56,13 +59,15 @@ function initGL() {
     console.error('WebGL not available');
     return false;
   }
+  if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+  if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb';
 
   // Phase 2.4: Enable float texture extensions
   if (isWebGL2) {
     // WebGL2 natively supports RGBA32F textures;
     // need EXT_color_buffer_float for render-to-float, but for sampling only it's built-in.
     _hasFloatTexture = true;
-    _hasFloatLinear  = true; // GL2 guarantees float linear filtering for R32F/RGBA32F
+    _hasFloatLinear = !!gl.getExtension('OES_texture_float_linear');
   } else {
     // WebGL1: request OES_texture_float + OES_texture_float_linear
     const extF  = gl.getExtension('OES_texture_float');
@@ -134,18 +139,20 @@ const FS_GL1 = buildFragmentShader(false);
 
 function runJob(job) {
   if (!gl) throw new Error('WebGL not initialized');
-  const { jobId, params, image } = job;
+  const { jobId, image } = job;
+  const params = prepareGpuRecipe(job.params || {});
   if (!image || !image.bytes) throw new Error('No image bytes');
 
   // Helper to run the GL pipeline once we have a source (bmp or raw pixels)
-  const runPipeline = (source, width, height, isRaw = false) => {
+  const runPipeline = (source, width, height, isRaw = false, decoderOffset = 0) => {
+    let vbo, tex, toneCurveTex, lut3dTex;
     try {
       // Calculate Geometry (Crop & Rotation)
       // We implement a general rotation/crop logic that works for any angle (0, 90, 180, 270 or arbitrary)
       // This fixes the "undefined" error when rotation is not exactly a multiple of 90, and handles aspect ratio correctly.
       
       const crop = params && params.cropRect ? params.cropRect : { x: 0, y: 0, w: 1, h: 1 };
-      const rotation = ((params && params.rotation) || 0) + ((params && params.orientation) || 0);
+      const rotation = (params.rotation ?? 0) + (params.orientation ?? 0) + decoderOffset;
       const rad = (rotation * Math.PI) / 180;
       
       // Precompute trig for backward rotation (Screen -> Source)
@@ -159,8 +166,23 @@ function runJob(job) {
       const rotH = width * absSin + height * absCos;
 
       // Output canvas dimensions (Crop is relative to the Rotated Image)
-      canvas.width = Math.max(1, Math.round(rotW * crop.w));
-      canvas.height = Math.max(1, Math.round(rotH * crop.h));
+      const outputWidth = Math.max(1, Math.round(rotW * crop.w));
+      const outputHeight = Math.max(1, Math.round(rotH * crop.h));
+      const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      const maxRenderbufferSize = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
+      const maxViewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+      if (width > maxTextureSize || height > maxTextureSize ||
+          outputWidth > maxRenderbufferSize || outputHeight > maxRenderbufferSize ||
+          outputWidth > maxViewport[0] || outputHeight > maxViewport[1]) {
+        throw new Error('gpu_full_resolution_unsupported');
+      }
+      canvas.width = outputWidth;
+      canvas.height = outputHeight;
+      // Chromium can cap the total pixel count even when both axes fit WebGL's limits.
+      // A larger viewport would then discard part of the frame before JPEG encoding.
+      if (gl.drawingBufferWidth !== outputWidth || gl.drawingBufferHeight !== outputHeight) {
+        throw new Error('gpu_full_resolution_unsupported');
+      }
 
       // Setup GL state — use cached shader program (Q19: avoid recompile per frame)
       const prog = getOrCreateProgram(gl, isWebGL2);
@@ -208,7 +230,7 @@ function runJob(job) {
          1,  1,   uvTR[0], uvTR[1], // TR
       ]);
 
-      const vbo = gl.createBuffer();
+      vbo = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
 
@@ -221,7 +243,7 @@ function runJob(job) {
 
       // Texture
       gl.activeTexture(gl.TEXTURE0); // Ensure we are modifying unit 0
-      const tex = gl.createTexture();
+      tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -239,7 +261,7 @@ function runJob(job) {
       }
 
       // Tone Curve Texture (1D LUT) — Phase 2.4: prefer Float32 1024×1 RGBA
-      const toneCurveTex = gl.createTexture();
+      toneCurveTex = gl.createTexture();
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, toneCurveTex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -289,20 +311,27 @@ function runJob(job) {
       // 3D LUT Texture
       let hasLut3d = false;
       let lut3dSize = 0;
-      let lut3dTex = null;
-      if (isWebGL2 && params && params.lut3d && params.lut3d.data && params.lut3d.size) {
+      if (params.lut3d) {
+        const { size, data } = params.lut3d;
+        if (!Number.isInteger(size) || size < 2 || data?.length !== size ** 3 * 3 ||
+            (isWebGL2 ? size > gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) : size * size > maxTextureSize)) {
+          throw new Error('gpu_lut_dimensions_unsupported');
+        }
+        const target = isWebGL2 ? gl.TEXTURE_3D : gl.TEXTURE_2D;
         lut3dTex = gl.createTexture();
         gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_3D, lut3dTex);
-        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-        
-        const size = params.lut3d.size;
-        const data = new Float32Array(params.lut3d.data);
-        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB, size, size, size, 0, gl.RGB, gl.FLOAT, data);
+        gl.bindTexture(target, lut3dTex);
+        gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        if (isWebGL2) {
+          gl.texParameteri(target, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+          const pixels = data instanceof Float32Array ? data : new Float32Array(data);
+          gl.texImage3D(target, 0, gl.RGB16F, size, size, size, 0, gl.RGB, gl.FLOAT, pixels);
+        } else {
+          gl.texImage2D(target, 0, gl.RGBA, size, size * size, 0, gl.RGBA, gl.UNSIGNED_BYTE, packLUT3DForWebGL(data, size));
+        }
         hasLut3d = true;
         lut3dSize = size;
       }
@@ -314,14 +343,16 @@ function runJob(job) {
       
       const u_toneCurveTex = gl.getUniformLocation(prog, 'u_toneCurveTex');
       gl.uniform1i(u_toneCurveTex, 1); // Texture unit 1
+      gl.uniform1f(gl.getUniformLocation(prog, 'u_toneCurveSize'), useFloat ? params.toneCurveLutFloat.length / 4 : 256);
+      gl.uniform1i(gl.getUniformLocation(prog, 'u_manualCurveInterpolation'), useFloat && !_hasFloatLinear ? 1 : 0);
 
-      const u_lut3dTex = gl.getUniformLocation(prog, 'u_lut3dTex');
+      const u_lut3dTex = gl.getUniformLocation(prog, isWebGL2 ? 'u_lut3dTex' : 'u_lut3d');
       gl.uniform1i(u_lut3dTex, 2); // Texture unit 2
 
-      const u_hasLut3d = gl.getUniformLocation(prog, 'u_hasLut3d');
+      const u_hasLut3d = gl.getUniformLocation(prog, isWebGL2 ? 'u_hasLut3d' : 'u_useLut3d');
       gl.uniform1f(u_hasLut3d, hasLut3d ? 1.0 : 0.0);
 
-      const u_lut3dSize = gl.getUniformLocation(prog, 'u_lut3dSize');
+      const u_lut3dSize = gl.getUniformLocation(prog, isWebGL2 ? 'u_lut3dSize' : 'u_lutSize');
       gl.uniform1f(u_lut3dSize, lut3dSize);
 
       const inverted = params && params.inverted ? 1.0 : 0.0;
@@ -329,6 +360,9 @@ function runJob(job) {
       gl.uniform1f(u_inverted, inverted);
       const u_inversionMode = gl.getUniformLocation(prog, 'u_inversionMode');
       gl.uniform1f(u_inversionMode, (params && params.inversionMode === 'log') ? 1.0 : 0.0);
+      gl.uniform1f(gl.getUniformLocation(prog, 'u_linearDomainInversion'), params.linearDomainInversion ? 1 : 0);
+      gl.uniform1f(gl.getUniformLocation(prog, 'u_saturation'), params.saturation ?? 0);
+      gl.uniform1f(gl.getUniformLocation(prog, 'u_useSaturation'), params.saturation ? 1 : 0);
       
       // Compute WB gains using the correct formula (matches server/client)
       const [rBal, gBal, bBal] = computeWBGains({
@@ -424,15 +458,14 @@ function runJob(job) {
       gl.uniform1f(gl.getUniformLocation(prog, 'u_useHSL'), 1.0); // Always enabled, no-op if params are 0
       gl.uniform1f(gl.getUniformLocation(prog, 'u_useSplitTone'), 1.0); // Always enabled, no-op if sat=0
       gl.uniform1f(gl.getUniformLocation(prog, 'u_lutIntensity'), params?.lut3dIntensity ?? 1.0);
-      gl.uniform1f(gl.getUniformLocation(prog, 'u_lutSize'), lut3dSize);
 
       // Split Toning Uniforms
       const splitToning = params?.splitToning || {};
-      gl.uniform1f(gl.getUniformLocation(prog, 'u_splitHighlightHue'), (splitToning.highlights?.hue ?? 0) / 360.0);
+      gl.uniform1f(gl.getUniformLocation(prog, 'u_splitHighlightHue'), (splitToning.highlights?.hue ?? 30) / 360.0);
       gl.uniform1f(gl.getUniformLocation(prog, 'u_splitHighlightSat'), (splitToning.highlights?.saturation ?? 0) / 100.0);
       gl.uniform1f(gl.getUniformLocation(prog, 'u_splitMidtoneHue'), (splitToning.midtones?.hue ?? 0) / 360.0);
       gl.uniform1f(gl.getUniformLocation(prog, 'u_splitMidtoneSat'), (splitToning.midtones?.saturation ?? 0) / 100.0);
-      gl.uniform1f(gl.getUniformLocation(prog, 'u_splitShadowHue'), (splitToning.shadows?.hue ?? 0) / 360.0);
+      gl.uniform1f(gl.getUniformLocation(prog, 'u_splitShadowHue'), (splitToning.shadows?.hue ?? 220) / 360.0);
       gl.uniform1f(gl.getUniformLocation(prog, 'u_splitShadowSat'), (splitToning.shadows?.saturation ?? 0) / 100.0);
       gl.uniform1f(gl.getUniformLocation(prog, 'u_splitBalance'), (splitToning.balance ?? 0) / 100.0);
 
@@ -445,12 +478,8 @@ function runJob(job) {
       // Wait for GPU to finish before reading pixels
       gl.finish();
 
-      // Cleanup GL resources to prevent leaks
-      gl.deleteTexture(tex);
-      gl.deleteTexture(toneCurveTex);
-      if (lut3dTex) gl.deleteTexture(lut3dTex);
-      gl.deleteBuffer(vbo);
-      // Note: shader program is cached (Q19) — do NOT delete it here
+      const error = gl.getError();
+      if (error !== gl.NO_ERROR || gl.isContextLost()) throw new Error('gpu_render_failed: ' + error);
 
       // Encode canvas to JPEG and return
       canvas.toBlob((blobOut) => {
@@ -464,7 +493,7 @@ function runJob(job) {
           // Uint8Array is structured-clone-safe across contextBridge (zero-copy),
           // unlike Node's Buffer subclass.
           const bytes = new Uint8Array(arrBuf);
-          window.__gpu.sendResult({ jobId, ok:true, width: canvas.width, height: canvas.height, jpegBytes: bytes });
+          window.__gpu.sendResult({ jobId, ok:true, width: outputWidth, height: outputHeight, jpegBytes: bytes });
         };
         reader.onerror = () => {
           window.__gpu.sendResult({ jobId, ok:false, error:'blob_read_failed' });
@@ -474,6 +503,10 @@ function runJob(job) {
     } catch (err) {
       window.__gpu.sendResult({ jobId, ok:false, error: (err && err.message) || String(err) });
     } finally {
+      if (tex) gl.deleteTexture(tex);
+      if (toneCurveTex) gl.deleteTexture(toneCurveTex);
+      if (lut3dTex) gl.deleteTexture(lut3dTex);
+      if (vbo) gl.deleteBuffer(vbo);
       if (!isRaw && source && source.close) source.close();
     }
   };
@@ -485,9 +518,12 @@ function runJob(job) {
     runPipeline(pixels, image.width, image.height, true);
   } else {
     // Standard blob path
-    const blob = new Blob([image.bytes], { type: image.mime || 'image/jpeg' });
-    createImageBitmap(blob).then((bmp) => {
-      runPipeline(bmp, bmp.width, bmp.height, false);
+    const bytes = image.bytes instanceof Uint8Array ? image.bytes : new Uint8Array(image.bytes);
+    const jpegParts = storedJpegParts(bytes);
+    const blob = new Blob(jpegParts || [bytes], { type: image.mime || 'image/jpeg' });
+    const decoderOffset = jpegParts ? 0 : (params.rotationOffset ?? 0);
+    createImageBitmap(blob, { imageOrientation: 'from-image', premultiplyAlpha: 'none' }).then((bmp) => {
+      runPipeline(bmp, bmp.width, bmp.height, false, decoderOffset);
     }).catch((e) => {
       window.__gpu.sendResult({ jobId, ok:false, error:'decode_failed: ' + (e && e.message) });
     });

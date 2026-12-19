@@ -1,4 +1,6 @@
 const express = require('express');
+const { photoForClient, METADATA_COLUMNS, METADATA_JOINS, camera, lens, photographer, countMetadata } = require('../utils/photo-metadata-sql');
+const { captureDateSql, captureFractionSql } = require('../utils/capture-time');
 const router = express.Router();
 const fs = require('fs');
 const fsPromises = require('fs').promises;
@@ -13,20 +15,21 @@ async function pathExists(p) {
 }
 const path = require('path');
 const sharp = require('sharp');
+const { randomUUID } = require('node:crypto');
 sharp.cache(false);
 const { buildPipeline } = require('../services/filmlab-service');
-const { runAsync, allAsync, getAsync, validatePhotoUpdate, paginateQuery } = require('../utils/db-helpers');
+const { runAsync, allAsync, getAsync, withTransaction, validatePhotoUpdate, paginateQuery } = require('../utils/db-helpers');
 const { buildSourceTypeClause, isFilmPipelineSource } = require('../../packages/shared/photographyMode');
 const { isPathConfined, safeUnlink } = require('../utils/path-security');
 const { savePhotoTags, attachTagsToPhotos } = require('../services/tag-service');
 const { uploadsDir } = require('../config/paths');
 const { uploadDefault } = require('../config/multer');
-const { moveFileSync } = require('../utils/file-helpers');
 const PreparedStmt = require('../utils/prepared-statements');
-const { generatePositiveThumb, cleanupOldThumb } = require('../services/thumb-service');
-const { isValidLatLng } = require('@filmgallery/shared/mapUtils');
-const { formatExifDateTime } = require('../services/exif-service');
+const { buildExifData, writeExifWithExiftool } = require('../services/exif-service');
+const { getPhotoForExport, resolveDownloadSource } = require('../services/download-service');
+const { storePositive } = require('../services/positive-storage');
 const renderPool = require('../services/render-worker-pool');
+const { sharpFrom16Bit, sharpFromSrgb8, readRenderPixels } = require('../services/render-16bit');
 
 // Film Curve support
 const { applyFilmCurve, FILM_CURVE_PROFILES } = require('../../packages/shared/filmLabCurve');
@@ -103,7 +106,7 @@ function buildCurveLUT(points) {
 
 // Get all photos with optional filtering
 router.get('/', async (req, res, next) => {
-  const { camera, lens, photographer, location_id, film, year, month, ym, q, favorite, mode, album_id, session_id, include_deleted, sort, order } = req.query;
+  const { camera: cameraFilter, lens: lensFilter, photographer: photographerFilter, location_id, film, year, month, ym, q, favorite, mode, album_id, session_id, include_deleted, sort, order } = req.query;
 
   const toArray = (v) => {
     if (v === undefined || v === null) return [];
@@ -112,9 +115,9 @@ router.get('/', async (req, res, next) => {
     return v === '' ? [] : [v];
   };
 
-  const cameras = toArray(camera);
-  const lenses = toArray(lens);
-  const photographers = toArray(photographer);
+  const cameras = toArray(cameraFilter);
+  const lenses = toArray(lensFilter);
+  const photographers = toArray(photographerFilter);
   
   // Parse location IDs: regular numbers or "user::CityName" for user-entered cities
   const rawLocations = toArray(location_id);
@@ -143,54 +146,22 @@ router.get('/', async (req, res, next) => {
     // Check if locations table exists
     const locationsTableExists = await getAsync("SELECT name FROM sqlite_master WHERE type='table' AND name='locations'", []);
 
-  let sql = locationsTableExists ? `
-    SELECT p.*, r.title as roll_title, l.city_name, l.country_name, COALESCE(f.name, r.film_type) AS film_name,
-           COALESCE(cam.name, rcam.name) AS camera_equip_name, 
-           COALESCE(cam.brand, rcam.brand) AS camera_equip_brand, 
-           COALESCE(cam.mount, rcam.mount) AS camera_equip_mount,
-           COALESCE(cam.has_fixed_lens, rcam.has_fixed_lens) AS has_fixed_lens, 
-           COALESCE(cam.fixed_lens_focal_length, rcam.fixed_lens_focal_length) AS fixed_lens_focal_length, 
-           COALESCE(cam.fixed_lens_max_aperture, rcam.fixed_lens_max_aperture) AS fixed_lens_max_aperture,
-           COALESCE(lens.name, rlens.name) AS lens_equip_name, 
-           COALESCE(lens.brand, rlens.brand) AS lens_equip_brand,
-           COALESCE(lens.focal_length_min, rlens.focal_length_min) AS lens_equip_focal_min, 
-           COALESCE(lens.focal_length_max, rlens.focal_length_max) AS lens_equip_focal_max,
-           COALESCE(lens.max_aperture, rlens.max_aperture) AS lens_equip_max_aperture,
-           flash.name AS flash_equip_name, flash.brand AS flash_equip_brand, flash.guide_number AS flash_equip_gn
-     FROM photos p
-     LEFT JOIN rolls r ON p.roll_id = r.id
-     LEFT JOIN locations l ON p.location_id = l.id
+  let sql = `
+    SELECT p.*, ${METADATA_COLUMNS}, r.title as roll_title, COALESCE(f.name, r.film_type) AS film_name,
+      ${locationsTableExists ? 'l.city_name, l.country_name' : 'NULL AS city_name, NULL AS country_name'},
+      meta_camera.name AS camera_equip_name, meta_camera.brand AS camera_equip_brand, meta_camera.mount AS camera_equip_mount,
+      meta_camera.has_fixed_lens, meta_camera.fixed_lens_focal_length, meta_camera.fixed_lens_max_aperture,
+      meta_lens.name AS lens_equip_name, meta_lens.brand AS lens_equip_brand,
+      meta_lens.focal_length_min AS lens_equip_focal_min, meta_lens.focal_length_max AS lens_equip_focal_max,
+      meta_lens.max_aperture AS lens_equip_max_aperture,
+      flash.name AS flash_equip_name, flash.brand AS flash_equip_brand, flash.guide_number AS flash_equip_gn
+    FROM photos p
+    LEFT JOIN rolls r ON p.roll_id = r.id
+    ${METADATA_JOINS}
+    ${locationsTableExists ? 'LEFT JOIN locations l ON p.location_id = l.id' : ''}
     LEFT JOIN films f ON r.filmId = f.id
-    LEFT JOIN equip_cameras cam ON p.camera_equip_id = cam.id
-    LEFT JOIN equip_cameras rcam ON r.camera_equip_id = rcam.id
-    LEFT JOIN equip_lenses lens ON p.lens_equip_id = lens.id
-    LEFT JOIN equip_lenses rlens ON r.lens_equip_id = rlens.id
     LEFT JOIN equip_flashes flash ON p.flash_equip_id = flash.id
-    WHERE 1=1
-  ` : `
-    SELECT p.*, r.title as roll_title, NULL as city_name, NULL as country_name, COALESCE(f.name, r.film_type) AS film_name,
-           COALESCE(cam.name, rcam.name) AS camera_equip_name, 
-           COALESCE(cam.brand, rcam.brand) AS camera_equip_brand, 
-           COALESCE(cam.mount, rcam.mount) AS camera_equip_mount,
-           COALESCE(cam.has_fixed_lens, rcam.has_fixed_lens) AS has_fixed_lens, 
-           COALESCE(cam.fixed_lens_focal_length, rcam.fixed_lens_focal_length) AS fixed_lens_focal_length, 
-           COALESCE(cam.fixed_lens_max_aperture, rcam.fixed_lens_max_aperture) AS fixed_lens_max_aperture,
-           COALESCE(lens.name, rlens.name) AS lens_equip_name, 
-           COALESCE(lens.brand, rlens.brand) AS lens_equip_brand,
-           COALESCE(lens.focal_length_min, rlens.focal_length_min) AS lens_equip_focal_min, 
-           COALESCE(lens.focal_length_max, rlens.focal_length_max) AS lens_equip_focal_max,
-           COALESCE(lens.max_aperture, rlens.max_aperture) AS lens_equip_max_aperture,
-           flash.name AS flash_equip_name, flash.brand AS flash_equip_brand, flash.guide_number AS flash_equip_gn
-     FROM photos p
-     LEFT JOIN rolls r ON p.roll_id = r.id
-     LEFT JOIN films f ON r.filmId = f.id
-    LEFT JOIN equip_cameras cam ON p.camera_equip_id = cam.id
-    LEFT JOIN equip_cameras rcam ON r.camera_equip_id = rcam.id
-    LEFT JOIN equip_lenses lens ON p.lens_equip_id = lens.id
-    LEFT JOIN equip_lenses rlens ON r.lens_equip_id = rlens.id
-    LEFT JOIN equip_flashes flash ON p.flash_equip_id = flash.id
-    WHERE 1=1
-  `;
+    WHERE 1=1`;
   const params = [];
 
   // Mode filter (source_type): film / digital / all
@@ -212,7 +183,7 @@ router.get('/', async (req, res, next) => {
 
   // Album filter (M2M via album_photos)
   if (album_id === 'none' || album_id === 'uncategorized') {
-    sql += ` AND NOT EXISTS (SELECT 1 FROM album_photos ap WHERE ap.photo_id = p.id)`;
+    sql += ` AND NOT EXISTS (SELECT 1 FROM album_photos ap JOIN albums a ON a.id = ap.album_id AND a.deleted_at IS NULL WHERE ap.photo_id = p.id)`;
   } else if (album_id) {
     const aid = parseInt(album_id, 10);
     if (Number.isNaN(aid)) return res.status(400).json({ error: 'Invalid album_id' });
@@ -221,67 +192,26 @@ router.get('/', async (req, res, next) => {
   }
 
   // Soft-delete filter (default: exclude deleted)
-  if (include_deleted !== 'true') {
+  const deletedOnly = req.query.deleted === 'only';
+  if (deletedOnly) {
+    sql += ' AND p.deleted_at IS NOT NULL';
+  } else if (include_deleted !== 'true') {
     sql += ` AND p.deleted_at IS NULL`;
   }
 
   // Full-text search (q parameter)
   if (q && typeof q === 'string' && q.trim()) {
-    const searchTerm = `%${q.trim()}%`;
-    sql += ` AND (
-      p.caption LIKE ? 
-      OR p.notes LIKE ?
-      OR r.title LIKE ?
-      OR p.camera LIKE ?
-      OR p.lens LIKE ?
-      OR f.name LIKE ?
-      OR cam.brand LIKE ?
-      OR cam.model LIKE ?
-    )`;
-    params.push(searchTerm, searchTerm, searchTerm, searchTerm, searchTerm, searchTerm, searchTerm, searchTerm);
+    const columns = ['p.filename', 'p.original_filename', 'p.caption', 'p.notes', 'r.title',
+      camera.value, lens.value, photographer.value, 'f.name', 'meta_camera.brand', 'meta_camera.model'];
+    sql += ' AND (' + columns.map(column => `instr(lower(${column}), lower(?)) > 0`).join(' OR ') + ')';
+    params.push(...columns.map(() => q.trim()));
   }
 
-  if (cameras.length) {
-    // Check photo's camera, photo's camera_equip, or roll's camera_equip
-    const cameraConditions = [
-      ...cameras.map(() => `p.camera = ?`),
-      ...cameras.map(() => `cam.name = ?`),
-      ...cameras.map(() => `rcam.name = ?`)
-    ];
-    sql += ` AND (${cameraConditions.join(' OR ')})`;
-    cameras.forEach(c => { params.push(c); });
-    cameras.forEach(c => { params.push(c); });
-    cameras.forEach(c => { params.push(c); });
-  }
-
-  if (lenses.length) {
-    // Match against:
-    // 1) p.lens (legacy text field on photos)
-    // 2) lens.name (from photo's equip_lenses)
-    // 3) rlens.name (from roll's equip_lenses, for photos inheriting from roll)
-    // 4) Virtual lens from photo's fixed-lens camera
-    // 5) Virtual lens from roll's fixed-lens camera
-    // Note: Use CASE to handle integer apertures (f/11 not f/11.0)
-    const virtualLensExpr = (alias) => `(${alias}.has_fixed_lens = 1 AND (${alias}.name || ' ' || CAST(${alias}.fixed_lens_focal_length AS INTEGER) || 'mm f/' || CASE WHEN ${alias}.fixed_lens_max_aperture = CAST(${alias}.fixed_lens_max_aperture AS INTEGER) THEN CAST(${alias}.fixed_lens_max_aperture AS INTEGER) ELSE ${alias}.fixed_lens_max_aperture END) IN (${lenses.map(()=>'?').join(',')}))`;
-    const lensConditions = [
-      `p.lens IN (${lenses.map(()=>'?').join(',')})`,
-      `lens.name IN (${lenses.map(()=>'?').join(',')})`,
-      `rlens.name IN (${lenses.map(()=>'?').join(',')})`,
-      virtualLensExpr('cam'),
-      virtualLensExpr('rcam')
-    ];
-    sql += ` AND (${lensConditions.join(' OR ')})`;
-    lenses.forEach(l => { params.push(l); });
-    lenses.forEach(l => { params.push(l); });
-    lenses.forEach(l => { params.push(l); });
-    lenses.forEach(l => { params.push(l); });
-    lenses.forEach(l => { params.push(l); });
-  }
-
-  if (photographers.length) {
-    const ps = photographers.map(() => `p.photographer = ?`).join(' OR ');
-    sql += ` AND (${ps})`;
-    photographers.forEach(pv => { params.push(pv); });
+  for (const [values, expression] of [[cameras, camera.value], [lenses, lens.value], [photographers, photographer.value]]) {
+    if (values.length) {
+      sql += ` AND (${expression}) IN (${values.map(() => '?').join(', ')})`;
+      params.push(...values);
+    }
   }
 
   // Location filter: handle both location IDs and user-entered city names
@@ -312,10 +242,10 @@ router.get('/', async (req, res, next) => {
   if (years.length || months.length || yms.length) {
     const parts = [];
     if (yms.length) {
-      parts.push(`strftime('%Y-%m', p.date_taken) IN (${yms.map(()=>'?').join(',')})`); params.push(...yms);
+      parts.push(`strftime('%Y-%m', ${captureDateSql('p')}) IN (${yms.map(()=>'?').join(',')})`); params.push(...yms);
     } else {
-      if (years.length) { parts.push(`strftime('%Y', p.date_taken) IN (${years.map(()=>'?').join(',')})`); params.push(...years); }
-      if (months.length) { parts.push(`strftime('%m', p.date_taken) IN (${months.map(()=>'?').join(',')})`); params.push(...months); }
+      if (years.length) { parts.push(`strftime('%Y', ${captureDateSql('p')}) IN (${years.map(()=>'?').join(',')})`); params.push(...years); }
+      if (months.length) { parts.push(`strftime('%m', ${captureDateSql('p')}) IN (${months.map(()=>'?').join(',')})`); params.push(...months); }
     }
     if (parts.length) sql += ` AND (${parts.join(' AND ')})`;
   }
@@ -325,11 +255,17 @@ router.get('/', async (req, res, next) => {
     sql += ` AND IFNULL(CAST(p.rating AS INTEGER), 0) <> 0`;
   }
 
-  const SORT_COLUMNS = { date_taken: 'p.date_taken', rating: 'p.rating', id: 'p.id' };
-  const sortColumn = SORT_COLUMNS[sort] || SORT_COLUMNS.date_taken;
+  const SORT_COLUMNS = { date_taken: 'effective_date_taken', rating: 'p.rating', id: 'p.id' };
+  const sortColumn = deletedOnly ? 'p.deleted_at' : SORT_COLUMNS[sort] || SORT_COLUMNS.date_taken;
   const sortOrder = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
-  const nullsLast = sortColumn === 'p.date_taken' ? ' NULLS LAST' : '';
-  sql += ` ORDER BY ${sortColumn} ${sortOrder}${nullsLast}, p.id DESC`;
+  if (sortColumn === 'effective_date_taken') {
+    sql += ` ORDER BY effective_date_taken ${sortOrder} NULLS LAST, effective_time_taken ${sortOrder} NULLS LAST`;
+    sql += mode === 'digital'
+      ? `, ${captureFractionSql('p')} ${sortOrder}, p.id ${sortOrder}`
+      : ', p.id DESC';
+  } else {
+    sql += ` ORDER BY ${sortColumn} ${sortOrder}, p.id DESC`;
+  }
 
   // Y.1 (P0-3): opt-in pagination. When `?page=N` is provided, return
   // { data, total, page, pageSize, hasMore } and apply LIMIT/OFFSET.
@@ -340,14 +276,13 @@ router.get('/', async (req, res, next) => {
   const normalized = (rows || []).map(r => {
     const fullPath = r.positive_rel_path || r.full_rel_path || null;
     const thumbPath = r.positive_thumb_rel_path || r.thumb_rel_path || null;
-    return Object.assign({}, r, {
-      full_rel_path: fullPath,
-      thumb_rel_path: thumbPath,
-    });
+    return { ...photoForClient(r), full_rel_path: fullPath, thumb_rel_path: thumbPath };
   });
   const withTags = await attachTagsToPhotos(normalized);
   if (pageResult.paginated) {
-    res.json({ ...pageResult.payload, data: withTags });
+    const identity = req.query.include_library_id === '1'
+      ? { libraryId: await require('../services/album-operations').libraryId() } : {};
+    res.json({ ...pageResult.payload, ...identity, data: withTags });
   } else {
     // X-Total-Count header lets clients opt-in without changing response shape
     res.setHeader('X-Total-Count', String(withTags.length));
@@ -372,51 +307,19 @@ router.get('/facets', async (req, res, next) => {
     }
 
     const ymRows = await allAsync(
-      `SELECT strftime('%Y', p.date_taken) AS year, strftime('%m', p.date_taken) AS month, COUNT(*) AS count
+      `SELECT strftime('%Y', ${captureDateSql('p')}) AS year, strftime('%m', ${captureDateSql('p')}) AS month, COUNT(*) AS count
        FROM photos p
-       WHERE ${where} AND p.date_taken IS NOT NULL
+       WHERE ${where} AND ${captureDateSql('p')} IS NOT NULL
        GROUP BY year, month
        ORDER BY year DESC, month DESC`,
       params
     );
 
-    const cameraRows = await allAsync(
-      `SELECT value, COUNT(DISTINCT pid) AS count FROM (
-         SELECT p.id AS pid, p.camera AS value FROM photos p
-           WHERE ${where} AND p.camera IS NOT NULL AND p.camera != ''
-         UNION ALL
-         SELECT p.id AS pid, cam.name AS value FROM photos p
-           JOIN equip_cameras cam ON p.camera_equip_id = cam.id
-           WHERE ${where}
-         UNION ALL
-         SELECT p.id AS pid, rcam.name AS value FROM photos p
-           JOIN rolls r ON p.roll_id = r.id
-           JOIN equip_cameras rcam ON r.camera_equip_id = rcam.id
-           WHERE ${where}
-       )
-       GROUP BY value
-       ORDER BY count DESC, value ASC`,
-      [...params, ...params, ...params]
-    );
-
-    const lensRows = await allAsync(
-      `SELECT value, COUNT(DISTINCT pid) AS count FROM (
-         SELECT p.id AS pid, p.lens AS value FROM photos p
-           WHERE ${where} AND p.lens IS NOT NULL AND p.lens != ''
-         UNION ALL
-         SELECT p.id AS pid, lens.name AS value FROM photos p
-           JOIN equip_lenses lens ON p.lens_equip_id = lens.id
-           WHERE ${where}
-         UNION ALL
-         SELECT p.id AS pid, rlens.name AS value FROM photos p
-           JOIN rolls r ON p.roll_id = r.id
-           JOIN equip_lenses rlens ON r.lens_equip_id = rlens.id
-           WHERE ${where}
-       )
-       GROUP BY value
-       ORDER BY count DESC, value ASC`,
-      [...params, ...params, ...params]
-    );
+    const [cameraRows, lensRows, photographerRows] = await Promise.all([
+      allAsync(countMetadata('camera', where), params),
+      allAsync(countMetadata('lens', where), params),
+      allAsync(countMetadata('photographer', where), params)
+    ]);
 
     const yearsMap = new Map();
     for (const row of ymRows) {
@@ -434,6 +337,7 @@ router.get('/facets', async (req, res, next) => {
       years: [...yearsMap.values()],
       cameras: cameraRows,
       lenses: lensRows,
+      photographers: photographerRows,
     });
   } catch (err) {
     next(err);
@@ -461,22 +365,17 @@ router.get('/random', async (req, res, next) => {
   const sql = `
     SELECT p.*, 
            r.title as roll_title,
-           p.date_taken as date,
+           ${METADATA_COLUMNS},
+           ${captureDateSql('p')} as date,
            f.name AS film_name,
            r.iso AS roll_iso,
            f.iso AS film_iso,
-           COALESCE(
-              (SELECT brand || ' ' || model FROM equip_cameras WHERE id = p.camera_equip_id),
-              p.camera
-           ) as camera_name,
-           COALESCE(
-              (SELECT name FROM equip_lenses WHERE id = p.lens_equip_id),
-              p.lens
-           ) as lens_name,
+           ${camera.value} AS camera_name, ${lens.value} AS lens_name,
            COALESCE(loc.city_name, p.city) as city,
            (SELECT GROUP_CONCAT(a.title, ', ') FROM album_photos ap JOIN albums a ON a.id = ap.album_id AND a.deleted_at IS NULL WHERE ap.photo_id = p.id) AS album_names
     FROM photos p
     LEFT JOIN rolls r ON p.roll_id = r.id
+    ${METADATA_JOINS}
     LEFT JOIN films f ON f.id = r.filmId
     LEFT JOIN locations loc ON loc.id = p.location_id
     WHERE (p.full_rel_path IS NOT NULL OR p.positive_rel_path IS NOT NULL)
@@ -488,7 +387,7 @@ router.get('/random', async (req, res, next) => {
   params.push(limit);
   try {
     const rows = await allAsync(sql, params);
-    res.json(rows);
+    res.json(rows.map(photoForClient));
   } catch (err) {
     next(err);
   }
@@ -506,25 +405,19 @@ router.get('/single/:id', async (req, res, next) => {
     const locationsTableExists = await getAsync(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='locations'", []
     );
-    const sql = locationsTableExists
-      ? `SELECT p.*, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title,
-                l.city_name, l.country_name
+    const sql = `SELECT p.*, ${METADATA_COLUMNS}, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title,
+                ${locationsTableExists ? 'l.city_name, l.country_name' : 'NULL AS city_name, NULL AS country_name'}
          FROM photos p
          LEFT JOIN rolls r ON r.id = p.roll_id
+         ${METADATA_JOINS}
          LEFT JOIN films f ON f.id = r.filmId
-         LEFT JOIN locations l ON p.location_id = l.id
-         WHERE p.id = ?`
-      : `SELECT p.*, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title,
-                NULL AS city_name, NULL AS country_name
-         FROM photos p
-         LEFT JOIN rolls r ON r.id = p.roll_id
-         LEFT JOIN films f ON f.id = r.filmId
-         WHERE p.id = ?`;
+         ${locationsTableExists ? 'LEFT JOIN locations l ON p.location_id = l.id' : ''}
+         WHERE p.id = ? AND p.deleted_at IS NULL`;
     const photo = await getAsync(sql, [id]);
     if (!photo) {
       return res.status(404).json({ error: 'Photo not found' });
     }
-    const withTags = await attachTagsToPhotos([photo]);
+    const withTags = await attachTagsToPhotos([photoForClient(photo)]);
     res.json(withTags[0]);
   } catch (err) {
     next(err);
@@ -538,9 +431,10 @@ router.get('/favorites', async (req, res, next) => {
   console.log('[GET] /api/photos/favorites');
   const { mode } = req.query;
   let sql = `
-    SELECT p.*, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title
+    SELECT p.*, ${METADATA_COLUMNS}, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title
     FROM photos p
     LEFT JOIN rolls r ON r.id = p.roll_id
+    ${METADATA_JOINS}
     LEFT JOIN films f ON f.id = r.filmId
     WHERE IFNULL(CAST(p.rating AS INTEGER), 0) <> 0
       AND p.deleted_at IS NULL
@@ -558,7 +452,7 @@ router.get('/favorites', async (req, res, next) => {
     const pageResult = await paginateQuery(sql, params, req.query);
     const rows = pageResult.rows || (pageResult.payload && pageResult.payload.data) || [];
     console.log(`[GET] Favorites found: ${rows.length}`);
-    const withTags = await attachTagsToPhotos(rows);
+    const withTags = await attachTagsToPhotos(rows.map(photoForClient));
     if (pageResult.paginated) {
       res.json({ ...pageResult.payload, data: withTags });
     } else {
@@ -574,18 +468,19 @@ router.get('/favorites', async (req, res, next) => {
 router.get('/negatives', async (req, res, next) => {
   console.log('[GET] /api/photos/negatives');
   const sql = `
-    SELECT p.*, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title
+    SELECT p.*, ${METADATA_COLUMNS}, COALESCE(f.name, r.film_type) AS film_name, r.title AS roll_title
     FROM photos p
     JOIN rolls r ON r.id = p.roll_id
+    ${METADATA_JOINS}
     LEFT JOIN films f ON f.id = r.filmId
-    WHERE IFNULL(CAST(p.is_negative_source AS INTEGER), 0) = 1
+    WHERE p.deleted_at IS NULL AND IFNULL(CAST(p.is_negative_source AS INTEGER), 0) = 1
       AND (p.source_type = 'film' OR p.source_type IS NULL)
     ORDER BY p.id DESC
   `;
   try {
     const pageResult = await paginateQuery(sql, [], req.query);
     const rows = pageResult.rows || (pageResult.payload && pageResult.payload.data) || [];
-    const withTags = await attachTagsToPhotos(rows);
+    const withTags = await attachTagsToPhotos(rows.map(photoForClient));
     if (pageResult.paginated) {
       res.json({ ...pageResult.payload, data: withTags });
     } else {
@@ -600,47 +495,28 @@ router.get('/negatives', async (req, res, next) => {
 // update photo (adds tags support)
 router.put('/:id', async (req, res, next) => {
   const id = req.params.id;
-  const { frame_number, caption, taken_at, rating, tags, date_taken, time_taken, location_id, detail_location, latitude, longitude, altitude, location_name, country, city, camera, lens, photographer, aperture, shutter_speed, iso, focal_length, camera_equip_id, lens_equip_id, flash_equip_id, scanner_equip_id, scan_resolution, scan_software, scan_lab, scan_date, scan_cost, scan_notes } = req.body;
+  const { frame_number, caption, rating, tags, location_id, detail_location, location_name, country, city, aperture, shutter_speed, iso, focal_length, flash_equip_id, scanner_equip_id, scan_resolution, scan_software, scan_lab, scan_date, scan_cost, scan_notes } = req.body;
   // Y.3 (P0-5): redact PII from logs. Full req.body may contain GPS coords
   // (latitude/longitude/altitude), location names, and photographer identity.
   // Log only the id + which fields are being updated (key presence, not values).
   const updatedKeys = Object.keys(req.body || {}).filter(k => k !== 'tags');
   console.log(`[PUT] Update photo ${id} fields=[${updatedKeys.join(',')}]`);
 
-  // Validate latitude/longitude range if either is present in the body.
-  // Both null (unset) is allowed; mixed null/non-null or out-of-range is not.
-  if ('latitude' in (req.body || {}) || 'longitude' in (req.body || {})) {
-    if (!isValidLatLng(latitude ?? null, longitude ?? null)) {
-      return res.status(400).json({ error: 'invalid latitude/longitude (must be both null or both in range ±90/±180)' });
-    }
-  }
-
   const updates = [];
   const params = [];
   if (frame_number !== undefined) { updates.push('frame_number=?'); params.push(frame_number); }
   if (caption !== undefined) { updates.push('caption=?'); params.push(caption); }
-  if (taken_at !== undefined) { updates.push('taken_at=?'); params.push(taken_at); }
   if (rating !== undefined) { updates.push('rating=?'); params.push(parseInt(rating)); }
-  if (date_taken !== undefined) { updates.push('date_taken=?'); params.push(date_taken); }
-  if (time_taken !== undefined) { updates.push('time_taken=?'); params.push(time_taken); }
   if (location_id !== undefined) { updates.push('location_id=?'); params.push(location_id); }
   if (detail_location !== undefined) { updates.push('detail_location=?'); params.push(detail_location); }
-  if (latitude !== undefined) { updates.push('latitude=?'); params.push(latitude); }
-  if (longitude !== undefined) { updates.push('longitude=?'); params.push(longitude); }
-  if (altitude !== undefined) { updates.push('altitude=?'); params.push(altitude); }
   if (location_name !== undefined) { updates.push('location_name=?'); params.push(location_name); }
   if (country !== undefined) { updates.push('country=?'); params.push(country); }
   if (city !== undefined) { updates.push('city=?'); params.push(city); }
-  if (camera !== undefined) { updates.push('camera=?'); params.push(camera); }
-  if (lens !== undefined) { updates.push('lens=?'); params.push(lens); }
-  if (photographer !== undefined) { updates.push('photographer=?'); params.push(photographer); }
   if (aperture !== undefined) { updates.push('aperture=?'); params.push(aperture !== null && aperture !== '' ? parseFloat(aperture) : null); }
   if (shutter_speed !== undefined) { updates.push('shutter_speed=?'); params.push(shutter_speed || null); }
   if (iso !== undefined) { updates.push('iso=?'); params.push(iso !== null && iso !== '' ? parseInt(iso) : null); }
   if (focal_length !== undefined) { updates.push('focal_length=?'); params.push(focal_length !== null && focal_length !== '' ? parseFloat(focal_length) : null); }
   // Equipment IDs
-  if (camera_equip_id !== undefined) { updates.push('camera_equip_id=?'); params.push(camera_equip_id); }
-  if (lens_equip_id !== undefined) { updates.push('lens_equip_id=?'); params.push(lens_equip_id); }
   if (flash_equip_id !== undefined) { updates.push('flash_equip_id=?'); params.push(flash_equip_id); }
   // Scanner/Scan info
   if (scanner_equip_id !== undefined) { updates.push('scanner_equip_id=?'); params.push(scanner_equip_id); }
@@ -651,53 +527,55 @@ router.put('/:id', async (req, res, next) => {
   if (scan_cost !== undefined) { updates.push('scan_cost=?'); params.push(scan_cost !== null && scan_cost !== '' ? parseFloat(scan_cost) : null); }
   if (scan_notes !== undefined) { updates.push('scan_notes=?'); params.push(scan_notes || null); }
 
-  if (!updates.length && tags === undefined) {
-    return res.json({ updated: 0 });
+  for (const key of ['notes', 'copyright']) {
+    if (req.body[key] !== undefined) {
+      if (req.body[key] !== null && typeof req.body[key] !== 'string') return res.status(400).json({ error: 'Invalid ' + key });
+      updates.push(key + '=?');
+      params.push(req.body[key] || null);
+    }
+  }
+  if (req.body.flash_state !== undefined) {
+    const state = req.body.flash_state;
+    if (state !== null && (!Number.isInteger(state) || state < 0 || state > 65535)) return res.status(400).json({ error: 'Invalid flash_state' });
+    updates.push('flash_state=?');
+    params.push(state);
   }
 
   try {
-    // Validate and initialize missing lat/lng from location city
-    const v = await validatePhotoUpdate(id, req.body);
-    let updated = 0;
-    if (updates.length) {
-      params.push(id);
-      const sql = `UPDATE photos SET ${updates.join(', ')} WHERE id=?`;
-      const result = await runAsync(sql, params);
-      updated = result && typeof result.changes === 'number' ? result.changes : 0;
-    }
-
-    let appliedTags;
-    if (tags !== undefined) {
-      console.log(`[PUT] About to save tags for photo ${id}:`, tags);
-      try {
-        appliedTags = await savePhotoTags(id, Array.isArray(tags) ? tags : []);
-        console.log(`[PUT] Tags saved successfully:`, appliedTags);
-      } catch (tagErr) {
-        console.error(`[PUT] savePhotoTags failed for photo ${id}:`, tagErr);
-        throw tagErr; // Re-throw to trigger outer catch
+    if (tags != null && !Array.isArray(tags)) return res.status(400).json({ error: 'tags must be an array' });
+    const result = await withTransaction(async () => {
+      const metadata = await validatePhotoUpdate(id, req.body);
+      for (const [key, value] of Object.entries(metadata)) {
+        updates.push(key + '=?');
+        params.push(value);
       }
-    }
-
-    // Auto-add location to roll if missing
-    if (v.location_id) {
-      const row = await getAsync('SELECT roll_id FROM photos WHERE id = ?', [id]);
-      if (row && row.roll_id) {
-        await runAsync('INSERT OR IGNORE INTO roll_locations (roll_id, location_id) VALUES (?, ?)', [row.roll_id, v.location_id]);
+      let updated = 0;
+      if (updates.length) {
+        params.push(id);
+        const sql = `UPDATE photos SET ${updates.join(', ')} WHERE id=?`;
+        const result = await runAsync(sql, params);
+        updated = result && typeof result.changes === 'number' ? result.changes : 0;
       }
-    }
 
-    // Add gear values to roll_gear with intelligent deduplication
-    if (camera || lens || photographer) {
-      const { addOrUpdateGear } = require('../services/gear-service');
-      const photo = await getAsync('SELECT roll_id FROM photos WHERE id = ?', [id]);
-      if (photo && photo.roll_id) {
-        if (camera) await addOrUpdateGear(photo.roll_id, 'camera', camera).catch(e => console.error('Add camera failed', e));
-        if (lens) await addOrUpdateGear(photo.roll_id, 'lens', lens).catch(e => console.error('Add lens failed', e));
-        if (photographer) await addOrUpdateGear(photo.roll_id, 'photographer', photographer).catch(e => console.error('Add photographer failed', e));
+      let appliedTags;
+      if (tags !== undefined) {
+        appliedTags = await savePhotoTags(id, tags || []);
       }
-    }
 
-    res.json({ ok: true, updated, tags: appliedTags });
+      // Add gear values to roll_gear with intelligent deduplication
+      const { camera, lens, photographer } = metadata;
+      if (camera || lens || photographer) {
+        const { addOrUpdateGear } = require('../services/gear-service');
+        const photo = await getAsync('SELECT roll_id FROM photos WHERE id = ?', [id]);
+        if (photo && photo.roll_id) {
+          if (camera) await addOrUpdateGear(photo.roll_id, 'camera', camera);
+          if (lens) await addOrUpdateGear(photo.roll_id, 'lens', lens);
+          if (photographer) await addOrUpdateGear(photo.roll_id, 'photographer', photographer);
+        }
+      }
+      return { ok: true, updated, tags: appliedTags };
+    });
+    res.json(result);
   } catch (err) {
     console.error('[PUT] Update photo error', err.message);
     console.error('[PUT] Stack trace:', err.stack);
@@ -705,227 +583,31 @@ router.put('/:id', async (req, res, next) => {
   }
 });
 
-// Update positive image from negative (FilmLab save)
-router.put('/:id/update-positive', uploadDefault.single('image'), async (req, res, next) => {
+async function saveUploadedPositive(req, res, next) {
   const id = req.params.id;
   if (!req.file) return res.status(400).json({ error: 'image file required' });
-
   try {
-    const row = await PreparedStmt.getAsync('photos.getByRollSimple', [id]);
-
-    if (!row) return res.status(404).json({ error: 'Photo not found' });
-    if (!isFilmPipelineSource(row.source_type)) {
-      return res.status(409).json({
-        error: 'source_type_mismatch',
-        message: 'This endpoint only accepts film photos; use /api/digital-develop/* for digital photos.',
-        sourceType: row.source_type,
-        photoId: id
-      });
+    const photo = await getAsync('SELECT * FROM photos WHERE id = ? AND deleted_at IS NULL', [id]);
+    if (!photo) return res.status(404).json({ error: 'Photo not found' });
+    if (!isFilmPipelineSource(photo.source_type)) {
+      return res.status(409).json({ error: 'source_type_mismatch', sourceType: photo.source_type, photoId: id });
     }
-
-    const rollId = row.roll_id;
-    const frameNum = row.frame_number || '00';
-    const folderName = String(rollId);
-    
-    // Ensure full directory exists
-    const fullDir = path.join(uploadsDir, 'rolls', folderName, 'full');
-    if (!(await pathExists(fullDir))) (await fsPromises.mkdir(fullDir, { recursive: true }));
-
-    // Stable filename: rollID_frame.jpg
-    const newFileName = `${rollId}_${frameNum}.jpg`;
-    const newFullRelPath = path.join('rolls', folderName, 'full', newFileName).replace(/\\/g, '/');
-    const newFullPath = path.join(fullDir, newFileName);
-
-    // Move uploaded file to new path
-    try {
-        console.log(`[UPDATE-POSITIVE] Moving file from ${req.file.path} to ${newFullPath}`);
-        moveFileSync(req.file.path, newFullPath);
-    } catch (moveErr) {
-        console.error('[UPDATE-POSITIVE] Move failed:', moveErr);
-        return next(moveErr);
-    }
-
-    // Try to delete the old positive file if it existed and is different
-    // v4-review: use safeUnlink to enforce path confinement on DB-derived paths
-    if (row.positive_rel_path && row.positive_rel_path !== newFullRelPath) {
-        await safeUnlink(uploadsDir, row.positive_rel_path, { label: 'UPDATE-POSITIVE', silent: true });
-    } else if (row.full_rel_path && row.full_rel_path !== newFullRelPath) {
-        await safeUnlink(uploadsDir, row.full_rel_path, { label: 'UPDATE-POSITIVE', silent: true });
-    }
-
-    // Generate positive thumbnail via shared thumb-service
-    let relThumb = null;
-    try {
-      const thumbResult = await generatePositiveThumb(newFullPath, rollId, frameNum);
-      relThumb = thumbResult.relPath;
-      // Cleanup previous positive thumb if path changed
-      cleanupOldThumb(row.positive_thumb_rel_path, relThumb);
-      console.log(`[UPDATE-POSITIVE] Generated positive thumb: ${relThumb}`);
-    } catch (sharpErr) {
-      console.error('[UPDATE-POSITIVE] Thumbnail generation failed:', sharpErr.message);
-    }
-
-    // Update DB: set positive_rel_path, full_rel_path, positive_thumb_rel_path, and updated_at
-    try {
-        const sql = relThumb
-          ? 'UPDATE photos SET full_rel_path = ?, positive_rel_path = ?, positive_thumb_rel_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-          : 'UPDATE photos SET full_rel_path = ?, positive_rel_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?';
-        const params = relThumb
-          ? [newFullRelPath, newFullRelPath, relThumb, id]
-          : [newFullRelPath, newFullRelPath, id];
-        await runAsync(sql, params);
-    } catch (dbErr) {
-        console.error('[UPDATE-POSITIVE] DB update failed:', dbErr);
-        return next(dbErr);
-    }
-
-    res.json({ ok: true, newPath: newFullRelPath, thumbPath: relThumb });
-  } catch (err) {
-    console.error('[UPDATE-POSITIVE] General error:', err);
-    next(err);
-  }
-});
-
-// Ingest a positive JPEG (e.g., from GPU export) into roll storage and update DB
-// POST /api/photos/:id/ingest-positive  (multipart form field 'image')
-router.post('/:id/ingest-positive', uploadDefault.single('image'), async (req, res, next) => {
-  const id = req.params.id;
-  console.log('[INGEST-POSITIVE] Request for photo ID:', id);
-  console.log('[INGEST-POSITIVE] File received:', req.file ? 'yes' : 'no');
-  if (req.file) {
-    console.log('[INGEST-POSITIVE] File details:', {
-      fieldname: req.file.fieldname,
-      originalname: req.file.originalname,
-      mimetype: req.file.mimetype,
-      size: req.file.size,
-      path: req.file.path
+    const updateFull = req.method === 'PUT';
+    const stored = await storePositive(photo, req.file.path, {
+      updateFull: updateFull && !!(photo.original_rel_path || photo.negative_rel_path),
     });
+    if (updateFull) return res.json({ ok: true, newPath: stored.positive_rel_path, thumbPath: stored.positive_thumb_rel_path });
+    const updated = await PreparedStmt.getAsync('photos.getById', [id]);
+    res.json({ ok: true, photo: updated, ...stored });
+  } catch (error) {
+    next(error);
+  } finally {
+    await fsPromises.unlink(req.file.path).catch(() => {});
   }
-  
-  if (!req.file) {
-    console.error('[INGEST-POSITIVE] No file received in request');
-    return res.status(400).json({ error: 'image file required' });
-  }
-  
-  try {
-    const row = await getAsync('SELECT roll_id, source_type, frame_number, positive_rel_path, full_rel_path, positive_thumb_rel_path FROM photos WHERE id = ?', [id]);
-    if (!row) {
-      console.error('[INGEST-POSITIVE] Photo not found:', id);
-      return res.status(404).json({ error: 'Photo not found' });
-    }
-    if (!isFilmPipelineSource(row.source_type)) {
-      return res.status(409).json({
-        error: 'source_type_mismatch',
-        message: 'This endpoint only accepts film photos; use /api/digital-develop/* for digital photos.',
-        sourceType: row.source_type,
-        photoId: id
-      });
-    }
-    console.log('[INGEST-POSITIVE] Photo row:', row);
+}
 
-    const rollId = row.roll_id;
-    const frameNum = row.frame_number || '00';
-    const folderName = String(rollId);
-    const fullDir = path.join(uploadsDir, 'rolls', folderName, 'full');
-    const thumbDir = path.join(uploadsDir, 'rolls', folderName, 'thumb');
-    
-    console.log('[INGEST-POSITIVE] Target directories:', { fullDir, thumbDir });
-    
-    if (!(await pathExists(fullDir))) {
-      console.log('[INGEST-POSITIVE] Creating fullDir:', fullDir);
-      (await fsPromises.mkdir(fullDir, { recursive: true }));
-    }
-    if (!(await pathExists(thumbDir))) {
-      console.log('[INGEST-POSITIVE] Creating thumbDir:', thumbDir);
-      (await fsPromises.mkdir(thumbDir, { recursive: true }));
-    }
-
-    // Use stable filename consistent with HQ Export (export-positive)
-    // This ensures GPU Export, HQ Export, and Save all use the same naming convention
-    const exportName = `${rollId}_${frameNum}.jpg`;
-    const newFullRelPath = path.join('rolls', folderName, 'full', exportName).replace(/\\/g, '/');
-    const newFullPath = path.join(fullDir, exportName);
-
-    console.log('[INGEST-POSITIVE] Moving file from', req.file.path, 'to', newFullPath);
-    
-    // Clean up old positive file first if it exists and is different
-    // v4-review: safeUnlink enforces confinement on DB-derived path
-    if (row.positive_rel_path && row.positive_rel_path !== newFullRelPath) {
-      const r = await safeUnlink(uploadsDir, row.positive_rel_path, { label: 'INGEST-POSITIVE', silent: true });
-      if (r.deleted) console.log('[INGEST-POSITIVE] Old positive removed');
-    }
-    
-    try {
-      // Ensure target does not exist to avoid Windows file locking issues
-      // (this is a freshly-computed path, not DB-derived — but use safeUnlink
-      // anyway for consistency with the new pattern)
-      const newRel = path.relative(uploadsDir, newFullPath);
-      await safeUnlink(uploadsDir, newRel, { label: 'INGEST-POSITIVE', silent: true });
-      
-      // Direct overwrite
-      moveFileSync(req.file.path, newFullPath);
-      console.log('[INGEST-POSITIVE] File moved successfully');
-    } catch (e) {
-      return next(e);
-    }
-
-    // Verify file exists and has content
-    if (!(await pathExists(newFullPath))) {
-      console.error('[INGEST-POSITIVE] File does not exist after move:', newFullPath);
-      throw new Error('File was not saved correctly: missing after move');
-    }
-    const stats = (await fsPromises.stat(newFullPath));
-    console.log('[INGEST-POSITIVE] File verified at:', newFullPath, 'size:', stats.size);
-    if (stats.size === 0) {
-      console.error('[INGEST-POSITIVE] File size is 0!');
-      throw new Error('File was saved but has 0 size');
-    }
-
-    // Generate/update positive thumbnail (consistent naming with HQ Export)
-    const thumbName = `${rollId}_${frameNum}-thumb.jpg`;
-    const thumbPath = path.join(thumbDir, thumbName);
-    console.log('[INGEST-POSITIVE] Generating thumbnail:', thumbPath);
-    
-    try {
-      // Remove existing thumbnail if present (path is freshly-computed but
-      // use safeUnlink for consistency)
-      const thumbRel = path.relative(uploadsDir, thumbPath);
-      await safeUnlink(uploadsDir, thumbRel, { label: 'INGEST-POSITIVE', silent: true });
-      // Read to buffer to avoid file lock
-      const fileBuf = (await fsPromises.readFile(newFullPath));
-      await sharp(fileBuf).resize({ width: 240, height: 240, fit: 'inside' }).jpeg({ quality: 40 }).toFile(thumbPath);
-      console.log('[INGEST-POSITIVE] Thumbnail generated successfully');
-    } catch (e) {
-      // log but do not fail
-      console.error('[INGEST-POSITIVE] thumb failed', e.message);
-    }
-    const relThumb = path.join('rolls', folderName, 'thumb', thumbName).replace(/\\/g, '/');
-
-    // Update DB: set positive paths; ensure full_rel_path has a value for legacy viewers
-    console.log('[INGEST-POSITIVE] Updating DB with paths:', { newFullRelPath, relThumb });
-    await runAsync('UPDATE photos SET positive_rel_path=?, positive_thumb_rel_path=?, full_rel_path=COALESCE(full_rel_path, ?), updated_at=CURRENT_TIMESTAMP WHERE id=?', [newFullRelPath, relThumb, newFullRelPath, id]);
-    console.log('[INGEST-POSITIVE] DB updated');
-
-    // Cleanup old positive thumbnail if it was different (DB-derived path)
-    if (row.positive_thumb_rel_path && row.positive_thumb_rel_path !== relThumb) {
-      await safeUnlink(uploadsDir, row.positive_thumb_rel_path, { label: 'INGEST-POSITIVE', silent: true });
-    }
-
-    const updatedPhoto = await PreparedStmt.getAsync('photos.getById', [id]);
-    console.log('[INGEST-POSITIVE] Success! Returning updated photo');
-    // Return both relative path (for DB) and absolute path (for showInFolder)
-    res.json({ 
-      ok: true, 
-      photo: updatedPhoto, 
-      positive_rel_path: newFullRelPath, 
-      positive_abs_path: newFullPath,
-      positive_thumb_rel_path: relThumb 
-    });
-  } catch (err) {
-    console.error('[INGEST-POSITIVE] error', err);
-    next(err);
-  }
-});
+router.put('/:id/update-positive', uploadDefault.single('image'), saveUploadedPositive);
+router.post('/:id/ingest-positive', uploadDefault.single('image'), saveUploadedPositive);
 
 // High-quality export from original scan applying Film Lab parameters
 // POST /api/photos/:id/export-positive
@@ -976,7 +658,7 @@ router.post('/:id/export-positive', async (req, res, next) => {
 
   try {
     // Fetch photo row to get original path & roll info
-    const row = await getAsync('SELECT id, roll_id, source_type, frame_number, original_rel_path, negative_rel_path, positive_rel_path, full_rel_path, positive_thumb_rel_path FROM photos WHERE id = ?', [id]);
+    const row = await getAsync('SELECT id, roll_id, source_type, frame_number, original_rel_path, negative_rel_path, positive_rel_path, full_rel_path, positive_thumb_rel_path FROM photos WHERE id = ? AND deleted_at IS NULL', [id]);
     if (!row) return res.status(404).json({ error: 'Photo not found' });
     if (!isFilmPipelineSource(row.source_type)) {
       return res.status(409).json({
@@ -1010,32 +692,18 @@ router.post('/:id/export-positive', async (req, res, next) => {
     }
     
     console.log(`[EXPORT-POSITIVE] Using sourceType: ${sourceType}, actualType: ${sourceResult.actualType}, source: ${relSource}`);
-    let sourceAbs = path.join(uploadsDir, relSource);
+    const sourceAbs = path.join(uploadsDir, relSource);
+    if (!isPathConfined(uploadsDir, sourceAbs)) return res.status(400).json({ error: 'Invalid library path' });
     if (!(await pathExists(sourceAbs))) {
       return res.status(404).json({ error: 'Source file missing on disk: ' + relSource });
     }
-
-    // Resolve roll folder paths
-    const rollFolder = path.join(uploadsDir, 'rolls', String(row.roll_id));
-    const fullDir = path.join(rollFolder, 'full');
-    const thumbDir = path.join(rollFolder, 'thumb');
-    if (!(await pathExists(fullDir))) (await fsPromises.mkdir(fullDir, { recursive: true }));
-    if (!(await pathExists(thumbDir))) (await fsPromises.mkdir(thumbDir, { recursive: true }));
-
-    const frameNumber = row.frame_number || '00';
-    const baseName = `${row.roll_id}_${frameNumber}`;
-    const timestamp = Date.now();
-    // Use stable filename for positive to avoid proliferation
-    const exportName = `${baseName}.jpg`;
-    const destPath = path.join(fullDir, exportName);
-    const relDest = path.join('rolls', String(row.roll_id), 'full', exportName).replace(/\\/g, '/').replace(/\\/g, '/');
 
     // Build base pipeline (rotate/resize/crop only - skip color ops for RenderCore parity)
     let imgBase = await buildPipeline(sourceAbs, {
       inverted, inversionMode, exposure, contrast, temp, tint,
       red: redGain, green: greenGain, blue: blueGain, rotation, orientation,
       filmCurveEnabled
-    }, { maxWidth: null, cropRect: (p && p.cropRect) || null, toneAndCurvesInJs: true, skipColorOps: true });
+    }, { maxWidth: null, cropRect: (p && p.cropRect) || null, toneAndCurvesInJs: true, skipColorOps: true, ignoreIcc: true });
 
     // 处理 LUT 数据（从客户端传来的是数组，需要转为 Float32Array）
     const deserializeLut = (lutData) => {
@@ -1054,13 +722,10 @@ router.post('/:id/export-positive', async (req, res, next) => {
     const effectiveInverted = getEffectiveInverted(sourceType, inverted);
 
     // ── 全浮点管线：充分利用源数据色深和动态范围 ──
-    // Pull raw pixels — sharp 会保留源数据的原始位深（8/16-bit）
-    const { data, info } = await imgBase.raw().toBuffer({ resolveWithObject: true });
+    // Explicitly retain ushort samples for high-bit-depth sources.
+    const { data, info, is16bit } = await readRenderPixels(imgBase);
     const width = info.width; const height = info.height; const channels = info.channels;
 
-    // 检测实际位深：16-bit 数据大小 = width * height * channels * 2
-    const expectedBytes8 = width * height * channels;
-    const is16bit = (data.length >= expectedBytes8 * 2);
     if (is16bit) {
       console.log(`[EXPORT-POSITIVE] High bit-depth source detected (${data.length} bytes, 16-bit), using float pipeline`);
     }
@@ -1096,53 +761,24 @@ router.post('/:id/export-positive', async (req, res, next) => {
       },
     });
 
-    // JPEG output (always — canonical positive + thumbnail source).
-    await sharp(jpeg8, { raw: { width, height, channels: 3 } }).jpeg({ quality: 95 }).toFile(destPath);
-
-    // Optional 16-bit TIFF sidecar.
+    const jpeg = sharpFromSrgb8(jpeg8, { width, height, channels: 3 }).jpeg({ quality: 95 });
     let tiffRelPath = null;
-    if (tiff16) {
-      const tiffName = `${baseName}_exp_${timestamp}.tiff`;
-      const tiffPath = path.join(fullDir, tiffName);
-      try {
-        await sharp(tiff16, { raw: { width, height, channels: 3, depth: 'ushort' } })
-          .tiff({ compression: 'lzw', bitdepth: 16 })
-          .toFile(tiffPath);
-        tiffRelPath = path.join('rolls', String(row.roll_id), 'full', tiffName).replace(/\\/g, '/');
-      } catch (tErr) {
-        console.error('[EXPORT-POSITIVE] TIFF16 generation failed', tErr.message);
-      }
-    }
-
-    // Generate thumbnail (240px inside) with lower quality
-    const thumbName = `${baseName}-thumb.jpg`; // keep consistent naming; overwrite existing
-    const thumbPath = path.join(thumbDir, thumbName);
     try {
-      await sharp(destPath)
-        .resize({ width: 240, height: 240, fit: 'inside' })
-        .jpeg({ quality: 40 })
-        .toFile(thumbPath);
-    } catch (thErr) {
-      console.error('[EXPORT-POSITIVE] Thumbnail generation failed', thErr.message);
+      if (tiff16) {
+        const folder = path.posix.join('rolls', String(row.roll_id), 'full');
+        if (!isPathConfined(uploadsDir, folder)) throw new Error('Invalid TIFF destination');
+        await fsPromises.mkdir(path.join(uploadsDir, folder), { recursive: true });
+        tiffRelPath = path.posix.join(folder, row.id + '_exp_' + randomUUID() + '.tiff');
+        await sharpFrom16Bit(tiff16, { width, height, channels: 3 })
+          .tiff({ compression: 'lzw' })
+          .toFile(path.join(uploadsDir, tiffRelPath));
+      }
+      await storePositive(row, jpeg);
+    } catch (error) {
+      if (tiffRelPath) await safeUnlink(uploadsDir, tiffRelPath);
+      throw error;
     }
-    const relThumb = path.join('rolls', String(row.roll_id), 'thumb', thumbName).replace(/\\/g, '/').replace(/\\/g, '/');
-
-    // Remove previous positive if existed and is different (optional cleanup)
-    // v4-review: safeUnlink for DB-derived paths
-    if (row.positive_rel_path && row.positive_rel_path !== relDest) {
-      await safeUnlink(uploadsDir, row.positive_rel_path, { label: 'EXPORT-POSITIVE', silent: true });
-    }
-    // Remove previous thumbnail if existed and is different
-    if (row.positive_thumb_rel_path && row.positive_thumb_rel_path !== relThumb) {
-      await safeUnlink(uploadsDir, row.positive_thumb_rel_path, { label: 'EXPORT-POSITIVE', silent: true });
-    }
-
-    // Update DB; also set full_rel_path if legacy null to keep compatibility
-    await runAsync('UPDATE photos SET positive_rel_path = ?, positive_thumb_rel_path = ?, full_rel_path = COALESCE(full_rel_path, ?) WHERE id = ?', [relDest, relThumb, relDest, id]);
-
-    // Return updated row
     const updatedPhoto = await PreparedStmt.getAsync('photos.getById', [id]);
-    console.log('[POST] export-positive done', { id, positive_rel_path: relDest });
     res.json({ ok: true, photo: updatedPhoto, tiff_rel_path: tiffRelPath });
   } catch (err) {
     console.error('[EXPORT-POSITIVE] Error:', err);
@@ -1158,14 +794,14 @@ router.post('/:id/render-positive', async (req, res, next) => {
   const id = req.params.id;
   const body = req.body || {};
   const p = body.params || {};
-  const format = (body.format || 'jpeg').toLowerCase();
+  const format = String(body.format ?? 'jpeg').toLowerCase();
   if (!['jpeg','tiff16'].includes(format)) {
     return res.status(400).json({ error: 'Unsupported format for render-positive' });
   }
-  // 客户端已经使用 getEffectiveInverted 计算过了，直接使用
-  const inverted = !!p.inverted;
+  const sourceType = body.sourceType ?? p.sourceType ?? 'original';
+  if (!Object.values(SOURCE_TYPE).includes(sourceType)) return res.status(400).json({ error: 'Invalid source type' });
+  const inverted = getEffectiveInverted(sourceType, p.inverted);
   const inversionMode = p.inversionMode === 'log' ? 'log' : 'linear';
-  const sourceType = p.sourceType || 'original'; // 'original' | 'negative' | 'positive'
   const exposure = Number.isFinite(p.exposure) ? p.exposure : 0;
   const contrast = Number.isFinite(p.contrast) ? p.contrast : 0;
   const temp = Number.isFinite(p.temp) ? p.temp : 0;
@@ -1195,7 +831,7 @@ router.post('/:id/render-positive', async (req, res, next) => {
   } : null;
 
   try {
-    const row = await getAsync('SELECT id, roll_id, source_type, original_rel_path, positive_rel_path, full_rel_path, negative_rel_path FROM photos WHERE id = ?', [id]);
+    const row = await getAsync('SELECT id, roll_id, source_type, original_rel_path, positive_rel_path, full_rel_path, negative_rel_path FROM photos WHERE id = ? AND deleted_at IS NULL', [id]);
     if (!row) return res.status(404).json({ error: 'Photo not found' });
     if (!isFilmPipelineSource(row.source_type)) {
       return res.status(409).json({
@@ -1225,11 +861,13 @@ router.post('/:id/render-positive', async (req, res, next) => {
     console.log(`[RENDER-POSITIVE] Photo ${id}: sourceType=${sourceType}, actual=${sourceResult.actualType}, filmCurveEnabled=${filmCurveEnabled}`);
     
     const sourceAbs = path.join(uploadsDir, relSource);
+    if (!isPathConfined(uploadsDir, sourceAbs)) return res.status(400).json({ error: 'Invalid library path' });
     if (!(await pathExists(sourceAbs))) return res.status(404).json({ error: 'Source file missing on disk' });
 
     // 使用 RenderCore 统一渲染（与 export-positive 保持一致）
     // RenderCore 实例化下沉到 render-worker-pool（2C.3）；此处只组装参数。
     const renderParams = {
+      ...p,
       exposure, contrast,
       highlights: Number.isFinite(p.highlights) ? p.highlights : 0,
       shadows: Number.isFinite(p.shadows) ? p.shadows : 0,
@@ -1255,15 +893,12 @@ router.post('/:id/render-positive', async (req, res, next) => {
       inverted, inversionMode, exposure, contrast, temp, tint,
       red: redGain, green: greenGain, blue: blueGain, rotation, orientation,
       filmCurveEnabled
-    }, { maxWidth: null, cropRect: (p && p.cropRect) || null, toneAndCurvesInJs: true, skipColorOps: true });
+    }, { maxWidth: null, cropRect: (p && p.cropRect) || null, toneAndCurvesInJs: true, skipColorOps: true, ignoreIcc: true });
 
     // ── 全浮点管线：充分利用源数据色深和动态范围 ──
-    const { data, info } = await imgBase.raw().toBuffer({ resolveWithObject: true });
+    const { data, info, is16bit } = await readRenderPixels(imgBase);
     const width = info.width; const height = info.height; const channels = info.channels;
 
-    // 检测实际位深
-    const expectedBytes8 = width * height * channels;
-    const is16bit = (data.length >= expectedBytes8 * 2);
     if (is16bit) {
       console.log(`[RENDER-POSITIVE] High bit-depth source detected, using float pipeline`);
     }
@@ -1276,15 +911,15 @@ router.post('/:id/render-positive', async (req, res, next) => {
     });
 
     if (tiff16) {
-      const buf = await sharp(tiff16, { raw: { width, height, channels: 3, depth: 'ushort' } })
-        .tiff({ compression: 'lzw', bitdepth: 16 })
+      const buf = await sharpFrom16Bit(tiff16, { width, height, channels: 3 })
+        .tiff({ compression: 'lzw' })
         .toBuffer();
       res.setHeader('Content-Type', 'image/tiff');
       res.setHeader('Content-Disposition', 'attachment; filename="render_positive_' + id + '_' + Date.now() + '.tiff"');
       return res.send(buf);
     }
 
-    const jpegBuf = await sharp(jpeg8, { raw: { width, height, channels: 3 } }).jpeg({ quality: 95 }).toBuffer();
+    const jpegBuf = await sharpFromSrgb8(jpeg8, { width, height, channels: 3 }).jpeg({ quality: 95 }).toBuffer();
     res.setHeader('Content-Type', 'image/jpeg');
     res.setHeader('Content-Disposition', 'attachment; filename="render_positive_' + id + '_' + Date.now() + '.jpg"');
     return res.send(jpegBuf);
@@ -1312,61 +947,45 @@ router.delete('/:id', async (req, res, next) => {
       return res.json({ deleted: result.changes, soft: true });
     }
 
-    const row = await getAsync('SELECT roll_id, filename, full_rel_path, thumb_rel_path, original_rel_path, negative_rel_path, positive_rel_path, positive_thumb_rel_path, negative_thumb_rel_path FROM photos WHERE id = ?', [id]);
-    
-    if (row) {
-      const pathsToDelete = [
-        row.thumb_rel_path,
-        row.full_rel_path,
-        row.original_rel_path,
-        row.negative_rel_path,
-        row.positive_rel_path,
-        row.positive_thumb_rel_path,
-        row.negative_thumb_rel_path
-      ];
-
-      // Filter out nulls and duplicates
-      const uniquePaths = [...new Set(pathsToDelete.filter(p => p))];
-
-      // Delete files from disk — v4-review: use safeUnlink for all DB-derived paths
-      for (const relPath of uniquePaths) {
-        await safeUnlink(uploadsDir, relPath, { label: 'DELETE-PHOTO', silent: true });
-      }
-      
-      // Fallback for legacy filename if no paths found
-      if (uniquePaths.length === 0 && row.filename && !row.full_rel_path) {
-        // v4-review: use safeUnlink (centralizes the isPathConfined guard)
-        const legacyRel = row.filename.replace(/^\//, '');
-        await safeUnlink(uploadsDir, legacyRel, { label: 'DELETE-PHOTO-LEGACY' });
-      }
-    }
-
-    // Delete DB row
-    await runAsync('DELETE FROM photo_tags WHERE photo_id = ?', [id]);
-    await runAsync('DELETE FROM album_photos WHERE photo_id = ?', [id]);
-    const result = await runAsync('DELETE FROM photos WHERE id = ?', [id]);
-    
-    // NOTE: We intentionally do NOT resequence frame_numbers after deletion.
-    // frame_number is used in disk file naming (e.g. {rollId}_{frame}-thumb.jpg).
-    // Resequencing would desync DB frame_numbers from on-disk filenames, causing
-    // new uploads to overwrite existing files. Gaps in numbering are harmless —
-    // photos are still sorted correctly by frame_number, and MAX+1 guarantees
-    // the next upload gets a unique, non-colliding number.
-
-    // Cleanup orphaned tags
-    try {
-      await runAsync('DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM photo_tags)');
-    } catch (cleanupErr) {
-      console.error('Tag cleanup error', cleanupErr);
-    }
-
-    res.json({ deleted: result?.changes || 0 });
+    const cleanup = require('../services/photo-file-cleanup');
+    const deleted = await cleanup.deletePhoto(id);
+    await cleanup.drainCleanup().catch(err => console.error('[PHOTO-CLEANUP]', err));
+    res.json({ deleted });
   } catch (err) {
     next(err);
   }
 });
 
 // restore a soft-deleted photo (clears deleted_at)
+router.post('/restore-batch', async (req, res, next) => {
+  const input = req.body?.photo_ids;
+  if (!Array.isArray(input) || !input.length || !input.every(id =>
+    (typeof id === 'number' || (typeof id === 'string' && /^\d+$/.test(id))) &&
+    Number.isSafeInteger(Number(id)) && Number(id) > 0)) {
+    return res.status(400).json({ error: 'photo_ids must contain positive integer IDs' });
+  }
+  const ids = [...new Set(input.map(Number))];
+  try {
+    const receipt = await withTransaction(async () => {
+      const result = { ok: true, restored_ids: [], already_active_ids: [], unavailable_ids: [] };
+      for (let i = 0; i < ids.length; i += 500) {
+        const batch = ids.slice(i, i + 500);
+        const placeholders = batch.map(() => '?').join(',');
+        const rows = await allAsync(`SELECT id, deleted_at FROM photos WHERE id IN (${placeholders})`, batch);
+        const found = new Map(rows.map(row => [row.id, row.deleted_at]));
+        for (const id of batch) {
+          if (!found.has(id)) result.unavailable_ids.push(id);
+          else if (found.get(id) === null) result.already_active_ids.push(id);
+          else result.restored_ids.push(id);
+        }
+        await runAsync(`UPDATE photos SET deleted_at = NULL WHERE deleted_at IS NOT NULL AND id IN (${placeholders})`, batch);
+      }
+      return result;
+    });
+    res.json(receipt);
+  } catch (err) { next(err); }
+});
+
 router.post('/:id/restore', async (req, res, next) => {
   const id = req.params.id;
   try {
@@ -1374,7 +993,8 @@ router.post('/:id/restore', async (req, res, next) => {
     if (!row || !row.deleted_at) {
       return res.status(404).json({ error: 'Photo not found' });
     }
-    await runAsync('UPDATE photos SET deleted_at = NULL WHERE id = ?', [id]);
+    const result = await runAsync('UPDATE photos SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL', [id]);
+    if (!result.changes) return res.status(404).json({ error: 'Photo not found' });
     res.json({ restored: true, id: Number(id) });
   } catch (err) {
     next(err);
@@ -1387,286 +1007,36 @@ router.post('/:id/download-with-exif', async (req, res, next) => {
   const id = req.params.id;
   console.log('[DOWNLOAD-WITH-EXIF] Request received for photo ID:', id);
   
-  const { exiftool } = require('exiftool-vendored');
   const os = require('os');
-  
+
   try {
-    // Fetch photo with all metadata including roll, film, equipment, scanner, and develop info
-    const photo = await getAsync(`
-      SELECT p.*, r.title as roll_title, r.camera as roll_camera, r.lens as roll_lens, 
-             r.photographer as roll_photographer, r.start_date as roll_start_date,
-             r.develop_lab, r.develop_process, r.develop_date, r.develop_note,
-             -- Film info (full details)
-             COALESCE(f.name, r.film_type) AS film_name,
-             f.brand AS film_brand, f.iso AS film_iso, f.format AS film_format,
-             f.category AS film_category, f.process AS film_process,
-             -- Photo equipment
-             pcam.name AS photo_camera_name, pcam.brand AS photo_camera_brand, pcam.model AS photo_camera_model,
-             pcam.has_fixed_lens, pcam.fixed_lens_focal_length, pcam.fixed_lens_max_aperture,
-             plens.name AS photo_lens_name, plens.brand AS photo_lens_brand, plens.model AS photo_lens_model,
-             plens.focal_length_min AS photo_lens_focal_min, plens.focal_length_max AS photo_lens_focal_max,
-             plens.max_aperture AS photo_lens_max_aperture,
-             -- Roll equipment (fallback)
-             rcam.name AS roll_camera_name, rcam.brand AS roll_camera_brand, rcam.model AS roll_camera_model,
-             rcam.has_fixed_lens AS roll_has_fixed_lens, rcam.fixed_lens_focal_length AS roll_fixed_lens_focal,
-             rcam.fixed_lens_max_aperture AS roll_fixed_lens_aperture,
-             rlens.name AS roll_lens_name, rlens.brand AS roll_lens_brand, rlens.model AS roll_lens_model,
-             rlens.focal_length_min AS roll_lens_focal_min, rlens.focal_length_max AS roll_lens_focal_max,
-             rlens.max_aperture AS roll_lens_max_aperture,
-             -- Scanner info
-             pscan.name AS scanner_name, pscan.brand AS scanner_brand, pscan.model AS scanner_model,
-              pscan.type AS scanner_type
-       FROM photos p
-       LEFT JOIN rolls r ON r.id = p.roll_id
-       LEFT JOIN films f ON f.id = r.filmId
-      LEFT JOIN equip_cameras pcam ON p.camera_equip_id = pcam.id
-      LEFT JOIN equip_lenses plens ON p.lens_equip_id = plens.id
-      LEFT JOIN equip_cameras rcam ON r.camera_equip_id = rcam.id
-      LEFT JOIN equip_lenses rlens ON r.lens_equip_id = rlens.id
-      LEFT JOIN equip_scanners pscan ON p.scanner_equip_id = pscan.id
-      WHERE p.id = ?
-    `, [id]);
-    
+    const photo = await getPhotoForExport(id);
     if (!photo) return res.status(404).json({ error: 'Photo not found' });
-    
-    // Determine camera and lens from equipment tables first, then fallback to text fields
-    const cameraName = photo.photo_camera_name || photo.roll_camera_name || photo.camera || photo.roll_camera;
-    const cameraBrand = photo.photo_camera_brand || photo.roll_camera_brand || (cameraName ? cameraName.split(' ')[0] : null);
-    const lensName = photo.photo_lens_name || photo.roll_lens_name || photo.lens || photo.roll_lens;
-    const lensBrand = photo.photo_lens_brand || photo.roll_lens_brand;
-    
-    // For PS cameras with fixed lens, get lens info from camera
-    let fixedLensFocal = null, fixedLensAperture = null;
-    if (photo.has_fixed_lens || photo.roll_has_fixed_lens) {
-      fixedLensFocal = photo.fixed_lens_focal_length || photo.roll_fixed_lens_focal;
-      fixedLensAperture = photo.fixed_lens_max_aperture || photo.roll_fixed_lens_aperture;
-    }
-    
-    console.log('[DOWNLOAD-WITH-EXIF] Photo metadata:', {
-      id: photo.id,
-      camera: cameraName,
-      cameraBrand,
-      lens: lensName,
-      lensBrand,
-      fixedLensFocal,
-      fixedLensAperture,
-      photographer: photo.photographer || photo.roll_photographer,
-      iso: photo.iso,
-      aperture: photo.aperture,
-      shutter_speed: photo.shutter_speed,
-      focal_length: photo.focal_length,
-      date_taken: photo.date_taken,
-      latitude: photo.latitude,
-      longitude: photo.longitude,
-      // New fields
-      film_brand: photo.film_brand,
-      film_name: photo.film_name,
-      film_iso: photo.film_iso,
-      film_format: photo.film_format,
-      film_process: photo.film_process,
-      develop_lab: photo.develop_lab,
-      develop_process: photo.develop_process,
-      develop_date: photo.develop_date
-    });
-    
-    // Get tags for this photo
-    const tagRows = await allAsync('SELECT t.name FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.photo_id = ?', [id]);
-    const tags = tagRows.map(t => t.name);
-    console.log('[DOWNLOAD-WITH-EXIF] Tags:', tags);
-    
-    // Determine source image path (prefer positive, fallback to full)
-    let sourcePath = photo.positive_rel_path || photo.full_rel_path;
-    if (!sourcePath) {
-      return res.status(400).json({ error: 'No image available for download' });
-    }
-    
-    const sourceAbs = path.join(uploadsDir, sourcePath);
-    if (!(await pathExists(sourceAbs))) {
-      console.error('[DOWNLOAD-WITH-EXIF] Source file not found:', sourceAbs);
+    const source = resolveDownloadSource(photo, 'positive');
+    if (!source) {
+      if (!photo.positive_rel_path && !photo.full_rel_path) return res.status(400).json({ error: 'No image available for download' });
       return res.status(404).json({ error: 'Image file not found on disk' });
     }
-    
-    console.log('[DOWNLOAD-WITH-EXIF] Source file:', sourceAbs);
-    
-    // Only process JPEG files for EXIF writing
-    const ext = path.extname(sourceAbs).toLowerCase();
-    if (!['.jpg', '.jpeg'].includes(ext)) {
-      // For non-JPEG, just return the file as-is
-      const filename = photo.filename ? path.basename(photo.filename) : `photo_${id}${ext}`;
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      return res.sendFile(sourceAbs);
+    const { filePath: sourceAbs, filename, mimeType, assetType } = source;
+    res.setHeader('X-FilmGallery-Asset', assetType);
+    if (mimeType !== 'image/jpeg') {
+      return res.download(sourceAbs, filename, { headers: { 'Content-Type': mimeType } });
     }
-    
-    // Create temp file for EXIF writing (avoid modifying original)
-    const tempPath = path.join(os.tmpdir(), `filmgallery_exif_${Date.now()}.jpg`);
-    (await fsPromises.copyFile(sourceAbs, tempPath));
-    console.log('[DOWNLOAD-WITH-EXIF] Created temp file:', tempPath);
-    
-    // Build EXIF metadata object
-    const exifData = {};
-    
-    // Camera info (from equipment library, with text field fallback)
-    if (cameraName) {
-      exifData.Make = cameraBrand || cameraName.split(' ')[0] || cameraName;
-      exifData.Model = cameraName;
-    }
-    
-    // Lens info (from equipment library, with text field fallback)
-    // For fixed-lens cameras, use the built-in lens info
-    if (fixedLensFocal) {
-      // Fixed lens camera - construct lens model from camera data
-      const lensStr = fixedLensAperture 
-        ? `${fixedLensFocal}mm f/${fixedLensAperture}` 
-        : `${fixedLensFocal}mm`;
-      exifData.LensModel = `${cameraName} ${lensStr}`;
-      // Also set focal length if not already specified
-      if (!photo.focal_length) {
-        exifData.FocalLength = fixedLensFocal;
-      }
-    } else if (lensName) {
-      exifData.LensModel = lensName;
-      if (lensBrand) {
-        exifData.LensMake = lensBrand;
-      }
-    }
-    
-    // Photographer (Artist & Copyright)
-    const photographer = photo.photographer || photo.roll_photographer;
-    if (photographer) {
-      exifData.Artist = photographer;
-      exifData.Copyright = `© ${photographer}`;
-    }
-    
-    // Shooting parameters
-    if (photo.iso) exifData.ISO = photo.iso;
-    if (photo.aperture) exifData.FNumber = photo.aperture;
-    if (photo.shutter_speed) exifData.ExposureTime = photo.shutter_speed;
-    if (photo.focal_length) exifData.FocalLength = photo.focal_length;
-    
-    // Lens focal length from equipment (if not set on photo)
-    if (!photo.focal_length && !fixedLensFocal) {
-      const focalMin = photo.photo_lens_focal_min || photo.roll_lens_focal_min;
-      const focalMax = photo.photo_lens_focal_max || photo.roll_lens_focal_max;
-      if (focalMin) {
-        // For zoom lenses, use min focal length as default
-        exifData.FocalLength = focalMin;
-      }
-    }
-    
-    // Lens serial number and additional info (XMP)
-    const lensMaxAperture = photo.photo_lens_max_aperture || photo.roll_lens_max_aperture || fixedLensAperture;
-    if (lensMaxAperture) {
-      exifData.MaxApertureValue = lensMaxAperture;
-    }
-    
-    // Date/Time (format: YYYY:MM:DD HH:mm:ss)
-    if (photo.date_taken) {
-      const formatted = formatExifDateTime(photo.date_taken, photo.time_taken || '12:00:00');
-      if (formatted) {
-        exifData.DateTimeOriginal = formatted;
-        exifData.CreateDate = formatted;
-      }
-    }
-    
-    // GPS Location
-    if (photo.latitude && photo.longitude) {
-      exifData.GPSLatitude = photo.latitude;
-      exifData.GPSLongitude = photo.longitude;
-    }
-    
-    // Build comprehensive film info string
-    const filmParts = [];
-    if (photo.film_brand) filmParts.push(photo.film_brand);
-    if (photo.film_name) filmParts.push(photo.film_name);
-    const filmFullName = filmParts.length > 0 ? filmParts.join(' ') : null;
-    const filmDetails = [];
-    if (filmFullName) filmDetails.push(filmFullName);
-    if (photo.film_iso) filmDetails.push(`ISO ${photo.film_iso}`);
-    if (photo.film_format) filmDetails.push(photo.film_format);
-    if (photo.film_process) filmDetails.push(photo.film_process);
-    
-    // Build develop info string
-    const developParts = [];
-    if (photo.develop_lab) developParts.push(`Lab: ${photo.develop_lab}`);
-    if (photo.develop_process) developParts.push(`Process: ${photo.develop_process}`);
-    if (photo.develop_date) developParts.push(`Date: ${photo.develop_date}`);
-    const developInfo = developParts.length > 0 ? developParts.join(', ') : null;
-    
-    // Description combining caption, roll info, film info, frame number
-    const descParts = [];
-    if (photo.caption) descParts.push(photo.caption);
-    if (photo.roll_title) descParts.push(`Roll: ${photo.roll_title}`);
-    if (filmFullName) descParts.push(`Film: ${filmDetails.join(' ')}`);
-    if (photo.frame_number) descParts.push(`Frame: ${photo.frame_number}`);
-    if (developInfo) descParts.push(`Develop: ${developInfo}`);
-    if (descParts.length > 0) {
-      exifData.ImageDescription = descParts.join(' | ');
-    }
-    
-    // UserComment for extended film and develop info (better structured)
-    const userCommentParts = [];
-    if (filmDetails.length > 0) userCommentParts.push(`Film: ${filmDetails.join(' ')}`);
-    if (lensName) userCommentParts.push(`Lens: ${lensName}`);
-    if (developInfo) userCommentParts.push(developInfo);
-    if (photo.develop_note) userCommentParts.push(`Note: ${photo.develop_note}`);
-    if (userCommentParts.length > 0) {
-      exifData.UserComment = userCommentParts.join(' | ');
-    }
-    
-    // Keywords (tags) - IPTC/XMP compatible
-    // Add film name and develop lab as keywords too
-    const allKeywords = [...tags];
-    if (filmFullName) allKeywords.push(filmFullName);
-    if (photo.develop_lab) allKeywords.push(photo.develop_lab);
-    if (allKeywords.length > 0) {
-      exifData.Subject = allKeywords;
-      exifData.Keywords = allKeywords;
-    }
-    
-    // Software tag
-    exifData.Software = 'FilmGallery v1.9.2';
-    
-    // Scanner/Digitization info (XMP custom namespace)
-    // This preserves the original scanner/digitizer metadata
-    if (photo.source_make) {
-      exifData['XMP-FilmGallery:ScannerMake'] = photo.source_make;
-    }
-    if (photo.source_model) {
-      exifData['XMP-FilmGallery:ScannerModel'] = photo.source_model;
-    }
-    if (photo.source_software) {
-      exifData['XMP-FilmGallery:ScanSoftware'] = photo.source_software;
-    }
-    if (photo.scan_resolution) {
-      exifData['XMP-FilmGallery:ScanResolution'] = photo.scan_resolution;
-    }
-    if (photo.scan_bit_depth) {
-      exifData['XMP-FilmGallery:ScanBitDepth'] = photo.scan_bit_depth;
-    }
-    if (photo.scan_date) {
-      exifData['XMP-FilmGallery:ScanDate'] = photo.scan_date;
-    }
-    
-    // Y.3 (P0-5): redact GPS from EXIF logs — exifData contains lat/lon/alt
-    // which is PII. Log only the keys being written, not their values.
+    const tagRows = await allAsync('SELECT t.name FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.photo_id = ?', [id]);
+    const tags = tagRows.map(t => t.name);
+    const exifData = buildExifData(photo);
     console.log(`[DOWNLOAD-WITH-EXIF] EXIF keys to write: [${Object.keys(exifData).join(',')}]`);
-    
-    // Write EXIF to temp file
+    const tempPath = path.join(os.tmpdir(), `filmgallery_exif_${randomUUID()}.jpg`);
     try {
-      console.log('[DOWNLOAD-WITH-EXIF] Writing EXIF with exiftool...');
-      await exiftool.write(tempPath, exifData, ['-overwrite_original']);
-      console.log('[DOWNLOAD-WITH-EXIF] ✅ EXIF write successful');
-    } catch (exifErr) {
-      console.error('[DOWNLOAD-WITH-EXIF] exiftool write failed:', exifErr);
-      // Clean up and return original file if EXIF write fails
-      try { (await fsPromises.unlink(tempPath)); } catch(_) {}
-      const filename = photo.filename ? path.basename(photo.filename) : `photo_${id}.jpg`;
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      return res.sendFile(sourceAbs);
+      await fsPromises.copyFile(sourceAbs, tempPath, fs.constants.COPYFILE_EXCL);
+      await writeExifWithExiftool(tempPath, exifData, { keywords: tags });
+    } catch (error) {
+      await fsPromises.unlink(tempPath).catch(() => {});
+      console.warn('[DOWNLOAD-WITH-EXIF] Metadata write failed for photo', id);
+      return res.download(sourceAbs, filename, { headers: { 'Content-Type': mimeType } });
     }
-    
+
     // Send file with embedded EXIF
-    const filename = photo.filename ? path.basename(photo.filename) : `photo_${id}.jpg`;
     console.log('[DOWNLOAD-WITH-EXIF] Sending file with EXIF:', filename);
     res.download(tempPath, filename, (err) => {
       // Clean up temp file after download completes (sync here — callback
@@ -1725,14 +1095,14 @@ router.get('/geo', async (req, res, next) => {
         p.city,
         p.country,
         p.camera,
-        p.lens,
+        p.lens, p.photographer, p.camera_equip_id, p.lens_equip_id,
+        ${METADATA_COLUMNS},
         r.title AS roll_name
       FROM photos p
       LEFT JOIN rolls r ON r.id = p.roll_id
+      ${METADATA_JOINS}
       WHERE p.latitude IS NOT NULL
         AND p.longitude IS NOT NULL
-        AND p.latitude != 0
-        AND p.longitude != 0
         AND p.deleted_at IS NULL
     `;
     
@@ -1757,13 +1127,13 @@ router.get('/geo', async (req, res, next) => {
     
     // Filter by date range
     if (date_start) {
-      sql += ` AND (p.date_taken >= ? OR p.taken_at >= ?)`;
-      params.push(date_start, date_start);
+      sql += ` AND ${captureDateSql('p')} >= ?`;
+      params.push(date_start);
     }
     
     if (date_end) {
-      sql += ` AND (p.date_taken <= ? OR p.taken_at <= ?)`;
-      params.push(date_end, date_end);
+      sql += ` AND ${captureDateSql('p')} <= ?`;
+      params.push(date_end);
     }
     
     // Filter by map bounds (sw_lat, sw_lng, ne_lat, ne_lng)
@@ -1776,7 +1146,7 @@ router.get('/geo', async (req, res, next) => {
     }
     
     // Order by date (newest first) for consistent results
-    sql += ` ORDER BY COALESCE(p.date_taken, p.taken_at) DESC`;
+    sql += ` ORDER BY effective_date_taken DESC, effective_time_taken DESC, p.id DESC`;
     
     // Apply limit
     sql += ` LIMIT ?`;
@@ -1790,15 +1160,13 @@ router.get('/geo', async (req, res, next) => {
       FROM photos p
       WHERE p.latitude IS NOT NULL
         AND p.longitude IS NOT NULL
-        AND p.latitude != 0
-        AND p.longitude != 0
         AND p.deleted_at IS NULL
     `;
     if (modeClause) countSql += ` AND ${modeClause}`;
     const countResult = await getAsync(countSql);
     
     res.json({
-      photos: photos || [],
+      photos: (photos || []).map(photoForClient),
       total: countResult?.total || 0,
       returned: photos?.length || 0,
     });

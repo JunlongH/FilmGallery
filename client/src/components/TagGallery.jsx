@@ -5,12 +5,14 @@
  * 支持标签云、照片浏览、收藏、从主题中移除
  */
 
+import { refreshPhotoVisibility } from '../lib/photoVisibility';
 import React, { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@heroui/react';
 import ImageViewer from './common/LazyImageViewer';
 import { AnimatedContainer, HoverPhotoCard, ActionButton } from './ui';
+import AdaptivePhotoGrid from './AdaptivePhotoGrid';
 import { buildUploadUrl, getTagPhotos, getTags, updatePhoto } from '../api';
 import { getCacheStrategy } from '../lib';
 import { Heart, Tag, ArrowLeft, Trash2, ImageIcon } from 'lucide-react';
@@ -41,7 +43,8 @@ export default function TagGallery({ mode }) {
 
   const updatePhotoMutation = useMutation({
     mutationFn: ({ photoId, data }) => updatePhoto(photoId, data),
-    onSuccess: () => {
+    onSuccess: (_result, { data }) => {
+      if (data.rating !== undefined) return refreshPhotoVisibility(queryClient, true);
       queryClient.invalidateQueries({ queryKey: ['tagPhotos', params.tagId] });
       queryClient.invalidateQueries({ queryKey: ['tags'] });
     }
@@ -116,39 +119,35 @@ export default function TagGallery({ mode }) {
           <p className="text-zinc-500 dark:text-zinc-400">No photos in this theme yet.</p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-          {photos.map((photo, idx) => (
-            <AnimatedContainer key={photo.id} delay={idx * 0.02}>
-              <TagPhotoCard 
-                photo={photo} 
-                index={idx} 
-                onOpenViewer={(i) => setViewerIndex(i)} 
-                onToggleFavorite={async (p, prevLiked) => {
-                  try { 
-                    await updatePhotoMutation.mutateAsync({ 
-                      photoId: p.id, 
-                      data: { rating: prevLiked ? 0 : 1 } 
-                    });
-                  } catch (err) { 
-                    console.error(err); 
-                  }
-                }}
-                onRemoveFromTheme={async (p) => {
-                  if (!window.confirm(`Remove this photo from theme "${selectedTag.name}"?`)) return;
-                  const currentTags = p.tags || [];
-                  const newTags = currentTags.filter(t => t.id !== selectedTag.id).map(t => t.name);
-                  try {
-                    await updatePhotoMutation.mutateAsync({ photoId: p.id, data: { tags: newTags } });
-                    window.dispatchEvent(new Event('refresh-tags'));
-                  } catch (err) {
-                    console.error(err);
-                    alert('Failed to remove from theme');
-                  }
-                }}
-              />
-            </AnimatedContainer>
-          ))}
-        </div>
+        <AdaptivePhotoGrid photos={photos} renderPhoto={(photo, idx) => (
+          <TagPhotoCard
+            photo={photo}
+            index={idx}
+            onOpenViewer={setViewerIndex}
+            onToggleFavorite={async (p, prevLiked) => {
+              try {
+                await updatePhotoMutation.mutateAsync({
+                  photoId: p.id,
+                  data: { rating: prevLiked ? 0 : 1 }
+                });
+              } catch (err) {
+                console.error(err);
+              }
+            }}
+            onRemoveFromTheme={async (p) => {
+              if (!window.confirm(`Remove this photo from theme "${selectedTag.name}"?`)) return;
+              const currentTags = p.tags || [];
+              const newTags = currentTags.filter(t => t.id !== selectedTag.id).map(t => t.name);
+              try {
+                await updatePhotoMutation.mutateAsync({ photoId: p.id, data: { tags: newTags } });
+                window.dispatchEvent(new Event('refresh-tags'));
+              } catch (err) {
+                console.error(err);
+                alert('Failed to remove from theme');
+              }
+            }}
+          />
+        )} />
       )}
 
       {/* Image Viewer */}
@@ -232,11 +231,12 @@ function TagPhotoCard({ photo, index, onOpenViewer, onToggleFavorite, onRemoveFr
 
   const subtitle = [
     photo.roll_title,
-    photo.film_name || (photo.roll_id ? 'Unknown Film' : photo.camera)
+    photo.film_name || (photo.roll_id ? 'Unknown Film' : (photo.effective_camera !== undefined ? photo.effective_camera : photo.camera))
   ].filter(Boolean).join(' • ');
 
   return (
     <HoverPhotoCard
+      aspectRatio="auto"
       photo={photo}
       alt={photo.caption || ''}
       onPress={() => onOpenViewer(index)}

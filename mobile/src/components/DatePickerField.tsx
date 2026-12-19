@@ -1,25 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { View, Pressable } from 'react-native';
-import { DatePickerModal, registerTranslation } from 'react-native-paper-dates';
+import { DatePickerModal, en, zh, registerTranslation } from 'react-native-paper-dates';
 import { TextInput } from 'react-native-paper';
 import { toISODateString } from '../utils/date';
 
-registerTranslation('en', {
-  save: 'Save',
-  selectSingle: 'Select date',
-  selectMultiple: 'Select dates',
-  calendar: 'Calendar',
-  clear: 'Clear',
-} as any);
+registerTranslation('en', en);
+registerTranslation('zh', zh);
 
 export interface DatePickerFieldProps {
   label?: string;
   value?: Date | null;
   onChange?: (date: Date) => void;
   disabled?: boolean;
+  locale?: 'en' | 'zh';
 }
 
-export default function DatePickerField({ label, value, onChange, disabled }: DatePickerFieldProps) {
+export default function DatePickerField({ label, value, onChange, disabled, locale = 'en' }: DatePickerFieldProps) {
   const initialDate = useMemo(
     () => (value instanceof Date && !isNaN(value.getTime()) ? value : new Date()),
     [value]
@@ -37,7 +33,8 @@ export default function DatePickerField({ label, value, onChange, disabled }: Da
 
   return (
     <View style={{ flex: 1 }}>
-      <Pressable onPress={() => { if (!disabled) setOpen(true); }} disabled={!!disabled}>
+      <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityValue={{ text: toISODateString(internal) }}
+        onPress={() => setOpen(true)} disabled={!!disabled}>
         <TextInput
           mode="outlined"
           label={label}
@@ -47,7 +44,7 @@ export default function DatePickerField({ label, value, onChange, disabled }: Da
         />
       </Pressable>
       <DatePickerModal
-        locale="en"
+        locale={locale}
         mode="single"
         visible={open}
         date={internal}

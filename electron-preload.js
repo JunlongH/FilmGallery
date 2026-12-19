@@ -30,12 +30,28 @@ try {
   console.warn('[Preload] Failed to load API_BASE from config, using default:', e);
 }
 
+let serverMode = 'local';
+try {
+  const mode = ipcRenderer.sendSync('config-get-server-mode-sync');
+  if (typeof mode === 'string' && ['local', 'remote', 'hybrid'].includes(mode)) serverMode = mode;
+} catch (e) {
+  console.warn('[Preload] Failed to load server mode, using local:', e);
+}
+
+const piFilmLabMode = process.argv.includes('--fg-pi-filmlab') ? ipcRenderer.sendSync('pi-filmlab:mode') : null;
+
 contextBridge.exposeInMainWorld('__electron', {
+  ...(piFilmLabMode ? {
+    piFilmLabMode,
+    piFilmLabRecipes: payload => ipcRenderer.invoke('pi-filmlab:recipes', payload),
+    cancelPiFilmLabRecipes: requestId => ipcRenderer.invoke('pi-filmlab:cancel', requestId),
+  } : {}),
   platform: process.platform,
   // Dynamic server port (for display in UI)
   SERVER_PORT: serverPort,
   // Use saved config, or env override, or dynamic port
   API_BASE: process.env.ELECTRON_API_BASE || savedApiBase || `http://127.0.0.1:${serverPort}`, 
+  serverMode,
   
   // Expose method to get current server port
   getServerPort: () => ipcRenderer.invoke('get-server-port'),
@@ -46,6 +62,11 @@ contextBridge.exposeInMainWorld('__electron', {
   // Server mode configuration (local/remote/hybrid)
   setServerMode: (mode, options) => ipcRenderer.invoke('config-set-server-mode', mode, options),
   getServerMode: () => ipcRenderer.invoke('config-get-server-mode'),
+  selectDirectory: () => ipcRenderer.invoke('filmlab-pick-export-dir'),
+  filmlabWriteExport: (payload) => ipcRenderer.invoke('filmlab-write-export', payload),
+  filmlabCancelExport: (operationId) => ipcRenderer.invoke('filmlab-cancel-export', operationId),
+  filmlabDownloadPhoto: (payload) => ipcRenderer.invoke('filmlab-download-photo', payload),
+  filmlabCancelDownload: (downloadId) => ipcRenderer.invoke('filmlab-cancel-download', downloadId),
 
   minimize: () => ipcRenderer.invoke('window-minimize'),
 
@@ -54,7 +75,7 @@ contextBridge.exposeInMainWorld('__electron', {
   // Settings/config
   getConfig: () => ipcRenderer.invoke('config-get'),
   // Renderer → main: current account session token (for media request auth)
-  setAuthToken: (token) => ipcRenderer.send('auth-token', token || null),
+  setAuthToken: (token, apiBase) => ipcRenderer.send('auth-token', { token: token || null, apiBase }),
   pickUploadsRoot: () => ipcRenderer.invoke('pick-uploads-root'),
   setUploadsRoot: (dir) => ipcRenderer.invoke('config-set-uploads-root', dir),
   pickDataRoot: () => ipcRenderer.invoke('pick-data-root'),
@@ -62,15 +83,6 @@ contextBridge.exposeInMainWorld('__electron', {
   setWriteThrough: (flag) => ipcRenderer.invoke('config-set-write-through', flag),
   // FilmLab GPU processing (offscreen worker)
   filmlabGpuProcess: (payload) => ipcRenderer.invoke('filmlab-gpu:process', payload),
-  filmLabSaveAs: async ({ blob, defaultName }) => {
-    try {
-      if (!blob) return { ok:false, error:'no_blob' };
-      const arrBuf = await blob.arrayBuffer();
-      const bytes = Array.from(new Uint8Array(arrBuf));
-      return ipcRenderer.invoke('filmlab-save-as', { defaultName, bytes });
-    } catch (e) {
-      return { ok:false, error: e && e.message };
-    }
-  },
+  filmLabSaveAs: ({ bytes, defaultName }) => ipcRenderer.invoke('filmlab-save-as', { defaultName, bytes }),
   showInFolder: (filePath) => { try { if (filePath) shell.showItemInFolder(filePath); } catch(_){} }
 });

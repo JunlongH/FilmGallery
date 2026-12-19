@@ -33,12 +33,12 @@ import {
   Calendar,
   Check
 } from 'lucide-react';
-import { getMetadataOptions, getLocations, getFilms } from '../../api';
+import { getMetadataOptions, getPhotoFacets, getLocations, getFilms } from '../../api';
 import { useTheme } from '../../providers';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export default function FilterDrawer({ isOpen, onClose, filters, onChange }) {
+export default function FilterDrawer({ isOpen, onClose, filters, onChange, browseMode }) {
   const { theme } = useTheme();
   const isDark = theme === 'dark';
   
@@ -52,9 +52,20 @@ export default function FilterDrawer({ isOpen, onClose, filters, onChange }) {
   const [locations, setLocations] = useState([]);
 
   useEffect(() => {
-    getMetadataOptions()
-      .then(o => setOptions(prev => ({ ...prev, ...o })))
+    let active = true;
+    const optionsRequest = browseMode === 'photos'
+      ? getPhotoFacets().then(({ cameras, lenses, photographers, years }) => ({
+          cameras: cameras.map(row => row.value), lenses: lenses.map(row => row.value),
+          photographers: (photographers || []).map(row => row.value), years: years.map(row => row.year)
+        }))
+      : getMetadataOptions();
+    optionsRequest
+      .then(o => { if (active) setOptions(prev => ({ ...prev, ...o })); })
       .catch(console.error);
+    return () => { active = false; };
+  }, [browseMode]);
+
+  useEffect(() => {
     getLocations()
       .then(setLocations)
       .catch(console.error);

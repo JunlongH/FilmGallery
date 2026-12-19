@@ -1,43 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#37474f"/>
-      <stop offset="100%" stop-color="#263238"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="100" fill="url(#bg)"/>
-  
-  <!-- Film Strip Shape -->
-  <rect x="106" y="86" width="300" height="340" rx="20" fill="#eceff1"/>
-  
-  <!-- Inner Dark Area -->
-  <rect x="146" y="86" width="220" height="340" fill="#263238"/>
-  
-  <!-- Sprocket Holes Left -->
-  <rect x="118" y="110" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="118" y="150" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="118" y="190" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="118" y="230" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="118" y="270" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="118" y="310" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="118" y="350" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="118" y="390" width="16" height="24" rx="4" fill="#263238"/>
-
-  <!-- Sprocket Holes Right -->
-  <rect x="378" y="110" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="378" y="150" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="378" y="190" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="378" y="230" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="378" y="270" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="378" y="310" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="378" y="350" width="16" height="24" rx="4" fill="#263238"/>
-  <rect x="378" y="390" width="16" height="24" rx="4" fill="#263238"/>
-
-  <!-- Lens / Aperture -->
-  <circle cx="256" cy="256" r="80" fill="#cfd8dc"/>
-  <circle cx="256" cy="256" r="60" fill="#455a64"/>
-  <circle cx="256" cy="256" r="20" fill="#eceff1"/>
-  
-  <!-- Lens Reflection -->
-  <circle cx="270" cy="240" r="8" fill="white" opacity="0.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>普鲁士蓝 · 一笔 2×</title>
+  <defs><clipPath id="sheet"><path d="M0 0h78v74H0z"/></clipPath><clipPath id="tile"><rect width="128" height="128" rx="28"/></clipPath></defs>
+  <rect width="128" height="128" rx="28" fill="#DFE7ED"/>
+  <g clip-path="url(#tile)"><path d="M-2 22Q33 34.3 66.5 29.2Q99 25.6 130 15.5"
+      fill="none" stroke="#778B99" stroke-width="1.35" stroke-linecap="round"/>
+</g>
+  <g transform="translate(64 67) rotate(-11) translate(-39 -37)">
+    <path d="M0 0h78v74H0z" fill="#224878"/>
+    <g clip-path="url(#sheet)"><path fill="#FFF0CA" d="
+  M35 59C31 54 25 51 18 46
+  C11 41 6 35 5 29
+  C12 28 23 36 33 46
+  C26 33 15 25 6 23
+  C12 14 24 8 33 8
+  C36 8 39 15 40 23
+  C43 16 43 10 46 7
+  C51 4 59 8 65 13
+  C70 17 73 22 74 28
+  C74 35 65 42 54 47
+  C46 51 41 55 38 60
+  Q35 66 28 69L25 66Q32 63 35 59Z"/></g>
+    
+  </g>
+<path d="M68 24.1L65 34.1" fill="none" stroke="#CBAE7E" stroke-width="3.7" stroke-linecap="round"/>
 </svg>

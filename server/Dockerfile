@@ -1,4 +1,4 @@
-# Use official Node 18 runtime as base
+# Historical server image. Use docker/Dockerfile at the repository root for NAS deployments.
 FROM node:18-alpine
 
 # Install dependencies required for sharp and other natives

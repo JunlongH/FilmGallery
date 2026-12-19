@@ -19,8 +19,8 @@ export async function getRolls(filters = {}) {
 /**
  * Get single roll by ID
  */
-export async function getRoll(id) {
-  return jsonFetch(`/api/rolls/${id}`);
+export async function getRoll(id, { signal } = {}) {
+  return jsonFetch(`/api/rolls/${id}`, { signal });
 }
 
 /**
@@ -54,7 +54,7 @@ export async function deleteRoll(id) {
 export async function createRollMultipart({ fields = {}, files = [], onProgress } = {}) {
   const fd = new FormData();
   Object.entries(fields).forEach(([k, v]) => {
-    if (v !== undefined && v !== null) fd.append(k, v);
+    if (v !== undefined && v !== null) fd.append(k, typeof v === 'object' ? JSON.stringify(v) : v);
   });
   files.forEach(f => fd.append('files', f));
   return uploadWithProgress('/api/rolls', fd, onProgress);
@@ -74,7 +74,6 @@ export async function createRollWithTmp({ fields = {}, tmpFiles = [], coverIndex
 export async function createRollUnified({
   fields = {},
   files = [],
-  useTwoStep = false,
   isNegative = false,
   uploadType = null,
   onProgress,
@@ -91,18 +90,19 @@ export async function createRollUnified({
   };
 
   const realFiles = files.filter(f => f instanceof File);
-  const tmpFileList = files.filter(f => typeof f === 'string' || (f && f.tmpPath));
+  const tmpFileList = files.filter(f => typeof f === 'string' || (f && (f.tmpName || f.tmpPath)));
 
-  if (tmpFileList.length > 0 || (realFiles.length === 0 && fields.tmpFiles)) {
+  const preuploads = Array.isArray(fields.tmpFiles) && fields.tmpFiles.length ? fields.tmpFiles : tmpFileList;
+  if (realFiles.length === 0 && preuploads.length) {
     return createRollWithTmp({
       fields: augmentedFields,
-      tmpFiles: fields.tmpFiles || tmpFileList,
+      tmpFiles: preuploads,
       coverIndex: fields.coverIndex || 0
     });
   }
 
   return createRollMultipart({
-    fields: augmentedFields,
+    fields: preuploads.length ? { ...augmentedFields, tmpFiles: preuploads } : augmentedFields,
     files: realFiles,
     onProgress
   });
@@ -141,4 +141,13 @@ export async function clearRollPreset(rollId) {
 
 export async function generateContactSheet(rollId, options = {}) {
   return postJson(`/api/rolls/${rollId}/contact-sheet`, options);
+}
+
+
+export function manualLocationChanges(initial, selected) {
+  const ids = locations => [...new Set(locations.map(l => Number(l.location_id)))].sort((a, b) => a - b);
+  const expected = ids(initial);
+  const next = ids(selected);
+  if (expected.length === next.length && expected.every((id, i) => id === next[i])) return {};
+  return { expected_manual_location_ids: expected, manual_location_ids: next };
 }

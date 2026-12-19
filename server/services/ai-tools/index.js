@@ -25,7 +25,7 @@ const RENDER_TOOLS    = require('./render-tools');
 const DIGITAL_TOOLS   = require('./digital-tools');
 
 // ─── 合并所有工具到单一注册表 ───
-const TOOLS = {
+const definitions = {
   ...PHOTO_TOOLS,
   ...ROLL_TOOLS,
   ...FILM_TOOLS,
@@ -36,6 +36,7 @@ const TOOLS = {
   ...RENDER_TOOLS,
   ...DIGITAL_TOOLS,
 };
+const TOOLS = Object.fromEntries(Object.entries(definitions).filter(([, tool]) => !tool.manualOnly));
 
 const FILM_ONLY_TOOL_KEYS = new Set([
   ...Object.keys(ROLL_TOOLS),
@@ -56,7 +57,7 @@ function getToolSchemas(mode) {
 }
 
 function getToolHandler(name) {
-  return TOOLS[name]?.handler;
+  return Object.hasOwn(TOOLS, name) ? TOOLS[name].handler : undefined;
 }
 
 function getToolType(name) {

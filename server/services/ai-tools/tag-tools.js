@@ -4,7 +4,7 @@
  * list_tags (read)
  * create_tag, attach_tags, detach_tags (write)
  */
-const { allAsync, getAsync, runAsync } = require('../../utils/db-helpers');
+const { allAsync, getAsync, runAsync, withTransaction } = require('../../utils/db-helpers');
 const { sanitizeToolResult } = require('./helpers');
 
 const TAG_TOOLS = {
@@ -38,7 +38,7 @@ const TAG_TOOLS = {
       type: 'function',
       function: {
         name: 'create_tag',
-        description: '创建新标签。如果同名标签已存在，返回已有标签的 ID。低风险操作，自动执行。',
+        description: '创建新标签。如果同名标签已存在，返回已有标签的 ID。需要用户确认。',
         parameters: {
           type: 'object',
           properties: {
@@ -88,8 +88,10 @@ const TAG_TOOLS = {
         return sanitizeToolResult(JSON.stringify({ error: 'photo_ids and tag_names are required' }));
       }
 
-      // 确保所有标签存在
+      // Ensure tags and associations are committed together.
       const tagIds = [];
+      let attachedCount = 0;
+      await withTransaction(async () => {
       for (const name of names) {
         let tag = await getAsync('SELECT id FROM tags WHERE name = ?', [name]);
         if (!tag) {
@@ -100,16 +102,14 @@ const TAG_TOOLS = {
       }
 
       // 批量关联
-      let attachedCount = 0;
       for (const pid of ids) {
         for (const tag of tagIds) {
-          try {
-            await runAsync('INSERT OR IGNORE INTO photo_tags (photo_id, tag_id) VALUES (?, ?)', [pid, tag.id]);
-            attachedCount++;
-          } catch { /* ignore duplicates */ }
+          const result = await runAsync('INSERT OR IGNORE INTO photo_tags (photo_id, tag_id) VALUES (?, ?)', [pid, tag.id]);
+          attachedCount += result.changes;
         }
       }
 
+      });
       return sanitizeToolResult(JSON.stringify({
         ok: true,
         photo_count: ids.length,

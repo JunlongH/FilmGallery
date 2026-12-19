@@ -8,9 +8,8 @@ export type { MapProvider };
 
 export interface ApiContextValue {
   baseUrl: string;
-  setBaseUrl: (v: string) => void;
   backupUrl: string;
-  setBackupUrl: (v: string) => void;
+  setServerUrls: (primary: string, backup: string) => void;
   darkMode: boolean;
   setDarkMode: (v: boolean) => void;
   mapProvider: MapProvider;
@@ -21,9 +20,8 @@ export interface ApiContextValue {
 
 export const ApiContext = createContext<ApiContextValue>({
   baseUrl: '',
-  setBaseUrl: () => {},
   backupUrl: '',
-  setBackupUrl: () => {},
+  setServerUrls: () => {},
   darkMode: false,
   setDarkMode: () => {},
   mapProvider: 'osm',

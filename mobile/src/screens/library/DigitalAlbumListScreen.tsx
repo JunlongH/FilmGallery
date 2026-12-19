@@ -132,10 +132,6 @@ export default function DigitalAlbumListScreen() {
     }
   }, [newTitle, submitting, newParentId, refreshAlbums]);
 
-  const onRefresh = useCallback(() => {
-    refreshAlbums();
-  }, [refreshAlbums]);
-
   const openAlbum = useCallback(
     (album: AlbumRow) => {
       navigation.navigate('DigitalAlbumDetail', { id: album.id, title: album.title });
@@ -195,14 +191,15 @@ export default function DigitalAlbumListScreen() {
     const photoCount = album.total_photo_count ?? album.photo_count;
     return (
       <TouchableOpacity
+        accessibilityRole="button"
         onPress={() => openAlbum(album)}
         onLongPress={() => handleRowLongPress(album)}
         activeOpacity={0.85}
         style={[
           styles.row,
           {
-            paddingLeft: 16 + depth * 20,
-            backgroundColor: theme.colors.surface,
+            paddingLeft: 8 + Math.min(depth, 4) * 15,
+            borderBottomColor: theme.colors.outlineVariant,
           },
         ]}
       >
@@ -212,7 +209,7 @@ export default function DigitalAlbumListScreen() {
             style={[
               styles.guide,
               {
-                left: 16 + (depth - 1) * 20 + 9,
+                left: 8 + (Math.min(depth, 4) - 1) * 15 + 4,
                 backgroundColor: theme.colors.outlineVariant,
               },
             ]}
@@ -266,7 +263,9 @@ export default function DigitalAlbumListScreen() {
         {showChildren ? (
           <TouchableOpacity
             onPress={() => toggleCollapse(album.id)}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel={album.title}
+            accessibilityState={{ expanded: !isCollapsed }}
             style={styles.toggle}
             activeOpacity={0.6}
           >
@@ -286,7 +285,7 @@ export default function DigitalAlbumListScreen() {
   const loading = albumsQuery.loading && albums.length === 0;
   const error = albumsQuery.error && albums.length === 0 ? albumsQuery.error : undefined;
 
-  if (loading) {
+  if (loading && baseUrl) {
     return (
       <View style={[styles.container, styles.center, { backgroundColor: theme.colors.background }]}>
         <ActivityIndicator size="large" color={theme.colors.primary} />
@@ -294,13 +293,16 @@ export default function DigitalAlbumListScreen() {
     );
   }
 
-  if (error) {
+  if (error || !baseUrl) {
     return (
       <View style={[styles.container, styles.center, { backgroundColor: theme.colors.background }]}>
         <Icon name="alert" size={40} color={theme.colors.onSurfaceVariant} />
         <Text style={[styles.emptyBody, { color: theme.colors.onSurfaceVariant, marginTop: 12 }]}>
           {t('digital.albumsLoadFailed')}
         </Text>
+        <TouchableOpacity accessibilityRole="button" style={styles.retry} onPress={baseUrl ? refreshAlbums : () => navigation.navigate('Settings')}>
+          <Text style={{ color: theme.colors.primary }}>{t(baseUrl ? 'common.retry' : 'gallery.serverSettings')}</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -311,56 +313,37 @@ export default function DigitalAlbumListScreen() {
         data={flatTree}
         keyExtractor={(item) => String(item.album.id)}
         renderItem={renderItem}
-        ItemSeparatorComponent={() => <View style={{ height: 8 }} />}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         contentContainerStyle={styles.listContent}
         refreshControl={
-          <RefreshControl refreshing={albumsQuery.refreshing} onRefresh={onRefresh} />
+          <RefreshControl refreshing={albumsQuery.refreshing} onRefresh={refreshAlbums} tintColor={theme.colors.primary} colors={[theme.colors.primary]} />
         }
         ListEmptyComponent={
           <View style={styles.empty}>
             <Icon name="folder" size={40} color={theme.colors.onSurfaceVariant} />
             <Text style={[styles.emptyTitle, { color: theme.colors.onSurface }]}>
-              {t('digital.albumsEmptyTitle')}
+              {t(searching ? 'digital.noMatchingAlbums' : 'digital.albumsEmptyTitle')}
             </Text>
-            <Text style={[styles.emptyBody, { color: theme.colors.onSurfaceVariant }]}>
+            {!searching && <Text style={[styles.emptyBody, { color: theme.colors.onSurfaceVariant }]}>
               {t('digital.albumsEmptyBody')}
-            </Text>
+            </Text>}
           </View>
         }
         ListHeaderComponent={
           <>
-            <Searchbar
-              placeholder={t('digital.searchAlbums')}
-              value={searchQuery}
-              onChangeText={setSearchQuery}
-              style={[styles.searchbar, { backgroundColor: theme.colors.surface }]}
-              inputStyle={{ color: theme.colors.onSurface }}
-            />
-
-            <TouchableOpacity
-              activeOpacity={0.85}
-              onPress={() => setCreateOpen(true)}
-              style={[styles.createEntry, { backgroundColor: theme.colors.surface }]}
-            >
-              <View
-                style={[styles.createEntryIcon, { backgroundColor: theme.colors.secondaryContainer }]}
-              >
-                <Icon name="plus" size={24} color={theme.colors.secondary} />
-              </View>
-              <View style={styles.createEntryBody}>
-                <Text style={[styles.createEntryTitle, { color: theme.colors.onSurface }]}>
-                  {t('digital.createAlbum')}
-                </Text>
-                <Text style={[styles.createEntryHint, { color: theme.colors.onSurfaceVariant }]}>
-                  {t('digital.albumsEmptyBody')}
-                </Text>
-              </View>
-              <Icon name="chevron-right" size={20} color={theme.colors.onSurfaceVariant} />
-            </TouchableOpacity>
-
+            <View style={styles.tools}>
+              <Searchbar placeholder={t('digital.searchAlbums')} value={searchQuery} onChangeText={setSearchQuery}
+                style={[styles.searchbar, { backgroundColor: theme.colors.surfaceVariant }]}
+                inputStyle={[styles.searchInput, { color: theme.colors.onSurface }]} />
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={t('digital.createAlbum')}
+                onPress={() => setCreateOpen(true)} style={[styles.create, { borderColor: theme.colors.outlineVariant }]}>
+                <Icon name="plus" size={20} color={theme.colors.primary} />
+              </TouchableOpacity>
+            </View>
             {albums.length > 0 ? (
               <Text style={[styles.headerCount, { color: theme.colors.onSurfaceVariant }]}>
-                {t('digital.albumsCount', { count: albums.length })}
+                {t('digital.albumsCount', { count: searching ? flatTree.length : albums.length })}
               </Text>
             ) : null}
           </>
@@ -448,24 +431,23 @@ function ActionButton({ label, icon, iconColor, textColor, onPress }: ActionButt
 const styles = StyleSheet.create({
   container: { flex: 1 },
   center: { alignItems: 'center', justifyContent: 'center', padding: 24 },
-  listContent: { paddingHorizontal: 12, paddingTop: 8, paddingBottom: 24 },
-  searchbar: {
-    marginHorizontal: 4,
-    marginBottom: 12,
-    borderRadius: 12,
-  },
+  listContent: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 24 },
+  tools: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 14 },
+  searchbar: { flex: 1, borderRadius: 8, height: 44 },
+  searchInput: { minHeight: 44, fontSize: 14 },
+  create: { width: 44, height: 44, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, alignItems: 'center', justifyContent: 'center' },
+  retry: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 12 },
   headerCount: {
     fontSize: 12,
-    paddingHorizontal: 4,
-    paddingBottom: 8,
+    paddingBottom: 6,
   },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
     paddingVertical: 10,
-    paddingRight: 12,
-    borderRadius: 12,
+    paddingRight: 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   guide: {
     position: 'absolute',
@@ -477,15 +459,15 @@ const styles = StyleSheet.create({
     position: 'relative',
   },
   cover: {
-    width: 56,
-    height: 56,
-    borderRadius: 10,
+    width: 84,
+    height: 62,
+    borderRadius: 5,
     overflow: 'hidden',
   },
   coverChild: {
-    width: 48,
+    width: 64,
     height: 48,
-    borderRadius: 8,
+    borderRadius: 4,
   },
   coverImg: {
     width: '100%',
@@ -511,7 +493,10 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   toggle: {
-    padding: 8,
+    width: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   body: {
     flex: 1,
@@ -542,32 +527,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginTop: 6,
     textAlign: 'center',
-  },
-  createEntry: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderRadius: 14,
-    padding: 14,
-    gap: 12,
-    marginBottom: 16,
-  },
-  createEntryIcon: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  createEntryBody: {
-    flex: 1,
-  },
-  createEntryTitle: {
-    fontSize: 15,
-    fontWeight: '600' as const,
-  },
-  createEntryHint: {
-    fontSize: 12,
-    marginTop: 2,
   },
   actionSheet: {
     margin: 24,

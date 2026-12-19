@@ -201,6 +201,120 @@ describe('render-worker-pool — concurrency stress', () => {
   });
 });
 
+describe('render-worker-pool — byte backpressure and worker exit', () => {
+  test('in-flight input bytes stay within capacity and excess jobs are rejected', async () => {
+    const bytes = 512 * 512 * 3;
+    process.env.FG_RENDER_WORKER_THRESHOLD = '1';
+    process.env.FG_RENDER_QUEUE_BYTES = String(bytes);
+    process.env.FG_RENDER_WORKERS = '1';
+    jest.resetModules();
+    const pool = require('../render-worker-pool');
+    let highWater = 0;
+    const sample = setInterval(() => { highWater = Math.max(highWater, pool._queuedBytes()); }, 1);
+    try {
+      const jobs = Array.from({ length: 6 }, (_, index) => {
+        const buffer = Buffer.alloc(bytes, index + 1);
+        return pool.processImage(buffer, {
+          width: 512, height: 512, channels: 3,
+          is16bit: false, wantTiff16: false, params: NEUTRAL_PARAMS,
+        });
+      });
+      const results = await Promise.allSettled(jobs);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.filter((result) => result.status === 'rejected')).toHaveLength(5);
+      expect(results.find((result) => result.status === 'rejected').reason.code).toBe('RENDER_QUEUE_SATURATED');
+      expect(highWater).toBeLessThanOrEqual(bytes);
+      expect(pool._queuedBytes()).toBe(0);
+    } finally {
+      clearInterval(sample);
+      await pool.terminate();
+      delete process.env.FG_RENDER_WORKER_THRESHOLD;
+      delete process.env.FG_RENDER_QUEUE_BYTES;
+      delete process.env.FG_RENDER_WORKERS;
+      jest.resetModules();
+    }
+  }, 30000);
+
+  test('saturated queue rejects promptly with retryable 503 and rejects oversized single input', async () => {
+    const bytes = 512 * 512 * 3;
+    process.env.FG_RENDER_WORKER_THRESHOLD = '1';
+    process.env.FG_RENDER_QUEUE_BYTES = String(bytes);
+    process.env.FG_RENDER_WORKERS = '1';
+    jest.resetModules();
+    const pool = require('../render-worker-pool');
+    const meta = { width: 512, height: 512, channels: 3, is16bit: false, wantTiff16: false, params: NEUTRAL_PARAMS };
+    const first = pool.processImage(Buffer.alloc(bytes, 1), meta);
+    try {
+      await expect(pool.processImage(Buffer.alloc(bytes, 2), meta)).rejects.toMatchObject({
+        status: 503,
+        code: 'RENDER_QUEUE_SATURATED',
+        details: { retryable: true },
+      });
+      await expect(pool.processImage(Buffer.alloc(bytes + 1), meta)).rejects.toMatchObject({
+        status: 413,
+        code: 'RENDER_IMAGE_TOO_LARGE',
+      });
+      await first;
+      expect(pool._queuedBytes()).toBe(0);
+    } finally {
+      await pool.terminate();
+      delete process.env.FG_RENDER_WORKER_THRESHOLD;
+      delete process.env.FG_RENDER_QUEUE_BYTES;
+      delete process.env.FG_RENDER_WORKERS;
+      jest.resetModules();
+    }
+  }, 30000);
+
+  test('shutdown rejects in-flight jobs and clears byte reservations', async () => {
+    process.env.FG_RENDER_WORKER_THRESHOLD = '1';
+    process.env.FG_RENDER_WORKERS = '1';
+    jest.resetModules();
+    const pool = require('../render-worker-pool');
+    const width = 1920, height = 1080;
+    const pending = pool.processImage(Buffer.alloc(width * height * 3, 5), {
+      width, height, channels: 3, is16bit: false, wantTiff16: false,
+      params: NEUTRAL_PARAMS,
+    });
+    const rejected = expect(pending).rejects.toThrow(/pool terminated/);
+    try {
+      await pool.terminate();
+      await rejected;
+      expect(pool._queuedBytes()).toBe(0);
+    } finally {
+      delete process.env.FG_RENDER_WORKER_THRESHOLD;
+      delete process.env.FG_RENDER_WORKERS;
+      jest.resetModules();
+    }
+  }, 30000);
+
+  test('unexpected worker exit rejects its in-flight job and replaces worker', async () => {
+    process.env.FG_RENDER_WORKER_THRESHOLD = '1';
+    process.env.FG_RENDER_WORKERS = '1';
+    jest.resetModules();
+    const pool = require('../render-worker-pool');
+    const width = 1920, height = 1080;
+    const pending = pool.processImage(Buffer.alloc(width * height * 3, 9), {
+      width, height, channels: 3, is16bit: false, wantTiff16: false,
+      params: NEUTRAL_PARAMS,
+    });
+    try {
+      await pool._simulateWorkerExit();
+      await expect(pending).rejects.toThrow(/exited unexpectedly/);
+      const afterExit = await pool.processImage(SMALL_BUFFER, {
+        width: SMALL_W, height: SMALL_H, channels: SMALL_CHANNELS,
+        is16bit: false, wantTiff16: false, params: NEUTRAL_PARAMS,
+      });
+      expect(afterExit.jpeg8).toBeDefined();
+      expect(pool._getPoolSize()).toBe(1);
+    } finally {
+      await pool.terminate();
+      delete process.env.FG_RENDER_WORKER_THRESHOLD;
+      delete process.env.FG_RENDER_WORKERS;
+      jest.resetModules();
+    }
+  }, 30000);
+});
+
 describe('render-worker-pool — threshold boundary', () => {
   test('image well below threshold stays inline (no pool)', async () => {
     jest.resetModules();

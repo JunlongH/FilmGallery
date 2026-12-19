@@ -49,6 +49,28 @@ const TOOL_LABELS = {
   batch_apply_preset:    '批量应用预设',
 };
 
+const FIELD_LABELS = { photo_id: '照片', photo_ids: '照片', roll_id: '胶卷', title: '标题', rating: '评分', favorite: '收藏', tags: '标签', location: '地点', preset_name: '预设', params: '参数', updates: '修改内容', count: '数量' };
+const ACTION_LABELS = { update_photo_metadata: '更新照片信息', batch_update_photos: '批量更新照片', set_photo_rating: '设置照片评分', toggle_photo_favorite: '更改收藏状态', delete_photo: '删除照片', update_roll: '更新胶卷信息', set_roll_cover: '更换胶卷封面', set_roll_preset: '应用预设', batch_apply_preset: '批量应用预设', create_tag: '创建标签', attach_tags: '添加标签', detach_tags: '移除标签' };
+
+function readableValue(value) {
+  if (Array.isArray(value)) return `${value.length} 项`;
+  if (value && typeof value === 'object') return `${Object.keys(value).length} 项修改`;
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  return String(value);
+}
+
+function confirmationSummary(name, args = {}) {
+  const entries = Object.entries(args).filter(([key, value]) => value != null && key !== 'photo_id' && key !== 'roll_id');
+  const ids = args.photo_ids || (args.photo_id != null ? [args.photo_id] : []);
+  const count = args.count ?? (ids.length || args.updates?.length);
+  return <div className="text-xs text-zinc-700 dark:text-zinc-300 space-y-1">
+    <p><b>对象：</b>{ids.length ? `${ids.length} 张照片` : args.roll_id != null ? `胶卷 #${args.roll_id}` : args.equipment_id ? `器材 #${args.equipment_id}` : '相关数据'}</p>
+    <p><b>动作：</b>{ACTION_LABELS[name] || TOOL_LABELS[name] || name}</p>
+    {count != null && <p><b>数量：</b>{count}</p>}
+    {entries.length > 0 && <p><b>变化：</b>{entries.map(([key, value]) => `${FIELD_LABELS[key] || key}：${readableValue(value)}`).join('；')}</p>}
+  </div>;
+}
+
 /**
  * 显示单个工具调用的状态 Chip + 确认 UI
  *
@@ -69,7 +91,7 @@ export default function ToolCallIndicator({ toolCall, onConfirm }) {
             AI 请求执行写入操作
           </span>
         </div>
-        <p className="text-xs text-zinc-600 dark:text-zinc-400">{label}</p>
+        {confirmationSummary(toolCall.name, args)}
         {args && Object.keys(args).length > 0 && (
           <>
             <button

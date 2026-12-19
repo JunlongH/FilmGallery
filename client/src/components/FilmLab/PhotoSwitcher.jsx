@@ -183,6 +183,8 @@ export default function PhotoSwitcher({
   // 键盘快捷键
   useEffect(() => {
     const handleKeyDown = (e) => {
+      const target = e.target;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
       if (e.ctrlKey && e.key === 'ArrowUp') {
         e.preventDefault();
         goPrev();

@@ -103,6 +103,7 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
     camera_equip_id: null,
     // Purchase info
     purchase_price: '',
+    purchase_currency: '',
     purchase_shipping_share: '',
     purchase_date: '',
     expiry_date: '',
@@ -118,6 +119,7 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
     develop_lab: '',
     develop_process: '',
     develop_price: '',
+    develop_currency: '',
     develop_shipping: '',
     develop_channel: '',
     develop_date: '',
@@ -127,6 +129,7 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
   };
 
   const [formData, setFormData] = useState(emptyForm);
+  const initialValues = useRef(emptyForm);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const itemRef = useRef(item);
@@ -135,12 +138,13 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
   useEffect(() => {
     const currentItem = itemRef.current;
     if (currentItem) {
-      setFormData({
+      const values = {
         status: currentItem.status || 'in_stock',
         label: currentItem.label || '',
         loaded_camera: currentItem.loaded_camera || '',
         camera_equip_id: currentItem.camera_equip_id || null,
         purchase_price: currentItem.purchase_price ?? '',
+        purchase_currency: currentItem.purchase_currency || '',
         purchase_shipping_share: currentItem.purchase_shipping_share ?? '',
         purchase_date: currentItem.purchase_date || '',
         expiry_date: currentItem.expiry_date || '',
@@ -154,13 +158,16 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
         develop_lab: currentItem.develop_lab || '',
         develop_process: currentItem.develop_process || '',
         develop_price: currentItem.develop_price ?? '',
+        develop_currency: currentItem.develop_currency || '',
         develop_shipping: currentItem.develop_shipping ?? '',
         develop_channel: currentItem.develop_channel || '',
         develop_date: currentItem.develop_date || '',
         sent_to_lab_at: currentItem.sent_to_lab_at || '',
         scan_date: currentItem.scan_date || '',
         develop_note: currentItem.develop_note || ''
-      });
+      };
+      initialValues.current = values;
+      setFormData(values);
       setError(null);
     } else {
       setFormData(emptyForm);
@@ -177,12 +184,10 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
     setLoading(true);
     setError(null);
     try {
-      const patch = { ...formData };
-      // Convert numbers
-      if (patch.purchase_price !== '') patch.purchase_price = Number(patch.purchase_price);
-      if (patch.purchase_shipping_share !== '') patch.purchase_shipping_share = Number(patch.purchase_shipping_share);
-      if (patch.develop_price !== '') patch.develop_price = Number(patch.develop_price);
-      if (patch.develop_shipping !== '') patch.develop_shipping = Number(patch.develop_shipping);
+      const amounts = ['purchase_price', 'purchase_shipping_share', 'develop_price', 'develop_shipping'];
+      const patch = Object.fromEntries(Object.entries(formData)
+        .filter(([key, value]) => String(value ?? '') !== String(initialValues.current[key] ?? ''))
+        .map(([key, value]) => [key, value === '' ? null : amounts.includes(key) ? Number(value) : value]));
       
       const res = await updateFilmItem(item.id, patch);
       if (!res || res.ok === false) {
@@ -328,6 +333,10 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
                 startContent={<DollarSign size={14} className="text-zinc-400 dark:text-zinc-500 mr-1" />}
                 classNames={inputClassNames}
               />
+            </div>
+            <div>
+              <Input label="Purchase currency" maxLength={3} placeholder="CNY" value={formData.purchase_currency}
+                onValueChange={v => handleChange('purchase_currency', v.toUpperCase())} size="sm" variant="bordered" />
             </div>
             <div>
               <label className="block text-sm text-zinc-500 dark:text-zinc-400 mb-1.5">Purchase Date</label>
@@ -496,6 +505,10 @@ export default function FilmItemEditModal({ item, isOpen, onClose, onUpdated }) 
                     startContent={<DollarSign size={14} className="text-zinc-400 dark:text-zinc-500 mr-1" />}
                     classNames={inputClassNames}
                   />
+                </div>
+                <div>
+                  <Input label="Development currency" maxLength={3} placeholder="CNY" value={formData.develop_currency}
+                    onValueChange={v => handleChange('develop_currency', v.toUpperCase())} size="sm" variant="bordered" />
                 </div>
                 <div>
                   <label className="block text-sm text-zinc-500 dark:text-zinc-400 mb-1.5">Dev Shipping</label>

@@ -43,6 +43,7 @@ const DEFAULT_PROCESSING_PARAMS = {
   // 反转
   inverted: DEFAULT_INVERSION_PARAMS.inverted,
   inversionMode: DEFAULT_INVERSION_PARAMS.inversionMode,
+  linearDomainInversion: false,
   filmCurveEnabled: false,
   filmCurveProfile: 'default',
 
@@ -472,7 +473,7 @@ function hasParamsDifference(params1, params2) {
   
   // 简单字段比较
   const simpleFields = [
-    'inverted', 'inversionMode', 'filmCurveEnabled', 'filmCurveProfile',
+    'inverted', 'inversionMode', 'linearDomainInversion', 'filmCurveEnabled', 'filmCurveProfile',
     'red', 'green', 'blue', 'temp', 'tint',
     'exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks',
     'saturation',
@@ -544,6 +545,22 @@ function deserializeParams(data) {
 // 模块导出
 // ============================================================================
 
+// A .cube file stores normalized RGB nodes with red varying fastest.
+function serializeCube(core, size) {
+  if (!Number.isInteger(size) || size < 2 || size > 256) throw new RangeError('Invalid LUT size');
+  const lines = [`LUT_3D_SIZE ${size}`];
+  const out = [0, 0, 0];
+  for (let b = 0; b < size; b++) {
+    for (let g = 0; g < size; g++) {
+      for (let r = 0; r < size; r++) {
+        core.processPixelFloat(r / (size - 1), g / (size - 1), b / (size - 1), out);
+        lines.push(`${out[0].toFixed(6)} ${out[1].toFixed(6)} ${out[2].toFixed(6)}`);
+      }
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
 module.exports = {
   // 参数版本
   PARAMS_VERSION,
@@ -565,6 +582,7 @@ module.exports = {
 
   // 比较和序列化
   hasParamsDifference,
+  serializeCube,
   serializeParams,
   deserializeParams,
 };

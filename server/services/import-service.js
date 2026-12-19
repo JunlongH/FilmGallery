@@ -7,9 +7,10 @@
 
 const path = require('path');
 const fs = require('fs');
-const { pipeline } = require('stream/promises');
+const { isPathAllowed } = require('../utils/path-security');
+const { storePositive } = require('./positive-storage');
 const db = require('../db');
-const { uploadsDir } = require('../config/paths');
+
 
 // ============================================================================
 // 常量定义
@@ -56,15 +57,6 @@ function dbAll(sql, params = []) {
     db.all(sql, params, (err, rows) => {
       if (err) reject(err);
       else resolve(rows || []);
-    });
-  });
-}
-
-function dbRun(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function(err) {
-      if (err) reject(err);
-      else resolve({ lastID: this.lastID, changes: this.changes });
     });
   });
 }
@@ -133,7 +125,7 @@ async function getPhotosForRoll(rollId) {
       positive_rel_path,
       thumb_rel_path
     FROM photos 
-    WHERE roll_id = ? 
+    WHERE roll_id = ? AND deleted_at IS NULL
     ORDER BY frame_number ASC, id ASC
   `;
   return dbAll(sql, [rollId]);
@@ -456,10 +448,23 @@ function updateManualMatch(matches, fileIndex, photoId, photos) {
  * @param {Function} options.onProgress - 进度回调
  * @returns {Promise<Object>}
  */
+async function importMatch(rollId, match, { conflictResolution, signal, allocationId, onCommit, expectedPositive }) {
+  if (!isPathAllowed(match.file) || !isSupportedImage(match.file)) throw new Error('Invalid source image');
+  const photo = await dbGet('SELECT id, roll_id, positive_rel_path, positive_thumb_rel_path FROM photos WHERE id = ? AND roll_id = ? AND deleted_at IS NULL', [match.photoId, rollId]);
+  if (!photo) throw new Error('Photo does not belong to this roll');
+  if (expectedPositive !== undefined && photo.positive_rel_path !== expectedPositive) throw new Error('Photo changed since the import was prepared');
+  if (photo.positive_rel_path && (conflictResolution === CONFLICT_RESOLUTION.SKIP || match.status !== MATCH_STATUS.CONFLICT)) return null;
+  const resultFor = destPath => ({ photoId: match.photoId, sourceFile: match.file, destPath });
+  const stored = await storePositive(photo, match.file, { source: 'external', signal, allocationId,
+    onCommit: onCommit && (destPath => onCommit(resultFor(destPath))),
+  });
+  return resultFor(stored.positive_rel_path);
+}
+
 async function executeImport(rollId, matches, options = {}) {
   const {
     conflictResolution = CONFLICT_RESOLUTION.OVERWRITE,
-    onProgress
+    onProgress, signal
   } = options;
   
   const results = {
@@ -473,16 +478,9 @@ async function executeImport(rollId, matches, options = {}) {
   // 获取卷信息
   const roll = await dbGet('SELECT id, title FROM rolls WHERE id = ?', [rollId]);
   if (!roll) {
-    return { success: false, error: 'Roll not found', ...results };
+    throw new Error('Roll not found');
   }
-  
-  // 计算目标目录
-  const rollDir = path.join(uploadsDir, `roll_${rollId}`);
-  const positiveDir = path.join(rollDir, 'positive');
-  
-  // 确保目录存在
-  await fs.promises.mkdir(positiveDir, { recursive: true });
-  
+
   // 过滤可导入的匹配项
   const importable = matches.filter(m => {
     if (!m.photoId) return false;
@@ -494,56 +492,18 @@ async function executeImport(rollId, matches, options = {}) {
   
   // 执行导入
   for (let i = 0; i < importable.length; i++) {
+    if (signal?.aborted) break;
     const match = importable[i];
-    
     try {
-      // 源文件
-      const srcPath = match.file;
-      const ext = path.extname(srcPath);
-      const destFilename = `photo_${match.photoId}_positive${ext}`;
-      const destPath = path.join(positiveDir, destFilename);
-      const relPath = path.relative(uploadsDir, destPath).replace(/\\/g, '/');
-      
-      // 如果覆盖，先删除旧文件
-      if (match.status === MATCH_STATUS.CONFLICT && match.photo?.positive_rel_path) {
-        const oldPath = path.join(uploadsDir, match.photo.positive_rel_path);
-        try {
-          await fs.promises.unlink(oldPath);
-        } catch (e) {
-          // 忽略删除错误
-        }
-      }
-      
-      // 流式复制文件
-      await pipeline(
-        fs.createReadStream(srcPath),
-        fs.createWriteStream(destPath)
-      );
-      
-      // 更新数据库
-      await dbRun(
-        `UPDATE photos SET 
-          positive_rel_path = ?, 
-          positive_source = 'external',
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?`,
-        [relPath, match.photoId]
-      );
-      
-      // 生成缩略图（如果需要）
-      // TODO: 调用缩略图生成服务
-      
+      const stored = await importMatch(rollId, match, { conflictResolution, signal });
+      if (!stored) { results.skipped++; continue; }
       results.success++;
-      results.files.push({
-        photoId: match.photoId,
-        sourceFile: srcPath,
-        destPath: relPath
-      });
-      
+      results.files.push(stored);
       if (onProgress) {
         onProgress(i + 1, importable.length, match);
       }
     } catch (e) {
+      if (signal?.aborted) break;
       console.error('[ImportService] Failed to import file:', match.file, e.message);
       results.failed++;
       results.errors.push({
@@ -555,7 +515,7 @@ async function executeImport(rollId, matches, options = {}) {
   }
   
   // 统计跳过的
-  results.skipped = matches.filter(m => 
+  results.skipped += matches.filter(m =>
     m.status === MATCH_STATUS.CONFLICT && 
     conflictResolution === CONFLICT_RESOLUTION.SKIP
   ).length;
@@ -581,6 +541,7 @@ module.exports = {
   // 核心功能
   previewImport,
   executeImport,
+  importMatch,
   updateManualMatch,
   
   // 辅助函数

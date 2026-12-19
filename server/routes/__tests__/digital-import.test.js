@@ -9,11 +9,13 @@
  * The service is mocked so no DB / filesystem / sharp work happens; the
  * job registry is real (in-memory, no I/O).
  */
+jest.mock('../../services/digital-import-job-store', () => ({ create: jest.fn().mockResolvedValue(), finish: jest.fn().mockResolvedValue(), status: jest.fn().mockResolvedValue(null) }));
 const request = require('supertest');
 const { buildApp } = require('./_helpers');
 
 jest.mock('../../services/digital-import-service', () => ({
   preview: jest.fn(),
+  isAcceptedPreview: jest.fn().mockReturnValue(true),
   execute: jest.fn().mockResolvedValue(undefined),
 }));
 
@@ -70,6 +72,15 @@ describe('routes/digital-import — execute contract', () => {
       .send({ session_title: 'x' });
     expect(res.status).toBe(400);
     expect(typeof res.body.error).toBe('string');
+    expect(digitalImportService.execute).not.toHaveBeenCalled();
+  });
+
+  test('rejects an expired JPEG preview before starting a job', async () => {
+    digitalImportService.isAcceptedPreview.mockReturnValueOnce(false);
+    const app = buildApp((a) => a.use('/api/digital/import', router));
+    const res = await request(app).post('/api/digital/import/execute').send({ items: [sampleItem] });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('PREVIEW_EXPIRED');
     expect(digitalImportService.execute).not.toHaveBeenCalled();
   });
 

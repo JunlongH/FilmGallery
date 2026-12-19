@@ -41,6 +41,7 @@ vec3 applyHighlightsShadows(vec3 c) {
   }
 
   if (hFactor != 0.0) {
+    cc = clamp(c, 0.0, 1.0);
     c += hFactor * pow(cc, vec3(2.0)) * (1.0 - cc) * 4.0;
   }
 
@@ -86,7 +87,7 @@ vec3 applyHighlightRollOff(vec3 c) {
 // ============================================================================
 
 float sampleCurve(sampler2D t, float v) {
-  return texture2D(t, vec2(v, 0.5)).r;
+  return texture2D(t, vec2((v * 255.0 + 0.5) / 256.0, 0.5)).r;
 }
 
 vec3 applyCurvesLUT(vec3 c) {

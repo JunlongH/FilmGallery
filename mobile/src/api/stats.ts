@@ -1,4 +1,7 @@
 import { api } from './client';
+import type { AppMode } from '../context/AppModeContext';
+
+export const overviewPhotoPrefix = (baseUrl: string, mode: AppMode) => `overview@${baseUrl}#${mode}/`;
 
 export const getStatsOverview = (): Promise<any> => api.http.get('/api/stats/summary');
 export const getStatsInventory = (): Promise<any> => api.http.get('/api/stats/inventory');

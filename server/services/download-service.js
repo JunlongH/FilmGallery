@@ -8,9 +8,54 @@
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const db = require('../db');
+const { filmRecordColumns, filmItemJoin } = require('./film/roll-film-record');
+const { METADATA_COLUMNS, METADATA_JOINS } = require('../utils/photo-metadata-sql');
 const { uploadsDir } = require('../config/paths');
-const { buildExifData, writeExif, writeExifWithExiftool } = require('./exif-service');
+const { getMimeType } = require('../utils/mime-types');
+const { buildExifData, writeExifWithExiftool } = require('./exif-service');
+const { isPathConfined, isPathAllowed } = require('../utils/path-security');
+
+async function hashFile(file) {
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+function validateCheckpoint(outputDir, jobId, photoId, checkpoint) {
+  const prefix = `.filmgallery-${jobId}-${photoId}`;
+  const stageName = path.basename(checkpoint.stagePath || '');
+  const validName = stageName === `${prefix}.tmp` || new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[a-f0-9]{32}\\.tmp$`).test(stageName);
+  if (!validName || path.dirname(path.resolve(checkpoint.stagePath || '')) !== path.resolve(outputDir) ||
+      !isPathConfined(outputDir, checkpoint.stagePath) || !isPathConfined(outputDir, checkpoint.outputPath) ||
+      (checkpoint.building && (checkpoint.building !== `${checkpoint.stagePath}.building${path.extname(checkpoint.outputPath)}` || !isPathConfined(outputDir, checkpoint.building)))) {
+    throw new Error('Invalid download checkpoint path');
+  }
+}
+
+function sameFile(a, b) {
+  try {
+    const left = fs.lstatSync(a), right = fs.lstatSync(b);
+    return left.isFile() && right.isFile() && !!left.ino && !!right.ino && left.dev === right.dev && left.ino === right.ino;
+  } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+}
+function removeBuildingStage(outputDir, jobId, photoId, checkpoint) {
+  validateCheckpoint(outputDir, jobId, photoId, checkpoint);
+  if (!isPathAllowed(outputDir) || checkpoint.phase !== 'building' || !checkpoint.buildingIno) return;
+  for (const file of [checkpoint.building, checkpoint.stagePath]) {
+    if (!file) continue;
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile() && stat.dev === checkpoint.buildingDev && stat.ino === checkpoint.buildingIno) fs.unlinkSync(file);
+    } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  }
+}
+function removeCompletedStage(outputDir, jobId, photoId, checkpoint, outputPath) {
+  validateCheckpoint(outputDir, jobId, photoId, checkpoint);
+  if (path.resolve(outputPath || '') !== path.resolve(checkpoint.outputPath)) throw new Error('Invalid completed download path');
+  if (isPathAllowed(outputDir) && sameFile(checkpoint.stagePath, outputPath)) fs.unlinkSync(checkpoint.stagePath);
+}
 
 // ============================================================================
 // 常量定义
@@ -40,99 +85,39 @@ const NAMING_PATTERNS = {
 // 照片查询
 // ============================================================================
 
-/**
- * Fetch a photo with all metadata needed for EXIF/export (LEFT JOIN rolls — roll fields are NULL for digital photos).
- * @param {number} photoId - 照片 ID
- * @returns {Promise<Object|null>}
- */
+const EXPORT_PHOTO_QUERY = `
+  SELECT p.*, ${METADATA_COLUMNS},
+         r.title AS roll_title, r.format AS roll_format, r.film_type,
+         ${filmRecordColumns('r', ['develop_lab', 'develop_process', 'develop_date', 'develop_note'])},
+         COALESCE(f.name, r.film_type) AS film_name,
+         f.brand AS film_brand, f.iso AS film_iso, f.format AS film_format,
+         f.category AS film_category, f.process AS film_process,
+         meta_camera.brand AS effective_camera_brand, meta_camera.model AS effective_camera_model,
+         meta_lens.brand AS effective_lens_brand,
+         pscan.name AS scanner_name, pscan.brand AS scanner_brand,
+         pscan.model AS scanner_model, pscan.type AS scanner_type
+  FROM photos p
+  LEFT JOIN rolls r ON r.id = p.roll_id
+  ${filmItemJoin('r')}
+  LEFT JOIN films f ON f.id = r.filmId
+  ${METADATA_JOINS}
+  LEFT JOIN equip_scanners pscan ON p.scanner_equip_id = pscan.id
+`;
+
 async function getPhotoForExport(photoId) {
   return new Promise((resolve, reject) => {
-    const sql = `
-      SELECT p.*, r.title as roll_title, r.film_type, r.camera as roll_camera, r.lens as roll_lens,
-             r.photographer as roll_photographer, r.start_date as roll_start_date,
-             r.develop_lab, r.develop_process, r.develop_date, r.develop_note,
-             -- Film info
-             COALESCE(f.name, r.film_type) AS film_name,
-             f.brand AS film_brand, f.iso AS film_iso, f.format AS film_format,
-             f.category AS film_category, f.process AS film_process,
-             -- Photo equipment
-             pcam.name AS photo_camera_name, pcam.brand AS photo_camera_brand, pcam.model AS photo_camera_model,
-             pcam.has_fixed_lens, pcam.fixed_lens_focal_length, pcam.fixed_lens_max_aperture,
-             plens.name AS photo_lens_name, plens.brand AS photo_lens_brand, plens.model AS photo_lens_model,
-             plens.focal_length_min AS photo_lens_focal_min, plens.focal_length_max AS photo_lens_focal_max,
-             plens.max_aperture AS photo_lens_max_aperture,
-             -- Roll equipment (fallback)
-             rcam.name AS roll_camera_name, rcam.brand AS roll_camera_brand, rcam.model AS roll_camera_model,
-             rcam.has_fixed_lens AS roll_has_fixed_lens, rcam.fixed_lens_focal_length AS roll_fixed_lens_focal,
-             rcam.fixed_lens_max_aperture AS roll_fixed_lens_aperture,
-             rlens.name AS roll_lens_name, rlens.brand AS roll_lens_brand, rlens.model AS roll_lens_model,
-             rlens.focal_length_min AS roll_lens_focal_min, rlens.focal_length_max AS roll_lens_focal_max,
-             rlens.max_aperture AS roll_lens_max_aperture,
-             -- Scanner info
-             pscan.name AS scanner_name, pscan.brand AS scanner_brand, pscan.model AS scanner_model,
-             pscan.type AS scanner_type
-      FROM photos p
-       LEFT JOIN rolls r ON r.id = p.roll_id
-      LEFT JOIN films f ON f.id = r.filmId
-      LEFT JOIN equip_cameras pcam ON p.camera_equip_id = pcam.id
-      LEFT JOIN equip_lenses plens ON p.lens_equip_id = plens.id
-      LEFT JOIN equip_cameras rcam ON r.camera_equip_id = rcam.id
-      LEFT JOIN equip_lenses rlens ON r.lens_equip_id = rlens.id
-      LEFT JOIN equip_scanners pscan ON p.scanner_equip_id = pscan.id
-      WHERE p.id = ?
-    `;
-    db.get(sql, [photoId], (err, row) => {
+    db.get(`${EXPORT_PHOTO_QUERY} WHERE p.id = ? AND p.deleted_at IS NULL`, [photoId], (err, row) => {
       if (err) reject(err);
       else resolve(row || null);
     });
   });
 }
 
-/**
- * 批量获取照片记录 (包含设备、胶片、扫描仪信息)
- * @param {number[]} photoIds - 照片 ID 列表
- * @returns {Promise<Object[]>}
- */
 async function getPhotosWithRoll(photoIds) {
-  if (!photoIds || photoIds.length === 0) return [];
-  
+  if (!photoIds?.length) return [];
+  const placeholders = photoIds.map(() => '?').join(',');
   return new Promise((resolve, reject) => {
-    const placeholders = photoIds.map(() => '?').join(',');
-    const sql = `
-      SELECT p.*, r.title as roll_title, r.film_type, r.camera as roll_camera, r.lens as roll_lens,
-             r.photographer as roll_photographer, r.start_date as roll_start_date,
-             r.develop_lab, r.develop_process, r.develop_date, r.develop_note,
-             -- Film info
-             COALESCE(f.name, r.film_type) AS film_name,
-             f.brand AS film_brand, f.iso AS film_iso, f.format AS film_format,
-             f.category AS film_category, f.process AS film_process,
-             -- Photo equipment
-             pcam.name AS photo_camera_name, pcam.brand AS photo_camera_brand, pcam.model AS photo_camera_model,
-             pcam.has_fixed_lens, pcam.fixed_lens_focal_length, pcam.fixed_lens_max_aperture,
-             plens.name AS photo_lens_name, plens.brand AS photo_lens_brand, plens.model AS photo_lens_model,
-             plens.focal_length_min AS photo_lens_focal_min, plens.focal_length_max AS photo_lens_focal_max,
-             plens.max_aperture AS photo_lens_max_aperture,
-             -- Roll equipment (fallback)
-             rcam.name AS roll_camera_name, rcam.brand AS roll_camera_brand, rcam.model AS roll_camera_model,
-             rcam.has_fixed_lens AS roll_has_fixed_lens, rcam.fixed_lens_focal_length AS roll_fixed_lens_focal,
-             rcam.fixed_lens_max_aperture AS roll_fixed_lens_aperture,
-             rlens.name AS roll_lens_name, rlens.brand AS roll_lens_brand, rlens.model AS roll_lens_model,
-             rlens.focal_length_min AS roll_lens_focal_min, rlens.focal_length_max AS roll_lens_focal_max,
-             rlens.max_aperture AS roll_lens_max_aperture,
-             -- Scanner info
-             pscan.name AS scanner_name, pscan.brand AS scanner_brand, pscan.model AS scanner_model,
-             pscan.type AS scanner_type
-      FROM photos p
-       LEFT JOIN rolls r ON r.id = p.roll_id
-      LEFT JOIN films f ON f.id = r.filmId
-      LEFT JOIN equip_cameras pcam ON p.camera_equip_id = pcam.id
-      LEFT JOIN equip_lenses plens ON p.lens_equip_id = plens.id
-      LEFT JOIN equip_cameras rcam ON r.camera_equip_id = rcam.id
-      LEFT JOIN equip_lenses rlens ON r.lens_equip_id = rlens.id
-      LEFT JOIN equip_scanners pscan ON p.scanner_equip_id = pscan.id
-      WHERE p.id IN (${placeholders})
-    `;
-    db.all(sql, photoIds, (err, rows) => {
+    db.all(`${EXPORT_PHOTO_QUERY} WHERE p.id IN (${placeholders}) AND p.deleted_at IS NULL`, photoIds, (err, rows) => {
       if (err) reject(err);
       else resolve(rows || []);
     });
@@ -145,27 +130,31 @@ async function getPhotosWithRoll(photoIds) {
  * @param {string} type - 下载类型
  * @returns {string|null}
  */
-function getSourcePathByType(photo, type) {
-  let relPath;
-  
-  switch (type) {
-    case DOWNLOAD_TYPE.POSITIVE:
-      relPath = photo.positive_rel_path || photo.full_rel_path;
-      break;
-    case DOWNLOAD_TYPE.NEGATIVE:
-      relPath = photo.negative_rel_path || photo.original_rel_path;
-      break;
-    case DOWNLOAD_TYPE.ORIGINAL:
-      relPath = photo.original_rel_path || photo.negative_rel_path || photo.positive_rel_path || photo.full_rel_path;
-      break;
-    default:
-      relPath = null;
+const DOWNLOAD_CANDIDATES = {
+  [DOWNLOAD_TYPE.POSITIVE]: ['positive', 'full'],
+  [DOWNLOAD_TYPE.NEGATIVE]: ['negative', 'original'],
+  [DOWNLOAD_TYPE.ORIGINAL]: ['original', 'negative', 'positive', 'full']
+};
+
+function resolveDownloadSource(photo, type) {
+  if (!Object.hasOwn(DOWNLOAD_CANDIDATES, type)) return null;
+  for (const assetType of DOWNLOAD_CANDIDATES[type]) {
+    const relative = photo[assetType + '_rel_path'];
+    if (!relative) continue;
+    const filePath = path.join(uploadsDir, relative);
+    if (!isPathConfined(uploadsDir, filePath)) {
+      throw Object.assign(new Error('Invalid library path'), { status: 400 });
+    }
+    if (fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+      const ext = path.extname(filePath);
+      return { filePath, assetType, mimeType: getMimeType(filePath), filename: generateFilename(photo, NAMING_PATTERNS.FILENAME, ext) };
+    }
   }
-  
-  if (!relPath) return null;
-  
-  const abs = path.join(uploadsDir, relPath);
-  return fs.existsSync(abs) ? abs : null;
+  return null;
+}
+
+function getSourcePathByType(photo, type) {
+  return resolveDownloadSource(photo, type)?.filePath || null;
 }
 
 // ============================================================================
@@ -180,7 +169,8 @@ function getSourcePathByType(photo, type) {
  * @returns {string}
  */
 function generateFilename(photo, pattern, originalExt) {
-  const base = path.basename(photo.filename || 'image', path.extname(photo.filename || '.jpg'));
+  const file = path.win32.basename(photo.original_filename || photo.filename || 'image');
+  const base = path.parse(file).name || 'image';
   const frame = String(photo.frame_number || photo.id).padStart(2, '0');
   const date = photo.date_taken ? photo.date_taken.replace(/-/g, '') : 'unknown';
   const roll = photo.roll_title ? photo.roll_title.replace(/[<>:"/\\|?*]/g, '_').substring(0, 30) : 'roll';
@@ -230,28 +220,15 @@ async function prepareDownload(options) {
   // 获取照片记录
   const photo = await getPhotoForExport(photoId);
   if (!photo) {
-    throw new Error(`Photo not found: ${photoId}`);
+    throw Object.assign(new Error(`Photo not found: ${photoId}`), { status: 404 });
   }
 
   // 获取源文件
-  const sourcePath = getSourcePathByType(photo, type);
-  if (!sourcePath) {
-    throw new Error(`${type} file not found for photo: ${photoId}`);
-  }
-
+  const source = resolveDownloadSource(photo, type);
+  if (!source) throw Object.assign(new Error(`${type} file not found for photo: ${photoId}`), { status: 404 });
+  const { filePath: sourcePath } = source;
   const ext = path.extname(sourcePath);
-  const mimeType = ext.toLowerCase() === '.tiff' || ext.toLowerCase() === '.tif' 
-    ? 'image/tiff' 
-    : 'image/jpeg';
-
-  // 如果不需要写 EXIF，直接返回源文件
-  if (!shouldWriteExif) {
-    return {
-      filePath: sourcePath,
-      filename: path.basename(sourcePath),
-      mimeType
-    };
-  }
+  if (!shouldWriteExif || source.mimeType !== 'image/jpeg') return source;
 
   // 需要写 EXIF：复制到临时目录
   const tempDir = path.join(os.tmpdir(), 'filmgallery-download');
@@ -259,46 +236,31 @@ async function prepareDownload(options) {
     fs.mkdirSync(tempDir, { recursive: true });
   }
 
-  const tempFilename = `${photoId}_${Date.now()}${ext}`;
+  const tempFilename = `${photoId}_${Date.now()}_${crypto.randomBytes(8).toString('hex')}${ext}`;
   const tempPath = path.join(tempDir, tempFilename);
 
-  // 复制文件
-  fs.copyFileSync(sourcePath, tempPath);
-
-  // 构建并写入 EXIF (photo 现在包含完整的 JOIN 数据)
-  const exifData = buildExifData(photo, null, exifOptions);
-  
-  // 获取关键词 (tags)
-  const tags = await new Promise((resolve, reject) => {
-    db.all('SELECT t.name FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.photo_id = ?', 
-      [photoId], (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows ? rows.map(r => r.name) : []);
-      });
-  }).catch(() => []);
-  
   try {
-    // 只对 JPEG 文件写入完整的 EXIF/XMP
-    if (['.jpg', '.jpeg'].includes(ext.toLowerCase())) {
-      await writeExifWithExiftool(tempPath, exifData, {
-        keywords: tags,
-        rollTitle: photo.roll_title
-      });
-    } else {
-      // 对非 JPEG 文件使用基本 EXIF 写入
-      await writeExif(tempPath, exifData);
-    }
-  } catch (e) {
-    console.error('[DownloadService] Failed to write EXIF:', e.message);
-    // 即使 EXIF 写入失败，也返回文件
-  }
+    await fs.promises.copyFile(sourcePath, tempPath, fs.constants.COPYFILE_EXCL);
+    const exifData = buildExifData(photo, null, exifOptions);
+    const tags = await new Promise((resolve, reject) => {
+      db.all('SELECT t.name FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.photo_id = ?',
+        [photoId], (err, rows) => {
+          if (err) reject(err);
+          else resolve(rows ? rows.map(r => r.name) : []);
+        });
+    }).catch(() => []);
 
-  return {
-    filePath: tempPath,
-    filename: path.basename(sourcePath),
-    mimeType,
-    isTemp: true
-  };
+    try {
+      await writeExifWithExiftool(tempPath, exifData, { keywords: tags });
+    } catch (e) {
+      console.error('[DownloadService] Failed to write EXIF:', e.message);
+    }
+
+    return { ...source, filePath: tempPath, isTemp: true };
+  } catch (error) {
+    cleanupTempFile(tempPath);
+    throw error;
+  }
 }
 
 /**
@@ -314,8 +276,16 @@ async function batchDownload(photoIds, type, outputDir, options = {}) {
     writeExif: shouldWriteExif = false,
     exifOptions = {},
     namingPattern = NAMING_PATTERNS.FILENAME,
-    onProgress = null // 进度回调: (current, total, photo) => void
+    exclusive = false,
+    shouldCancel = () => false,
+    onProgress = null,
+    onItem = null,
+    onCleanup = null,
+    checkpoint = null,
+    jobId = null
   } = options;
+  const effectiveCheckpoint = checkpoint || { get: () => null, set: async () => {} };
+  const effectiveJobId = jobId || crypto.randomBytes(12).toString('hex');
 
   // 确保输出目录存在
   if (!fs.existsSync(outputDir)) {
@@ -323,7 +293,7 @@ async function batchDownload(photoIds, type, outputDir, options = {}) {
   }
 
   // 获取所有照片记录
-  const photos = await getPhotosWithRoll(photoIds);
+  const photos = await getPhotosWithRoll(photoIds.filter(id => !effectiveCheckpoint.get(id) || effectiveCheckpoint.get(id).phase === 'building'));
   const photoMap = new Map(photos.map(p => [p.id, p]));
 
   const result = {
@@ -338,66 +308,180 @@ async function batchDownload(photoIds, type, outputDir, options = {}) {
   const total = photoIds.length;
 
   for (const photoId of photoIds) {
+    // Yield between copies so a cancellation request can be handled even when EXIF is disabled.
+    await new Promise(resolve => setImmediate(resolve));
+    if (shouldCancel()) break;
     current++;
+    let previous = effectiveCheckpoint.get(photoId);
     const photo = photoMap.get(photoId);
-
-    if (!photo) {
-      result.failed++;
-      result.errors.push({ photoId, error: 'Photo not found' });
-      continue;
-    }
-
-    // 获取源文件
-    const sourcePath = getSourcePathByType(photo, type);
-    if (!sourcePath) {
-      result.skipped++;
-      result.errors.push({ photoId, error: `${type} file not available` });
-      continue;
-    }
-
+    let stagePath;
+    let building;
+    let ownsBuilding = false;
+    let ownsStage = false;
     try {
-      // 生成输出文件名
-      const ext = path.extname(sourcePath);
-      const outputFilename = generateFilename(photo, namingPattern, ext);
-      const outputPath = path.join(outputDir, outputFilename);
-
-      // 复制文件
-      fs.copyFileSync(sourcePath, outputPath);
-
-      // 写入 EXIF (photo 现在包含完整的 JOIN 数据)
-      if (shouldWriteExif && (ext.toLowerCase() === '.jpg' || ext.toLowerCase() === '.jpeg')) {
-        const exifData = buildExifData(photo, null, exifOptions);
-        
-        // 获取关键词 (tags)
-        const tags = await new Promise((resolve, reject) => {
-          db.all('SELECT t.name FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.photo_id = ?', 
-            [photoId], (err, rows) => {
-              if (err) reject(err);
-              else resolve(rows ? rows.map(r => r.name) : []);
-            });
-        }).catch(() => []);
-        
-        try {
-          await writeExifWithExiftool(outputPath, exifData, {
-            keywords: tags,
-            rollTitle: photo.roll_title
-          });
-        } catch (e) {
-          console.error(`[DownloadService] Failed to write EXIF for photo ${photoId}:`, e.message);
-          // 继续处理，不中断
+      if (previous) validateCheckpoint(outputDir, effectiveJobId, photoId, previous);
+      if ((!previous || previous.phase === 'building') && !photo) {
+        result.failed++;
+        const item = { photoId, error: 'Photo not found' };
+        result.errors.push(item);
+        if (onItem) await onItem(item);
+        continue;
+      }
+      const sourcePath = (!previous || previous.phase === 'building') ? getSourcePathByType(photo, type) : null;
+      if ((!previous || previous.phase === 'building') && !sourcePath) {
+        result.skipped++;
+        const item = { photoId, skipped: true, error: `${type} file not available` };
+        result.errors.push(item);
+        if (onItem) await onItem(item);
+        continue;
+      }
+      const ext = path.extname(previous ? previous.outputPath : sourcePath);
+      if (previous?.phase === 'building' && ext.toLowerCase() !== path.extname(sourcePath).toLowerCase()) {
+        throw new Error('Source format changed during download recovery');
+      }
+      let outputFilename;
+      if (previous) {
+        const recorded = path.basename(previous.outputPath, ext);
+        const suffix = previous.attempt ? ` (${previous.attempt})` : '';
+        outputFilename = previous.baseFilename || `${suffix && recorded.endsWith(suffix) ? recorded.slice(0, -suffix.length) : recorded}${ext}`;
+      } else {
+        outputFilename = generateFilename(photo, namingPattern, ext);
+      }
+      let outputPath;
+      {
+        if (previous?.phase === 'building') {
+          // Only a matching recorded inode is ours to remove. An empty file left
+          // before inode persistence is left untouched and a fresh name is used.
+          const oldBuilding = previous.building;
+          if (oldBuilding && previous.buildingIno) {
+            try {
+              const stat = fs.lstatSync(oldBuilding);
+              if (stat.isFile() && stat.dev === previous.buildingDev && stat.ino === previous.buildingIno) fs.unlinkSync(oldBuilding);
+            } catch (e) { if (e.code !== 'ENOENT') throw e; }
+          }
+          // If the copy was fully checkpointed before its rename, retain it.
+          if (previous.digest && fs.existsSync(previous.stagePath) && await hashFile(previous.stagePath) === previous.digest) {
+            previous = { ...previous, phase: 'ready' };
+          } else {
+            previous = null;
+          }
         }
+        stagePath = previous?.stagePath || path.join(outputDir, `.filmgallery-${effectiveJobId}-${photoId}-${crypto.randomBytes(16).toString('hex')}.tmp`);
+        ownsStage = !!previous;
+        if (!previous) {
+          building = `${stagePath}.building${ext}`;
+          if (!isPathConfined(outputDir, building) || !isPathConfined(outputDir, stagePath)) throw new Error('Invalid download staging path');
+          const initial = { stagePath, building, outputPath: path.join(outputDir, outputFilename), attempt: 0, baseFilename: outputFilename, phase: 'building' };
+          await effectiveCheckpoint.set(photoId, initial);
+          const handle = await fs.promises.open(building, 'wx');
+          ownsBuilding = true;
+          const stat = await handle.stat();
+          await handle.close();
+          await effectiveCheckpoint.set(photoId, { ...initial, buildingDev: stat.dev, buildingIno: stat.ino });
+          await fs.promises.copyFile(sourcePath, building);
+          if (shouldWriteExif && ['.jpg', '.jpeg'].includes(ext.toLowerCase())) {
+            const exifData = buildExifData(photo, null, exifOptions);
+            const tags = await new Promise((resolve, reject) => {
+              db.all('SELECT t.name FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.photo_id = ?',
+                [photoId], (err, rows) => err ? reject(err) : resolve((rows || []).map(r => r.name)));
+            }).catch(() => []);
+            try {
+              await writeExifWithExiftool(building, exifData, { keywords: tags, rollTitle: photo.roll_title });
+            } catch (e) {
+              console.error(`[DownloadService] Failed to write EXIF for photo ${photoId}:`, e.message);
+            }
+          }
+          const digest = await hashFile(building);
+          await effectiveCheckpoint.set(photoId, { ...initial, buildingDev: stat.dev, buildingIno: stat.ino, digest });
+          if (fs.existsSync(stagePath)) throw new Error('Download staging path already exists');
+          fs.renameSync(building, stagePath);
+          ownsBuilding = false;
+          ownsStage = true;
+        }
+        let published = false;
+        for (let attempt = previous?.attempt || 0; attempt < 1000; attempt++) {
+          const suffix = attempt ? ` (${attempt})` : '';
+          outputPath = previous && attempt === previous.attempt ? previous.outputPath : path.join(outputDir, `${path.basename(outputFilename, ext)}${suffix}${ext}`);
+          const existingReservation = previous?.attempt === attempt && previous.mode === 'reservation' ? previous : null;
+          let reservation = existingReservation;
+          if (!reservation) {
+            await effectiveCheckpoint.set(photoId, { stagePath, outputPath, attempt, baseFilename: outputFilename });
+            try {
+              fs.linkSync(stagePath, outputPath);
+              published = true;
+              break;
+            } catch (e) {
+              if (e.code === 'EEXIST') {
+                const a = fs.statSync(stagePath), b = fs.statSync(outputPath);
+                if (a.ino && b.ino && a.dev === b.dev && a.ino === b.ino) { published = true; break; }
+                if (exclusive) throw e;
+                continue;
+              }
+              if (!['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS', 'EXDEV'].includes(e.code)) throw e;
+              reservation = { stagePath, outputPath, attempt, baseFilename: outputFilename, mode: 'reservation',
+                token: `filmgallery-reservation-${crypto.randomBytes(32).toString('hex')}`,
+                digest: await hashFile(stagePath) };
+              await effectiveCheckpoint.set(photoId, reservation);
+            }
+          }
+          if (!fs.existsSync(stagePath)) {
+            if (fs.existsSync(outputPath) && await hashFile(outputPath) === reservation.digest) {
+              published = true;
+              break;
+            }
+            throw new Error('Published file cannot be verified after interruption');
+          }
+          try {
+            fs.writeFileSync(outputPath, reservation.token, { flag: 'wx' });
+          } catch (e) {
+            if (e.code !== 'EEXIST') throw e;
+          }
+          const stat = fs.lstatSync(outputPath);
+          let owned = false;
+          if (stat.isFile() && stat.size === Buffer.byteLength(reservation.token)) {
+            const handle = await fs.promises.open(outputPath, 'r');
+            try {
+              const token = Buffer.alloc(Buffer.byteLength(reservation.token));
+              const { bytesRead } = await handle.read(token, 0, token.length, 0);
+              owned = bytesRead === token.length && token.toString() === reservation.token;
+            } finally { await handle.close(); }
+          }
+          if (!owned) {
+            if (exclusive) throw Object.assign(new Error('Output filename already exists'), { code: 'EEXIST' });
+            continue;
+          }
+          const check = fs.lstatSync(outputPath);
+          if (stat.dev !== check.dev || stat.ino !== check.ino || !check.isFile()) throw new Error('Output reservation changed');
+          fs.renameSync(stagePath, outputPath);
+          published = true;
+          break;
+        }
+        if (!published) throw new Error('No available filename after 1000 attempts');
       }
 
       result.success++;
       result.files.push(outputPath);
+      if (onItem) { try { await onItem({ photoId, file: outputPath }); } catch (e) { e.checkpointFailure = true; throw e; } }
+      try {
+        if (stagePath && (!checkpoint || isPathAllowed(outputDir)) && isPathConfined(outputDir, stagePath) && sameFile(stagePath, outputPath)) fs.unlinkSync(stagePath);
+        if (onCleanup && !fs.existsSync(stagePath)) await onCleanup(photoId);
+      } catch (e) { e.checkpointFailure = true; throw e; }
 
       // 进度回调
       if (onProgress) {
-        onProgress(current, total, photo);
+        onProgress(current, total, photo || { id: photoId, filename: path.basename(outputPath) }, result);
       }
     } catch (e) {
+      if (e.checkpointFailure) throw e;
       result.failed++;
-      result.errors.push({ photoId, error: e.message });
+      const item = { photoId, error: e.message };
+      result.errors.push(item);
+      if (onItem) await onItem(item);
+      if ((!checkpoint || isPathAllowed(outputDir))) {
+        for (const file of [ownsBuilding && building, ownsStage && stagePath]) {
+          if (file && isPathConfined(outputDir, file)) { try { await fs.promises.unlink(file); } catch (_) {} }
+        }
+      }
     }
   }
 
@@ -453,6 +537,10 @@ module.exports = {
   // 核心功能
   prepareDownload,
   batchDownload,
+  hashFile,
+  validateCheckpoint,
+  removeCompletedStage,
+  removeBuildingStage,
   cleanupTempFile,
   getAvailableCount,
   
@@ -460,5 +548,6 @@ module.exports = {
   getPhotoForExport,
   getPhotosWithRoll,
   getSourcePathByType,
+  resolveDownloadSource,
   generateFilename,
 };

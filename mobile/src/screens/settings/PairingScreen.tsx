@@ -1,16 +1,34 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { useT } from '../../i18n';
-import { View, Text, TextInput, Button, ActivityIndicator, StyleSheet } from 'react-native';
+import { KeyboardAvoidingView, Platform, ScrollView, View, StyleSheet } from 'react-native';
+import { Text, TextInput, Button, useTheme } from 'react-native-paper';
+import { ApiContext } from '../../context/ApiContext';
 import { useNavigation } from '@react-navigation/native';
 import { api, saveAuthToken } from '../../api/client';
 
 export default function PairingScreen() {
   const t = useT();
+  const theme = useTheme();
+  const { baseUrl } = React.useContext(ApiContext);
   const navigation = useNavigation<any>();
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [needsLocalSetup, setNeedsLocalSetup] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(true);
+
+  const refreshStatus = useCallback(async () => {
+    setCheckingStatus(true);
+    try {
+      const status: any = await api.http.get('/api/auth/status');
+      setNeedsLocalSetup(status?.configured === false && status?.can_setup === false);
+    } catch {
+      // Older or unreachable servers keep the existing sign-in flow.
+      setNeedsLocalSetup(false);
+    } finally { setCheckingStatus(false); }
+  }, []);
+  useEffect(() => { void refreshStatus(); }, [refreshStatus]);
 
   const handleConnect = useCallback(async () => {
     if (!username.trim() || password.length < 12) {
@@ -35,46 +53,34 @@ export default function PairingScreen() {
   const handleCancel = useCallback(() => navigation.goBack(), [navigation]);
 
   return (
-    <View style={styles.container}>
-      <Text style={styles.title}>{t('pair.title')}</Text>
-      <Text style={styles.subtitle}>{t('pair.hint')}</Text>
-      <TextInput
-        style={styles.input}
-        value={username}
-        onChangeText={setUsername}
-        placeholder={t('pair.username')}
-        autoCapitalize="none"
-        autoCorrect={false}
-        autoComplete="username"
-      />
-      <TextInput
-        style={styles.input}
-        value={password}
-        onChangeText={setPassword}
-        placeholder={t('pair.password')}
-        secureTextEntry
-        autoCapitalize="none"
-        autoCorrect={false}
-        autoComplete="current-password"
-      />
-      {error && <Text style={styles.error}>{error}</Text>}
-      {loading ? (
-        <ActivityIndicator size="large" color="#007AFF" style={{ marginTop: 20 }} />
-      ) : (
-        <View style={styles.buttonRow}>
-          <Button title={t('common.cancel')} onPress={handleCancel} color="#999" />
-          <Button title={t('pair.pair')} onPress={handleConnect} disabled={!username.trim() || password.length < 12} />
+    <KeyboardAvoidingView style={{ flex: 1, backgroundColor: theme.colors.background }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
+        <View style={[styles.panel, { backgroundColor: theme.colors.surface, borderColor: theme.colors.outlineVariant }]}>
+          <Text selectable accessibilityRole="header" style={styles.title}>{baseUrl || t('pair.title')}</Text>
+          <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{t(needsLocalSetup ? 'pair.localSetup' : 'pair.hint')}</Text>
+          {!needsLocalSetup && <>
+            <TextInput mode="outlined" dense label={t('pair.username')} value={username} editable={!loading}
+              onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} autoComplete="username" />
+            <TextInput mode="outlined" dense label={t('pair.password')} value={password} editable={!loading}
+              onChangeText={setPassword} secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="current-password" />
+          </>}
+          {!!error && <Text accessibilityLiveRegion="polite" variant="bodySmall" style={{ color: theme.colors.error }}>{error}</Text>}
+          <View style={styles.buttonRow}>
+            <Button disabled={loading} onPress={handleCancel}>{t('common.cancel')}</Button>
+            {needsLocalSetup ? <Button mode="contained" loading={checkingStatus} disabled={checkingStatus}
+              onPress={refreshStatus}>{t('pair.refreshStatus')}</Button> :
+              <Button mode="contained" loading={loading} disabled={loading || checkingStatus || !username.trim() || password.length < 12}
+                onPress={handleConnect}>{t('pair.pair')}</Button>}
+          </View>
         </View>
-      )}
-    </View>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 32, backgroundColor: '#fff' },
-  title: { fontSize: 24, fontWeight: 'bold', marginBottom: 8 },
-  subtitle: { fontSize: 14, color: '#666', textAlign: 'center', marginBottom: 24, lineHeight: 20 },
-  input: { fontSize: 16, borderWidth: 1, borderColor: '#007AFF', borderRadius: 12, paddingVertical: 12, paddingHorizontal: 16, width: '100%', maxWidth: 320, marginTop: 12 },
-  error: { color: '#FF3B30', fontSize: 14, marginTop: 16, textAlign: 'center' },
-  buttonRow: { flexDirection: 'row', gap: 16, marginTop: 24 },
+  container: { flexGrow: 1, alignItems: 'center', padding: 16 },
+  panel: { width: '100%', maxWidth: 480, gap: 12, padding: 16, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth },
+  title: { fontSize: 19, fontFamily: 'serif' },
+  buttonRow: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 4 },
 });

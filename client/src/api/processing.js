@@ -41,16 +41,20 @@ export async function decodeRawFile(file, options = {}, onProgress) {
 /**
  * Quick preview RAW file
  */
-export async function previewRawFile(file) {
+export async function previewRawFile(file, signal) {
   const apiBase = getApiBase();
   const formData = new FormData();
   formData.append('file', file);
 
   const resp = await authFetch(`${apiBase}/api/raw/preview`, {
     method: 'POST',
-    body: formData
+    body: formData, signal
   });
-  return resp.json();
+  const result = await resp.json();
+  if (!resp.ok || !result.success || !result.result?.previewUrl) {
+    throw new Error(result.message || result.error || '无法生成 RAW 预览');
+  }
+  return result;
 }
 
 /**

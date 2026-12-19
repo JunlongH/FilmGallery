@@ -5,14 +5,16 @@
  * 支持取消收藏、查看详情、跳转到胶卷
  */
 
-import React, { useState } from 'react';
+import { refreshPhotoVisibility } from '../lib/photoVisibility';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@heroui/react';
 import { getFavoritePhotos, updatePhoto } from '../api';
 import { getCacheStrategy } from '../lib';
 import ImageViewer from './common/LazyImageViewer';
-import { AnimatedContainer, HoverPhotoCard, ActionButton } from './ui';
+import { HoverPhotoCard, ActionButton } from './ui';
+import AdaptivePhotoGrid from './AdaptivePhotoGrid';
 import { Heart } from 'lucide-react';
 
 export default function Favorites({ mode }) {
@@ -27,12 +29,18 @@ export default function Favorites({ mode }) {
       return Array.isArray(p) ? p : [];
     },
     ...getCacheStrategy('photos'),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
 
   const updatePhotoMutation = useMutation({
     mutationFn: ({ photoId, data }) => updatePhoto(photoId, data),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['favorites'] })
+    onSuccess: () => refreshPhotoVisibility(queryClient, true)
   });
+
+  useEffect(() => {
+    if (!photos.length) setSelectedPhotoIndex(null);
+  }, [photos.length]);
 
   async function onUnlike(photoId) {
     try {
@@ -79,23 +87,20 @@ export default function Favorites({ mode }) {
       </div>
       
       {/* Photo Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-        {photos.map((photo, idx) => (
-          <AnimatedContainer key={photo.id} delay={idx * 0.02}>
-            <FavoriteCard
-              photo={photo}
-              onSelect={() => setSelectedPhotoIndex(idx)}
-              onUnlike={() => onUnlike(photo.id)}
-              onGoToRoll={photo.roll_id ? () => navigate(`/rolls/${photo.roll_id}`) : undefined}
-            />
-          </AnimatedContainer>
-        ))}
-      </div>
+      <AdaptivePhotoGrid photos={photos} renderPhoto={(photo, idx) => (
+        <FavoriteCard
+          photo={photo}
+          onSelect={() => setSelectedPhotoIndex(idx)}
+          onUnlike={() => onUnlike(photo.id)}
+          onGoToRoll={photo.roll_id ? () => navigate(`/rolls/${photo.roll_id}`) : undefined}
+        />
+      )} />
 
       {/* Image Viewer */}
       {selectedPhotoIndex !== null && (
         <ImageViewer
           images={photos}
+          preserveIdentity
           index={selectedPhotoIndex}
           onClose={() => setSelectedPhotoIndex(null)}
         />
@@ -111,12 +116,13 @@ function FavoriteCard({ photo, onSelect, onUnlike, onGoToRoll }) {
   // Digital photos have no roll/film — fall back to the camera name instead.
   const subtitle = [
     photo.roll_title || (photo.roll_id ? 'Untitled Roll' : null),
-    photo.film_name || (photo.roll_id ? 'Unknown Film' : photo.camera)
+    photo.film_name || (photo.roll_id ? 'Unknown Film' : (photo.effective_camera !== undefined ? photo.effective_camera : photo.camera))
   ].filter(Boolean).join(' • ');
 
   return (
     <HoverPhotoCard
       photo={photo}
+      aspectRatio="auto"
       alt={photo.filename}
       onPress={onSelect}
       topRightAction={

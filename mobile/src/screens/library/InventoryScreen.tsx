@@ -1,7 +1,6 @@
-import React, { useContext, useMemo, useRef } from 'react';
-import { View, FlatList, RefreshControl, StyleSheet, Animated } from 'react-native';
+import React, { useContext, useMemo } from 'react';
+import { View, FlatList, RefreshControl, StyleSheet } from 'react-native';
 import { Chip, Text, useTheme } from 'react-native-paper';
-import { useFocusEffect } from '@react-navigation/native';
 import { ApiContext } from '../../context/ApiContext';
 import { getFilmItems, getFilms } from '../../api/filmItems';
 import { buildUploadUrl } from '../../utils/urlHelper';
@@ -37,21 +36,6 @@ export default function InventoryScreen({ navigation }: any) {
   const films = useMemo(() => data?.films ?? [], [data]);
   const error = allItems.length === 0 && queryError ? t('inventory.loadFailed') : '';
 
-  // Animation
-  const fadeAnim = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(20)).current;
-
-  // Animate on focus
-  useFocusEffect(
-    React.useCallback(() => {
-      fadeAnim.setValue(0);
-      slideAnim.setValue(20);
-      Animated.parallel([
-        Animated.timing(fadeAnim, { toValue: 1, duration: 300, useNativeDriver: true }),
-        Animated.timing(slideAnim, { toValue: 0, duration: 300, useNativeDriver: true }),
-      ]).start();
-    }, [])
-  );
 
   const filmById = useMemo(() => {
     const map = new Map();
@@ -71,7 +55,7 @@ export default function InventoryScreen({ navigation }: any) {
     // Film name already contains full information (brand + model)
     const filmName = film
       ? (film.name || film.brand || t('home.unknownFilm'))
-      : t('home.rollFallback', { id: item.film_id || '' });
+      : item.film_name || t('home.rollFallback', { id: item.film_id || item.id });
     // Build subtitle with format and ISO
     const filmMeta = film
       ? `ISO ${film.iso}${film.format && film.format !== '135' ? ` • ${film.format}` : ''}`
@@ -88,7 +72,7 @@ export default function InventoryScreen({ navigation }: any) {
 
     return (
       <TouchScale onPress={() => navigation.navigate('FilmItemDetail', { itemId: item.id, filmName })}>
-        <View style={[styles.card, { backgroundColor: theme.colors.surface }]}>
+        <View style={[styles.card, { backgroundColor: theme.colors.surface, borderColor: theme.colors.outlineVariant }]}>
           {thumb ? (
             <CachedImage uri={thumb} style={styles.thumb} contentFit="cover" />
           ) : null}
@@ -173,7 +157,7 @@ const styles = StyleSheet.create({
   filterRow: { paddingHorizontal: spacing.lg, paddingTop: spacing.sm, paddingBottom: spacing.sm },
   chip: { marginRight: spacing.sm },
   list: { paddingHorizontal: spacing.lg, paddingBottom: spacing.lg },
-  card: { borderRadius: radius.md, marginBottom: spacing.md, overflow: 'hidden', flexDirection: 'row' },
+  card: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.sm, marginBottom: spacing.md, overflow: 'hidden', flexDirection: 'row' },
   thumb: { width: 80, height: 80 },
   cardBody: { flex: 1, padding: spacing.md, justifyContent: 'center' },
   status: { marginTop: 4 },

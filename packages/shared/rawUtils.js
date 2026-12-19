@@ -18,6 +18,14 @@ const RAW_EXTENSIONS = [
   '.kdc', '.3fr', '.fff', '.iiq', '.dcr', '.k25', '.qtk'
 ];
 
+function fileExtension(filename) {
+  if (typeof filename !== 'string') return '';
+  const path = filename.split(/[?#]/, 1)[0];
+  const name = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
+  const dot = name.lastIndexOf('.');
+  return dot < 0 ? '' : name.slice(dot).toLowerCase();
+}
+
 /**
  * 判断是否为支持的 RAW 文件
  * 
@@ -25,14 +33,7 @@ const RAW_EXTENSIONS = [
  * @returns {boolean} 是否为 RAW 文件
  */
 function isRawFile(filename) {
-  if (!filename || typeof filename !== 'string') return false;
-  
-  // 提取扩展名（支持路径和纯文件名）
-  const lastDot = filename.lastIndexOf('.');
-  if (lastDot === -1) return false;
-  
-  const ext = filename.slice(lastDot).toLowerCase();
-  return RAW_EXTENSIONS.includes(ext);
+  return RAW_EXTENSIONS.includes(fileExtension(filename));
 }
 
 /**
@@ -44,8 +45,7 @@ function isRawFile(filename) {
 function getRawFormatInfo(filename) {
   if (!isRawFile(filename)) return null;
   
-  const lastDot = filename.lastIndexOf('.');
-  const ext = filename.slice(lastDot).toLowerCase();
+  const ext = fileExtension(filename);
   
   const formatMap = {
     '.dng': { ext: '.dng', name: 'Adobe Digital Negative', manufacturer: 'Adobe' },
@@ -82,12 +82,7 @@ function getRawFormatInfo(filename) {
  * @returns {'raw'|'tiff'|'bmp'|'jpeg'|'png'|'unknown'} 文件类型
  */
 function detectFileType(filename) {
-  if (!filename || typeof filename !== 'string') return 'unknown';
-  
-  const lastDot = filename.lastIndexOf('.');
-  if (lastDot === -1) return 'unknown';
-  
-  const ext = filename.slice(lastDot).toLowerCase();
+  const ext = fileExtension(filename);
   
   if (RAW_EXTENSIONS.includes(ext)) return 'raw';
   if (['.tif', '.tiff'].includes(ext)) return 'tiff';

@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { agentUi } from './agentUi.mjs';
 
 const AIPanelContext = createContext(null);
 
@@ -7,7 +8,12 @@ export function AIPanelProvider({ children }) {
   const [panelWidth, setPanelWidth] = useState(400);
   const [conversationId, setConversationId] = useState(null);
   const [overlayContext, setOverlayContextState] = useState(null);
+  const [filmLabActionHost, setFilmLabActionHost] = useState(null);
   const overlayStackRef = useRef([]);
+
+  useLayoutEffect(() => {
+    if (isOpen) return agentUi.bindWindow(window);
+  }, [isOpen]);
 
   const togglePanel = useCallback(() => setIsOpen(v => !v), []);
   const openPanel   = useCallback(() => setIsOpen(true), []);
@@ -41,11 +47,13 @@ export function AIPanelProvider({ children }) {
     panelWidth, setPanelWidth,
     conversationId, setConversationId,
     overlayContext, pushOverlayContext, popOverlayContext, updateOverlayContext,
+    filmLabActionHost, setFilmLabActionHost,
   }), [
     isOpen, togglePanel, openPanel, closePanel,
     panelWidth,
     conversationId,
     overlayContext, pushOverlayContext, popOverlayContext, updateOverlayContext,
+    filmLabActionHost,
   ]);
 
   return (
