@@ -262,6 +262,8 @@ jobs:
           JS
       - name: Package full desktop app
         run: npx electron-builder --mac dmg --"$ARCH" --publish never
+      - name: Install desktop test driver
+        run: npm install --prefix "$RUNNER_TEMP/desktop-smoke" --ignore-scripts --no-save --no-package-lock --no-audit --no-fund playwright@1.56.1
       - name: Check disk images, signatures and packaged features
         run: |
           set -euo pipefail
@@ -274,15 +276,20 @@ jobs:
             hdiutil attach -nobrowse -readonly -mountpoint "$volume" "$dmg"
             trap 'hdiutil detach "$volume"' EXIT
             app=("$volume"/*.app)
-            codesign --verify --deep --strict "${app[0]}"
-            exe="${app[0]}/Contents/MacOS/$(basename "${app[0]}" .app)"
-            resources="${app[0]}/Contents/Resources"
+            installed="$RUNNER_TEMP/$(basename "${app[0]}")"
+            ditto "${app[0]}" "$installed"
+            codesign --verify --deep --strict "$installed"
+            exe="$installed/Contents/MacOS/$(basename "$installed" .app)"
+            resources="$installed/Contents/Resources"
             ELECTRON_RUN_AS_NODE=1 "$exe" - "$resources" "$folder" <<'JS'
           const fs = require('node:fs');
           const path = require('node:path');
           const [resources, folder] = process.argv.slice(2);
           if (process.arch !== process.env.ARCH) throw Error('Wrong app architecture');
           const app = path.join(resources, 'app.asar');
+          const entry = require('node:module').createRequire(path.join(app, 'electron-main.js'));
+          entry('./electron-download-export');
+          entry('./electron-gpu/render-only');
           const html = fs.readFileSync(path.join(app, 'client/build/index.html'), 'utf8');
           if (!html.includes('.js')) throw Error('Missing UI bundle');
           if (folder === 'dist_v9') {
@@ -294,6 +301,7 @@ jobs:
           JS
             hdiutil detach "$volume"
             trap - EXIT
+            NODE_PATH="$RUNNER_TEMP/desktop-smoke/node_modules" node tests/packaged-desktop-start.cjs "$exe" "$folder"
             shasum -a 256 "$dmg"
           done
       - uses: actions/upload-artifact@v4

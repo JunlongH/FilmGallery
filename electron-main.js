@@ -621,11 +621,7 @@ function createWindow() {
     LOG('dom-ready url=', mainWindow.webContents.getURL());
   });
 
-  const showAndLog = () => {
-    mainWindow.once('ready-to-show', () => {
-      mainWindow.show();
-    });
-  };
+  mainWindow.webContents.once('did-finish-load', () => mainWindow.show());
 
   // Intercept close to hide instead of quit
   mainWindow.on('close', (e) => {
@@ -644,7 +640,7 @@ function createWindow() {
   if (isDev) {
     // dev server
     const devUrl = 'http://localhost:3000';
-    mainWindow.loadURL(devUrl).then(showAndLog).catch(err => {
+    mainWindow.loadURL(devUrl).catch(err => {
       LOG('loadURL dev failed', err && err.message);
     });
     return;
@@ -702,7 +698,7 @@ function createWindow() {
       LOG('error while waiting backend', e && e.message);
     }
 
-    mainWindow.loadFile(indexHtml).then(showAndLog).catch(err => {
+    mainWindow.loadFile(indexHtml).catch(err => {
       LOG('loadFile failed', err && err.message);
       dialog.showErrorBox('加载前端失败', `loadFile 失败: ${err && err.message}\n请检查 ${indexHtml}`);
     });

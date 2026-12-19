@@ -9,8 +9,13 @@
  */
 const { execFileSync } = require('child_process');
 const path = require('path');
+const asar = require('@electron/asar');
 
 exports.default = async function adhocSignMac(context) {
+  const archive = path.join(context.packager.getResourcesDir(context.appOutDir), 'app.asar');
+  for (const file of ['electron-main.js', 'electron-download-export.js', 'electron-auth-scope.js', 'electron-gpu/render-only.js', 'packages/shared/downloadFilename.js']) {
+    if (!asar.statFile(archive, path.normalize(file))?.size) throw new Error(`Missing main process dependency in app.asar: ${file}`);
+  }
   if (context.electronPlatformName !== 'darwin') return;
 
   const appPath = path.join(
