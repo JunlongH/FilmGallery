@@ -25,7 +25,18 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   base: './',
   optimizeDeps: {
-    include: ['@filmgallery/shared', '@filmgallery/shared/coordTransform', '@filmgallery/shared/geocoding', '@filmgallery/shared/mapUtils'],
+    include: [
+      '@filmgallery/shared',
+      '@filmgallery/shared/albumPhotoOrder',
+      '@filmgallery/shared/constants',
+      '@filmgallery/shared/coordTransform',
+      '@filmgallery/shared/digitalDevelop',
+      '@filmgallery/shared/downloadFilename',
+      '@filmgallery/shared/filmLabWhiteBalancePair',
+      '@filmgallery/shared/geocoding',
+      '@filmgallery/shared/mapUtils',
+      '@filmgallery/shared/sourcePathResolver',
+    ],
   },
   define: {
     'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'development'),
